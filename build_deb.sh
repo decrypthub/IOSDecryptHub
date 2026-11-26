@@ -142,6 +142,7 @@ compile_session_daemon() {
         "$SCRIPT_DIR/daemon/idhjd.m" "$SCRIPT_DIR/daemon/idh_session_store.m" \
         "$SCRIPT_DIR/daemon/idh_session_service.m" "$SCRIPT_DIR/daemon/idh_session_http.m" \
         "$SCRIPT_DIR/daemon/idh_device_apps.m" \
+        "$SCRIPT_DIR/daemon/idh_capture_settings.m" "$SCRIPT_DIR/src/core/dh_capture_schema.m" \
         "$SCRIPT_DIR/src/session/idh_session_ipc.m" -o "$OUT"
 }
 

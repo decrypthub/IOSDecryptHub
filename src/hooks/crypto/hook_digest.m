@@ -139,6 +139,15 @@ DEF_STREAM(CC_SHA256, DH_DIGEST_SHA256, CC_SHA256_CTX, "SHA256", CC_SHA256_DIGES
 DEF_STREAM(CC_SHA384, DH_DIGEST_SHA384, CC_SHA512_CTX, "SHA384", CC_SHA384_DIGEST_LENGTH)
 DEF_STREAM(CC_SHA512, DH_DIGEST_SHA512, CC_SHA512_CTX, "SHA512", CC_SHA512_DIGEST_LENGTH)
 
+// Report original-pointer readiness, not a claim that every image/import slot is covered.
+NSDictionary *DHDigestRuntimeBindings(void) {
+#define BINDINGS(NAME) @#NAME:@(orig_##NAME != NULL), @#NAME "_Init":@(orig_##NAME##_Init != NULL), \
+    @#NAME "_Update":@(orig_##NAME##_Update != NULL), @#NAME "_Final":@(orig_##NAME##_Final != NULL)
+    return @{ BINDINGS(CC_MD2), BINDINGS(CC_MD4), BINDINGS(CC_MD5), BINDINGS(CC_SHA1),
+              BINDINGS(CC_SHA224), BINDINGS(CC_SHA256), BINDINGS(CC_SHA384), BINDINGS(CC_SHA512) };
+#undef BINDINGS
+}
+
 // =================== 注册 ===================
 void dh_install_digest_hooks(void) {
     struct rebinding r[] = {

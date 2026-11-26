@@ -6,6 +6,7 @@
 #import "dh_log_json.h"
 #import "mcp_server.h"
 #import "http_server.h"
+#import "dh_capture_schema.h"
 #import "../session/idh_session_ipc.h"
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -18,6 +19,8 @@ static NSMutableArray<NSDictionary *> *pending;
 static uint64_t nextSequence;
 static uint64_t dropped;
 static NSUInteger queuePeak;
+static NSString *captureRevision;
+static NSNumber *captureMirrorPersisted;
 
 static NSString *clippedText(id value, NSUInteger maxChars) {
     if (![value isKindOfClass:NSString.class] || ![value length]) return nil;
@@ -198,7 +201,22 @@ static BOOL announcePresence(void) {
                                            @"agentBuild": @DH_VERSION_STR} mutableCopy];
         uint16_t httpPort = dh_http_port();
         if (httpPort) presence[@"httpPort"] = @(httpPort);
+        presence[@"capturePolicy"] = DHCaptureRuntimePolicy();
+        presence[@"captureBindings"] = DHDigestRuntimeBindings();
+        if (captureRevision) presence[@"captureRevision"] = captureRevision;
+        if (captureMirrorPersisted) presence[@"captureMirrorPersisted"] = captureMirrorPersisted;
         NSDictionary *reply = IDHSessionRequest(presence);
+        NSDictionary *capture = [reply[@"captureSettings"] isKindOfClass:NSDictionary.class] ? reply[@"captureSettings"] : nil;
+        NSDictionary *policy = DHCaptureValidatePolicy(capture[@"policy"]);
+        NSString *revision = [capture[@"revision"] isKindOfClass:NSString.class] ? capture[@"revision"] : nil;
+        if (policy && revision && [[NSUUID alloc] initWithUUIDString:revision]) {
+            if (![DHCaptureRuntimePolicy() isEqual:policy]) {
+                NSDictionary *applied = DHCaptureApplyRuntimePolicy(policy);
+                if ([applied[@"ok"] boolValue] && [applied[@"policy"] isEqual:policy]) {
+                    captureRevision = [revision copy]; captureMirrorPersisted = applied[@"mirrorPersisted"];
+                }
+            } else captureRevision = [revision copy];
+        }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
         if (call) performCall(call);
         return [reply[@"ok"] boolValue];

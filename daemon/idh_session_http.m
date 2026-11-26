@@ -28,6 +28,16 @@ static NSArray *tools(void) {
           }}},
         @{@"name": @"get_injection_scope", @"description": @"Read the enabled bundle list the loader injects into.",
           @"inputSchema": @{@"type": @"object", @"properties": @{}}},
+        @{@"name": @"get_app_capture_settings", @"description": @"Read one app's persisted capture policy, real process acknowledgements, and declared Hook methods.",
+          @"inputSchema": @{@"type":@"object", @"required":@[@"bundleId"], @"properties":@{@"bundleId":@{@"type":@"string"}}}},
+        @{@"name": @"set_app_capture_settings", @"description": @"Save a complete per-app capture policy with an expected revision. Saving does not restart the app; process acknowledgement is reported separately.",
+          @"inputSchema": @{@"type":@"object", @"required":@[@"bundleId",@"revision",@"policy"], @"properties":@{
+              @"bundleId":@{@"type":@"string"}, @"revision":@{@"type":@"string"},
+              @"policy":@{@"type":@"object", @"required":@[@"schemaVersion",@"groups",@"digests"], @"properties":@{
+                  @"schemaVersion":@{@"type":@"integer",@"enum":@[@1]},
+                  @"groups":@{@"type":@"object",@"additionalProperties":@{@"type":@"boolean"}},
+                  @"digests":@{@"type":@"object",@"additionalProperties":@{@"type":@"boolean"}}
+              }}}}},
         @{@"name": @"set_injection_scope", @"description": @"Add or remove bundle IDs from the injection scope (writes take effect on next app launch).",
           @"inputSchema": @{@"type": @"object", @"properties": @{
               @"add": @{@"type": @"array", @"items": @{@"type": @"string"}},
@@ -94,6 +104,24 @@ static BOOL parseToolsRoute(NSString *path, NSString **bundle, NSString **toolPa
     if (bundle) *bundle = bundlePart;
     if (toolPath) *toolPath = tool;
     return YES;
+}
+
+static BOOL parseCaptureRoute(NSString *path, NSString **bundle) {
+    NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
+    if (parts.count != 5 || parts.firstObject.length || ![parts[1] isEqual:@"api"] ||
+        ![parts[2] isEqual:@"apps"] || ![parts[4] isEqual:@"capture-settings"]) return NO;
+    NSString *decoded = [parts[3] stringByRemovingPercentEncoding];
+    if (!decoded.length) return NO;
+    if (bundle) *bundle = decoded;
+    return YES;
+}
+
+static void sendCaptureSettings(int fd, NSDictionary *result) {
+    NSString *error = result[@"error"];
+    if ([error isEqual:@"revision_conflict"]) sendHTTP(fd, 409, @"Conflict", result);
+    else if ([error isEqual:@"capture_storage_error"]) sendHTTP(fd, 500, @"Storage Error", result);
+    else if (error) sendHTTP(fd, 400, @"Bad Request", result);
+    else sendHTTP(fd, 200, @"OK", result);
 }
 
 static BOOL allowedToolPath(NSString *toolPath, NSString *method) {
@@ -397,13 +425,16 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     BOOL settingsRoute = [target isEqualToString:@"/api/session-settings"];
     BOOL settingsRead = settingsRoute && [method isEqualToString:@"GET"];
     BOOL toolsRoute = parseToolsRoute(path, nil, nil);
+    NSString *captureBundle = nil;
+    BOOL captureRoute = parseCaptureRoute(path, &captureBundle);
+    BOOL captureRead = captureRoute && [method isEqualToString:@"GET"];
     BOOL appsRead = [method isEqualToString:@"GET"] && [path hasPrefix:@"/api/apps"] && !toolsRoute;
     BOOL scopeRoute = [path isEqualToString:@"/api/injection-scope"];
     BOOL scopeRead = scopeRoute && [method isEqualToString:@"GET"];
     BOOL relaunchRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/relaunch"];
     BOOL clearRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/clear"];
     if (!sessionRead && !settingsRoute && !appsRead && !scopeRoute && !relaunchRoute && !clearRoute &&
-        !toolsRoute && ![path isEqualToString:@"/api/mcp"]) {
+        !toolsRoute && !captureRoute && ![path isEqualToString:@"/api/mcp"]) {
         sendHTTP(fd, 404, @"Not Found", nil);
         return;
     }
@@ -433,6 +464,12 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     }
     if (toolsRoute) {
         serveToolProxy(fd, method, target, path, headers, incoming, NSMaxRange(end), service, stateQueue);
+        return;
+    }
+    if (captureRead) {
+        __block NSDictionary *snapshot;
+        dispatch_sync(stateQueue, ^{ snapshot = [service captureSettingsForBundle:captureBundle]; });
+        sendCaptureSettings(fd, snapshot);
         return;
     }
     if (settingsRead) {
@@ -468,6 +505,15 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     [incoming getBytes:body.mutableBytes range:NSMakeRange(offset, buffered)];
     if (!IDHSessionReadBytes(fd, (char *)body.mutableBytes + buffered, (size_t)length - buffered)) return;
     id request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    if (captureRoute) {
+        if (![request isKindOfClass:NSDictionary.class]) {
+            sendCaptureSettings(fd, @{@"ok":@NO, @"error":@"invalid_capture_settings"}); return;
+        }
+        __block NSDictionary *saved;
+        dispatch_sync(stateQueue, ^{ saved = [service updateCaptureSettingsForBundle:captureBundle request:request]; });
+        sendCaptureSettings(fd, saved);
+        return;
+    }
     if (settingsRoute) {
         if (![request isKindOfClass:NSDictionary.class]) {
             sendSettings(fd, @{@"error": @"invalid_settings"});

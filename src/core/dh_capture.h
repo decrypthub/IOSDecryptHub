@@ -34,6 +34,10 @@ typedef enum {
 } dh_cap_sub;
 
 #define DH_CAP_CAT_COUNT 9   // = DHCategoryOther + 1 (含 Network / Keychain)
+#define DH_CAPTURE_SUB_NAMES { "DIGEST", "HMAC", "SYMMETRIC", "ASYMMETRIC", "KDF", \
+    "FILE_OPEN", "FILE_WRITE", "FILE_READ", "FILE_MMAP", "FILE_UNLINK", "FILE_RENAME", \
+    "SYS_DLOPEN", "SYS_DLSYM", "EVP", "KEYCHAIN", "ENV_PROBE", "NETWORK" }
+#define DH_CAPTURE_DIGEST_NAMES { "MD2", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512" }
 
 // Stable second-level digest keys. Keep legacy dh_cap_sub indices unchanged.
 typedef enum {
@@ -47,6 +51,11 @@ int dh_capture_digest_configured(dh_cap_digest digest);
 int dh_capture_digest_enabled(dh_cap_digest digest);
 unsigned long long dh_capture_digest_epoch(dh_cap_digest digest);
 void dh_capture_set_digest(dh_cap_digest digest, int on);
+
+// Complete validated snapshots are applied under one lock, outside App hit threads.
+// Return value reports the compatibility mirror write, not daemon persistence.
+int dh_capture_apply_policy(const int groups[DH_CAP_SUB_COUNT], const int digests[DH_DIGEST_COUNT]);
+void dh_capture_copy_policy(int groups[DH_CAP_SUB_COUNT], int digests[DH_DIGEST_COUNT]);
 
 // 从沙箱加载持久化配置(应在安装 hook 之前调用)。confPath = .dh_capture.conf 绝对路径;
 // 文件不存在或格式不符则用「全部开启 / 不暂停」的默认值。

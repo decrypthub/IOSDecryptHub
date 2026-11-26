@@ -33,6 +33,14 @@ test-capture-policy:
 		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -Isrc/server -framework Foundation src/core/dh_capture.c tests/digest_capture_runtime_test.m -o build/digest_capture_runtime_test && \
 		./build/digest_capture_runtime_test build/digest-runtime-test.conf; \
 	fi
+
+.PHONY: test-capture-settings
+test-capture-settings:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture settings fixture needs macOS Foundation"; else \
+		mkdir -p build && \
+		xcrun clang -fobjc-arc -Wall -Wextra -Werror -Isrc/core -framework Foundation src/core/dh_capture_schema.m daemon/idh_capture_settings.m tests/capture_settings_test.m -o build/capture_settings_test && \
+		./build/capture_settings_test build/capture-settings-test.json; \
+	fi
 .PHONY: test-operation-runtime test-unwind-recipes test-unwind-recipes-ios-build
 .PHONY: test-swift-runtime test-dispatch-entry-runtime
 .PHONY: test-control-runtime test-control-breakpoint-forward
@@ -158,6 +166,8 @@ CAPSTONE_SRC := src/core/capstone/cs.c \
 SRC     := src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CLIENT_SRC) src/core/fishhook.c \
            src/core/dh_health.c \
            src/core/dh_capture.c \
+           src/core/dh_capture_schema.m \
+           src/core/dh_capture_runtime.m \
            src/core/dh_capability.c \
            src/core/dh_thunk.m \
            src/core/dh_call_context.c \

@@ -5,28 +5,20 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 static atomic_int g_sub[DH_CAP_SUB_COUNT];        // 1=捕获, 0=关闭
 static atomic_int g_cat_paused[DH_CAP_CAT_COUNT]; // 1=暂停
 static atomic_int g_digest[DH_DIGEST_COUNT];
 static atomic_ullong g_digest_epoch[DH_DIGEST_COUNT];
-static const char *kDigestNames[DH_DIGEST_COUNT] = {
-    "MD2", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512",
-};
+static const char *kDigestNames[DH_DIGEST_COUNT] = DH_CAPTURE_DIGEST_NAMES;
+static atomic_int g_applying;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_conf_path[1024] = {0};
 
-static const char *kSubNames[DH_CAP_SUB_COUNT] = {
-    "DIGEST", "HMAC", "SYMMETRIC", "ASYMMETRIC", "KDF",
-    "FILE_OPEN", "FILE_WRITE", "FILE_READ", "FILE_MMAP", "FILE_UNLINK", "FILE_RENAME",
-    "SYS_DLOPEN",
-    "SYS_DLSYM",
-    "EVP",
-    "KEYCHAIN",
-    "ENV_PROBE",
-    "NETWORK",
-};
+static const char *kSubNames[DH_CAP_SUB_COUNT] = DH_CAPTURE_SUB_NAMES;
 
 static void set_defaults(void) {
     for (int i = 0; i < DH_CAP_SUB_COUNT; i++) atomic_store(&g_sub[i], 1);
@@ -40,10 +32,14 @@ static void set_defaults(void) {
 // v2 格式(按名/索引, 每行一项): 首行 "v2", 后跟 "sub <NAME> <0/1>" 与 "cat <index> <0/1>"。
 // 好处: 新增子类/分类时, 旧配置里已有的项按名匹配照常生效, 缺失项保默认、未知项忽略 —— 升级不丢配置。
 // 须在持锁状态调用。
-static void save_locked(void) {
-    if (!g_conf_path[0]) return;
-    FILE *f = fopen(g_conf_path, "wb");
-    if (!f) return;
+static int save_locked(void) {
+    if (!g_conf_path[0]) return 0;
+    char temp[sizeof(g_conf_path) + 32];
+    snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", g_conf_path);
+    int fd = mkstemp(temp);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(temp); return 0; }
     fprintf(f, "v2\n");
     for (int i = 0; i < DH_CAP_SUB_COUNT; i++)
         fprintf(f, "sub %s %d\n", dh_capture_sub_name((dh_cap_sub)i), atomic_load(&g_sub[i]));
@@ -52,7 +48,11 @@ static void save_locked(void) {
     // Old v2 readers ignore this new record kind while retaining all legacy sub/cat values.
     for (int i = 0; i < DH_DIGEST_COUNT; i++)
         fprintf(f, "digest %s %d\n", kDigestNames[i], atomic_load(&g_digest[i]));
-    fclose(f);
+    int ok = !ferror(f) && fflush(f) == 0 && fsync(fd) == 0;
+    if (fclose(f) != 0) ok = 0;
+    if (ok && rename(temp, g_conf_path) != 0) ok = 0;
+    if (!ok) unlink(temp);
+    return ok;
 }
 
 void dh_capture_load(const char *confPath) {
@@ -100,15 +100,16 @@ void dh_capture_load(const char *confPath) {
 
 int dh_capture_sub_enabled(dh_cap_sub sub) {
     if (sub < 0 || sub >= DH_CAP_SUB_COUNT) return 1;
-    return atomic_load(&g_sub[sub]);
+    return !atomic_load(&g_applying) && atomic_load(&g_sub[sub]);
 }
 
 void dh_capture_set_sub(dh_cap_sub sub, int on) {
     if (sub < 0 || sub >= DH_CAP_SUB_COUNT) return;
+    pthread_mutex_lock(&g_lock);
     int previous = atomic_exchange(&g_sub[sub], on ? 1 : 0);
     if (sub == DH_CAP_DIGEST && previous != (on ? 1 : 0))
         for (int i = 0; i < DH_DIGEST_COUNT; i++) atomic_fetch_add(&g_digest_epoch[i], 1);
-    pthread_mutex_lock(&g_lock); save_locked(); pthread_mutex_unlock(&g_lock);
+    save_locked(); pthread_mutex_unlock(&g_lock);
 }
 
 const char *dh_capture_sub_name(dh_cap_sub sub) {
@@ -148,6 +149,32 @@ int dh_capture_cat_paused(int cat) {
 
 void dh_capture_set_cat_paused(int cat, int paused) {
     if (cat < 0 || cat >= DH_CAP_CAT_COUNT) return;
+    pthread_mutex_lock(&g_lock);
     atomic_store(&g_cat_paused[cat], paused ? 1 : 0);
-    pthread_mutex_lock(&g_lock); save_locked(); pthread_mutex_unlock(&g_lock);
+    save_locked(); pthread_mutex_unlock(&g_lock);
+}
+
+void dh_capture_copy_policy(int groups[DH_CAP_SUB_COUNT], int digests[DH_DIGEST_COUNT]) {
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < DH_CAP_SUB_COUNT; i++) groups[i] = atomic_load(&g_sub[i]);
+    for (int i = 0; i < DH_DIGEST_COUNT; i++) digests[i] = atomic_load(&g_digest[i]);
+    pthread_mutex_unlock(&g_lock);
+}
+
+int dh_capture_apply_policy(const int groups[DH_CAP_SUB_COUNT], const int digests[DH_DIGEST_COUNT]) {
+    if (!groups || !digests) return 0;
+    for (int i = 0; i < DH_CAP_SUB_COUNT; i++) if (groups[i] != 0 && groups[i] != 1) return 0;
+    for (int i = 0; i < DH_DIGEST_COUNT; i++) if (digests[i] != 0 && digests[i] != 1) return 0;
+    pthread_mutex_lock(&g_lock);
+    atomic_store(&g_applying, 1);
+    int parentChanged = atomic_load(&g_sub[DH_CAP_DIGEST]) != groups[DH_CAP_DIGEST];
+    for (int i = 0; i < DH_CAP_SUB_COUNT; i++) atomic_store(&g_sub[i], groups[i]);
+    for (int i = 0; i < DH_DIGEST_COUNT; i++) {
+        if (parentChanged || atomic_load(&g_digest[i]) != digests[i]) atomic_fetch_add(&g_digest_epoch[i], 1);
+        atomic_store(&g_digest[i], digests[i]);
+    }
+    atomic_store(&g_applying, 0);
+    int mirrored = save_locked();
+    pthread_mutex_unlock(&g_lock);
+    return mirrored;
 }
