@@ -41,6 +41,13 @@ test-capture-settings:
 		xcrun clang -fobjc-arc -Wall -Wextra -Werror -Isrc/core -framework Foundation src/core/dh_capture_schema.m daemon/idh_capture_settings.m tests/capture_settings_test.m -o build/capture_settings_test && \
 		./build/capture_settings_test build/capture-settings-test.json; \
 	fi
+.PHONY: test-capture-legacy
+test-capture-legacy:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture legacy fixture needs macOS Foundation"; else \
+		mkdir -p build && \
+		xcrun clang -fobjc-arc -Wall -Wextra -Werror -DDH_DEVICE_SESSIONS=1 -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_capture_schema.m src/core/dh_capture_runtime.m daemon/idh_capture_settings.m tests/capture_legacy_bridge_test.m -o build/capture_legacy_bridge_test && \
+		./build/capture_legacy_bridge_test build/capture-legacy-test.json; \
+	fi
 .PHONY: test-operation-runtime test-unwind-recipes test-unwind-recipes-ios-build
 .PHONY: test-swift-runtime test-dispatch-entry-runtime
 .PHONY: test-control-runtime test-control-breakpoint-forward

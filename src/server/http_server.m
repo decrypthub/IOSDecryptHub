@@ -28,6 +28,7 @@
 #import "web_wechat_png.h"
 #import "dh_health.h"
 #import "dh_capture.h"
+#import "dh_capture_schema.h"
 #import "dh_noise.h"
 #import "dh_spoof.h"
 #import "ui_float.h"
@@ -350,7 +351,10 @@ static void handle_capture_set(int fd, NSDictionary *q) {
         if ([sub isEqualToString:[NSString stringWithUTF8String:dh_capture_sub_name((dh_cap_sub)i)]]) { idx = i; break; }
     if (idx < 0) { send_json(fd, 400, @{@"error": @"unknown sub"}); return; }
     BOOL on = [(q[@"on"] ?: @"1") isEqualToString:@"1"];
-    dh_capture_set_sub((dh_cap_sub)idx, on ? 1 : 0);
+    NSDictionary *saved = DHCaptureUpdateLegacyGroups(@{sub:@(on)});
+    if (![saved[@"ok"] boolValue]) {
+        send_json(fd, [saved[@"error"] isEqual:@"revision_conflict"] ? 409 : 503, saved); return;
+    }
     send_json(fd, 200, @{@"sub": sub, @"on": @(on)});
 }
 
@@ -400,10 +404,16 @@ static void handle_settings_import(int fd, NSString *body) {
     NSMutableArray *applied = [NSMutableArray array];
     NSDictionary *cap = root[@"capture"];
     if ([cap isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *changes = [NSMutableDictionary new];
         for (int i = 0; i < DH_CAP_SUB_COUNT; i++) {
             NSString *nm = [NSString stringWithUTF8String:dh_capture_sub_name((dh_cap_sub)i)];
-            if (cap[nm] != nil) dh_capture_set_sub((dh_cap_sub)i, [cap[nm] boolValue]);
+            if (cap[nm] != nil) {
+                if (![cap[nm] isKindOfClass:NSNumber.class]) { send_json(fd, 400, @{@"error":@"invalid_capture_policy"}); return; }
+                changes[nm] = @([cap[nm] boolValue]);
+            }
         }
+        NSDictionary *saved = DHCaptureUpdateLegacyGroups(changes);
+        if (![saved[@"ok"] boolValue]) { send_json(fd, [saved[@"error"] isEqual:@"revision_conflict"] ? 409 : 503, saved); return; }
         [applied addObject:@"capture"];
     }
     if ([root[@"noise"] isKindOfClass:[NSDictionary class]]) { dh_noise_import(root[@"noise"]); [applied addObject:@"noise"]; }

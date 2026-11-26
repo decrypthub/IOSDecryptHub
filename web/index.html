@@ -1823,7 +1823,17 @@
     }
     detailCache={}; selectedSeq=null; $('detail').innerHTML=EMPTY; listLive=false; refreshStats(); refreshList({loading:true});
   });
-  $('setCapBody').addEventListener('change', async (ev) => { const cb=ev.target; if(!cb.dataset||!cb.dataset.sub) return; await fetch('/api/capture?sub='+encodeURIComponent(cb.dataset.sub)+'&on='+(cb.checked?'1':'0'),{method:'POST'}); refreshStats(); });
+  $('setCapBody').addEventListener('change', async (ev) => {
+    const cb=ev.target; if(!cb.dataset||!cb.dataset.sub) return;
+    const on=cb.checked; cb.disabled=true;
+    try {
+      const response=await fetch('/api/capture?sub='+encodeURIComponent(cb.dataset.sub)+'&on='+(on?'1':'0'),{method:'POST'});
+      const result=await response.json();
+      if(!response.ok || result.error) throw new Error(result.error || '保存失败');
+      toast('配置已保存');
+    } catch(error) { cb.checked=!on; toast('保存失败，未改变配置：'+error.message, 3500); }
+    finally { cb.disabled=false; refreshStats(); }
+  });
   $('setNav').addEventListener('click', (e) => { const p=e.target.dataset && e.target.dataset.setpage; if(p) setSettingsPage(p); });
   $('diagBtn').addEventListener('click', () => { closePopovers(); openDiag(); });
   $('healthbar').addEventListener('click', openDiag);

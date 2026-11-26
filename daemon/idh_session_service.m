@@ -522,6 +522,18 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         if (capture) reply[@"captureSettings"] = capture;
         return reply;
     }
+    if ([action isEqualToString:@"agent_capture_get"] || [action isEqualToString:@"agent_capture_set"]) {
+        // Derive the App from the authenticated Unix peer, never a supplied bundleId.
+        NSString *bundle = bundleForExecutable(executable);
+        NSString *generation = identifier(message[@"processGeneration"]);
+        NSDictionary *entry = generation ? _presence[generation] : nil;
+        if (!bundle || !generation || !entry || [entry[@"pid"] intValue] != pid ||
+            ![entry[@"bundleId"] isEqualToString:bundle] || !scopeContains(_scopePath, bundle))
+            return failure(@"stale_generation");
+        if ([action isEqualToString:@"agent_capture_get"]) return [self captureSettingsForBundle:bundle];
+        return [self updateCaptureSettingsForBundle:bundle
+            request:[message[@"settings"] isKindOfClass:NSDictionary.class] ? message[@"settings"] : @{}];
+    }
     if ([action isEqualToString:@"agent_result"]) {
         NSString *bundle = bundleForExecutable(executable);
         NSString *generation = identifier(message[@"processGeneration"]);

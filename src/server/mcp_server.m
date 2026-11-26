@@ -17,6 +17,7 @@
 #include "log_store.h"
 #include "dh_log_json.h"
 #include "dh_capture.h"
+#import "dh_capture_schema.h"
 #include "dh_capability.h"
 #include "dh_thunk.h"
 #include "dh_event.h"
@@ -2641,7 +2642,8 @@ static NSDictionary *tool_set_capture(NSDictionary *args) {
         return tool_err(@"need 'name' and 'enabled'");
     for (int i = 0; i < DH_CAP_SUB_COUNT; i++) {
         if ([name isEqualToString:@(dh_capture_sub_name((dh_cap_sub)i))]) {
-            dh_capture_set_sub((dh_cap_sub)i, on.boolValue ? 1 : 0);
+            NSDictionary *saved = DHCaptureUpdateLegacyGroups(@{name:@(on.boolValue)});
+            if (![saved[@"ok"] boolValue]) return tool_err(saved[@"error"] ?: @"capture save failed");
             return tool_ok(@{@"name": name, @"enabled": @(on.boolValue)});
         }
     }

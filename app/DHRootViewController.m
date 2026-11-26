@@ -8,6 +8,7 @@
 
 #import "DHRootViewController.h"
 #import "DHSessionViewController.h"
+#import "DHCaptureSettingsViewController.h"
 #import "../src/session/idh_session_ipc.h"
 #import "DHSettingsViewController.h"
 #import "DHConfigStore.h"
@@ -314,6 +315,11 @@ typedef NS_ENUM(NSInteger, DHFilter) {
     BOOL on = [self.enabled containsObject:app.bundleID];
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+    [items addObject:[UIAction actionWithTitle:@"Hook 设置" image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                                    identifier:nil handler:^(__unused UIAction *a) {
+        [weakSelf.navigationController pushViewController:[[DHCaptureSettingsViewController alloc]
+            initWithBundleId:app.bundleID name:app.name] animated:YES];
+    }]];
     if (on) {
         [items addObject:[UIAction actionWithTitle:@"重启" image:[UIImage systemImageNamed:@"arrow.clockwise"]
                                         identifier:nil handler:^(__unused UIAction *a) {

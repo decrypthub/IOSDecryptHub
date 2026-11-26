@@ -1,5 +1,14 @@
 # IOSDecryptHub 越狱版当前进度
 
+## 2026-11-27：逐 App 采集配置与 Manager 设置候选（未真机验收）
+
+- idhjd 按 App 原子保存策略及 revision，电脑 REST/MCP 和 Manager IPC 复用同一存储；Agent heartbeat 报告真实策略及应用 revision，持久化成功和在线进程已应用分别判断。目录静态声明、原函数指针就绪和真实命中不混用。
+- Manager 应用行菜单增加「Hook 设置」，支持父组、摘要二级叶子、绑定方法、草稿保存/放弃、冲突后显式合并和进程回执；不经任意 shell 或直接 root 文件写入。其它 Hook 族细分及全部原设置接入仍待完成。
+- 原进程 Web/MCP 的粗粒度采集写入改走 daemon CAS，再应用到当前进程；同 App 策略由 daemon 下发，失败或冲突不回退到本地偷偷写入。Unix Agent 写入仅允许已注册 peer 的实际 App/PID/进程代，不能用请求里的 bundleId 选择其它目标。
+- `make test-capture-policy test-capture-settings test-capture-legacy` 的四项原生夹具通过；真实 CommonCrypto 原结果与流式边界测试通过。新的 legacy 夹具验证 CAS、子项保留及冲突/身份/存储失败时无本地副作用，不证明设备上的 peer 识别或 UI 点击已验收。
+- 本候选从完整源码快照构建 Rootless arm64 与 RootHide arm64/arm64e 完整 deb 成功，保留真实 Dobby/QBDI 后端。链接存在已有的 QBDI iOS 15.0 与目标 14.0 警告，不能将构建通过外推为低版本系统支持。
+- 尚未安装本轮候选到两台手机；Manager 点击、双机真实采集回执、全功能矩阵、候选独立盲测/复验和最后收尾均未完成，不签产品验收。下面摘要底层条目为此前阶段快照。
+
 ## 2026-11-27：摘要二级采集门控与流式策略代际（进行中）
 
 - 保留原有 17 项捕获枚举和 v2 配置格式，新增按名保存的 8 个摘要算法叶子；父组关闭保留子选择，重新启用不重置。
