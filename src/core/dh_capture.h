@@ -52,6 +52,27 @@ int dh_capture_digest_enabled(dh_cap_digest digest);
 unsigned long long dh_capture_digest_epoch(dh_cap_digest digest);
 void dh_capture_set_digest(dh_cap_digest digest, int on);
 
+// Stable operation leaves; legacy17 group indices and digest8 keys are unchanged.
+#define DH_CAPTURE_OPERATION_NAMES { "HMAC_ONESHOT", "HMAC_STREAM", "SYMMETRIC_ONESHOT", "SYMMETRIC_STREAM" }
+typedef enum {
+    DH_OP_HMAC_ONESHOT = 0, DH_OP_HMAC_STREAM,
+    DH_OP_SYMMETRIC_ONESHOT, DH_OP_SYMMETRIC_STREAM, DH_OPERATION_COUNT
+} dh_cap_operation;
+typedef enum {
+    DH_SKIP_DISABLED = 0, DH_SKIP_POLICY_CHANGED, DH_SKIP_BUDGET, DH_SKIP_UNTRACKED, DH_SKIP_ERROR, DH_SKIP_COUNT
+} dh_cap_skip_reason;
+#define DH_CAPTURE_SKIP_NAMES { "disabled", "policy_changed", "budget", "untracked", "observer_error" }
+const char *dh_capture_operation_name(dh_cap_operation operation);
+dh_cap_sub dh_capture_operation_parent(dh_cap_operation operation);
+int dh_capture_operation_configured(dh_cap_operation operation);
+int dh_capture_operation_enabled(dh_cap_operation operation);
+unsigned long long dh_capture_operation_epoch(dh_cap_operation operation);
+void dh_capture_set_operation(dh_cap_operation operation, int on);
+void dh_capture_note_skipped(dh_cap_operation operation, dh_cap_skip_reason reason);
+unsigned long long dh_capture_skipped_count(dh_cap_operation operation, dh_cap_skip_reason reason);
+int dh_capture_apply_policy_v2(const int groups[DH_CAP_SUB_COUNT], const int digests[DH_DIGEST_COUNT], const int operations[DH_OPERATION_COUNT]);
+void dh_capture_copy_policy_v2(int groups[DH_CAP_SUB_COUNT], int digests[DH_DIGEST_COUNT], int operations[DH_OPERATION_COUNT]);
+
 // Complete validated snapshots are applied under one lock, outside App hit threads.
 // Return value reports the compatibility mirror write, not daemon persistence.
 int dh_capture_apply_policy(const int groups[DH_CAP_SUB_COUNT], const int digests[DH_DIGEST_COUNT]);

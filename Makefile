@@ -34,6 +34,17 @@ test-capture-policy:
 		./build/digest_capture_runtime_test build/digest-runtime-test.conf; \
 	fi
 
+.PHONY: test-capture-operations
+# Self-owned CommonCrypto wrapper fixtures; no physical installation claim.
+test-capture-operations:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: crypto operation fixtures need macOS CommonCrypto"; else \
+		mkdir -p build && \
+		xcrun clang -std=c11 -Wall -Wextra -Werror -pthread src/core/dh_capture.c tests/capture_operation_policy_test.c -o build/capture_operation_policy_test && \
+		./build/capture_operation_policy_test build/capture-operation-policy.conf && \
+		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c tests/crypto_operation_capture_test.m -o build/crypto_operation_capture_test && \
+		./build/crypto_operation_capture_test build/crypto-operation-test.conf; \
+	fi
+
 .PHONY: test-capture-settings
 test-capture-settings:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture settings fixture needs macOS Foundation"; else \
