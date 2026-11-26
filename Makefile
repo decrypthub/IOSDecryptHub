@@ -22,6 +22,17 @@ VERSION := 1.28.52
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
 .PHONY: test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime
+.PHONY: test-capture-policy
+
+# Self-owned digest vectors; no devices or running App processes are touched.
+test-capture-policy:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture runtime fixture needs macOS CommonCrypto"; else \
+		mkdir -p build && \
+		xcrun clang -std=c11 -Wall -Wextra -Werror -pthread src/core/dh_capture.c tests/capture_digest_policy_test.c -o build/capture_policy_test && \
+		./build/capture_policy_test build/capture-policy-test.conf && \
+		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -Isrc/server -framework Foundation src/core/dh_capture.c tests/digest_capture_runtime_test.m -o build/digest_capture_runtime_test && \
+		./build/digest_capture_runtime_test build/digest-runtime-test.conf; \
+	fi
 .PHONY: test-operation-runtime test-unwind-recipes test-unwind-recipes-ios-build
 .PHONY: test-swift-runtime test-dispatch-entry-runtime
 .PHONY: test-control-runtime test-control-breakpoint-forward

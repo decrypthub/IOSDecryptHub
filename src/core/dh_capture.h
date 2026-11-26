@@ -35,6 +35,19 @@ typedef enum {
 
 #define DH_CAP_CAT_COUNT 9   // = DHCategoryOther + 1 (含 Network / Keychain)
 
+// Stable second-level digest keys. Keep legacy dh_cap_sub indices unchanged.
+typedef enum {
+    DH_DIGEST_MD2 = 0, DH_DIGEST_MD4, DH_DIGEST_MD5, DH_DIGEST_SHA1,
+    DH_DIGEST_SHA224, DH_DIGEST_SHA256, DH_DIGEST_SHA384, DH_DIGEST_SHA512,
+    DH_DIGEST_COUNT
+} dh_cap_digest;
+
+const char *dh_capture_digest_name(dh_cap_digest digest);
+int dh_capture_digest_configured(dh_cap_digest digest);
+int dh_capture_digest_enabled(dh_cap_digest digest);
+unsigned long long dh_capture_digest_epoch(dh_cap_digest digest);
+void dh_capture_set_digest(dh_cap_digest digest, int on);
+
 // 从沙箱加载持久化配置(应在安装 hook 之前调用)。confPath = .dh_capture.conf 绝对路径;
 // 文件不存在或格式不符则用「全部开启 / 不暂停」的默认值。
 void dh_capture_load(const char *confPath);
