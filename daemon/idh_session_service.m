@@ -744,7 +744,11 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
             NSMutableSet *set=[NSMutableSet new];for(id item in requested){NSString *g=identifier(item);if(!g || [set containsObject:g])return failure(@"invalid_process_set");[set addObject:g];}
             NSMutableSet *actual=[NSMutableSet new];NSMutableArray *pids=[NSMutableArray new];
             for(NSDictionary *entry in live){[actual addObject:entry[@"processGeneration"]];[pids addObject:entry[@"pid"]];}
-            if(![actual isEqualToSet:set])return failure(@"stale_generation");expectedPids=pids;
+            if(![actual isEqualToSet:set])return failure(@"stale_generation");
+            // An empty Agent registry (e.g. suspended past heartbeat TTL) is
+            // not an empty OS process set. Keep the generation-set check, but
+            // let confirmed App recovery enumerate its exact executable path.
+            expectedPids=live.count?pids:nil;
         }
         NSMutableDictionary *result=[idh_app_control(bundle,[tool isEqual:@"relaunch_app"],expectedPids) mutableCopy];
         result[@"observedProcesses"]=live;return result;
