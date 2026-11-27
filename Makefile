@@ -488,3 +488,7 @@ clean:
 	rm -rf build/
 
 .PHONY: all linux mac sim dist clean deb deb-rootless deb-roothide test-updater test-package-update
+
+.PHONY: test-webkit-probe-bridge
+test-webkit-probe-bridge:
+	@python3 -B tests/webkit_probe_bridge_test.py

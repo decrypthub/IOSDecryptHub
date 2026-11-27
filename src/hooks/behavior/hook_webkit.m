@@ -195,6 +195,8 @@ static BOOL dh_wk_probe_host_matches(NSString *host, NSArray<NSString *> *patter
 }
 
 static BOOL dh_wk_probe_should_report(NSString *urlString) {
+    // The current process task owns policy, including messages from existing pages.
+    if (!dh_webkit_probe_enabled()) return NO;
     if (!urlString.length) return YES;
     dh_wk_probe_ensure_lock();
     [g_dh_wk_probe_lock lock];
@@ -268,25 +270,14 @@ static NSDictionary *dh_wk_probe_sanitize(NSDictionary *payload) {
 static _Thread_local int g_dh_wk_probe_installing = 0;
 
 static NSString *dh_wk_probe_js(void) {
-    NSArray *allow = nil, *deny = nil;
-    dh_wk_probe_ensure_lock();
-    [g_dh_wk_probe_lock lock];
-    allow = [g_dh_wk_probe_allow copy] ?: @[];
-    deny  = [g_dh_wk_probe_deny copy] ?: @[];
-    [g_dh_wk_probe_lock unlock];
-    NSData *allowData = [NSJSONSerialization dataWithJSONObject:allow options:0 error:nil];
-    NSData *denyData = [NSJSONSerialization dataWithJSONObject:deny options:0 error:nil];
     NSData *nameData = [NSJSONSerialization dataWithJSONObject:@[kDHWKProbeName] options:0 error:nil];
-    NSString *allowJSON = allowData ? [[NSString alloc] initWithData:allowData encoding:NSUTF8StringEncoding] : @"[]";
-    NSString *denyJSON = denyData ? [[NSString alloc] initWithData:denyData encoding:NSUTF8StringEncoding] : @"[]";
     NSString *nameJSON = nameData ? [[NSString alloc] initWithData:nameData encoding:NSUTF8StringEncoding] : @"[\"probe\"]";
     if (nameJSON.length >= 2) nameJSON = [nameJSON substringWithRange:NSMakeRange(1, nameJSON.length - 2)];
 
     static const char *body =
         "function clip(v,n){try{if(v==null)return null;if(typeof v==='string')return v.length>n?v.slice(0,n)+'...':v;if(typeof v==='object')return JSON.stringify(v).slice(0,n);return String(v).slice(0,n);}catch(e){return null;}}\n"
         "function hdrs(h){var o={};try{if(!h)return o;if(h.forEach)h.forEach(function(v,k){o[k]=String(v);});else for(var k in h)o[k]=String(h[k]);}catch(e){}return o;}\n"
-        "function shouldReport(u){try{var h=new URL(u,location.href).hostname.toLowerCase();var i;if(DENY.length)for(i=0;i<DENY.length;i++){var d=String(DENY[i]).toLowerCase();if(h===d||h.slice(-(d.length+1))==='.'+d)return false;}if(ALLOW.length){for(i=0;i<ALLOW.length;i++){var a=String(ALLOW[i]).toLowerCase();if(h===a||h.slice(-(a.length+1))==='.'+a)return true;}return false;}return true;}catch(e){return true;}}\n"
-        "function report(kind,data){try{data=Object.assign({kind:kind,ts:Date.now()},data||{});if(data.url)data.url=new URL(data.url,location.href).href;if(!shouldReport(data.url))return;window.webkit.messageHandlers[NAME].postMessage(data);}catch(e){}}\n"
+        "function report(kind,data){try{data=Object.assign({kind:kind,ts:Date.now()},data||{});data.url=new URL(data.url||location.href,location.href).href;window.webkit.messageHandlers[NAME].postMessage(data);}catch(e){}}\n"
         "var MAX=8192;\n"
         "var of=window.fetch;if(of)window.fetch=function(input,init){var url=(typeof input==='string')?input:(input&&input.url)||'';var method=(init&&init.method)||(input&&input.method)||'GET';var hs={};try{if(input&&input.headers)hs=hdrs(input.headers);if(init&&init.headers){var ih=hdrs(init.headers);for(var k in ih)hs[k]=ih[k];}}catch(e){}var body=(init&&init.body);if(body!=null&&typeof body!=='string')try{body=String(body);}catch(e){body=null;}report('fetch.request',{url:url,method:method,headers:hs,body:clip(body,MAX)});return of.apply(this,arguments).then(function(r){try{var rh=hdrs(r.headers);if(r.clone)r.clone().text().then(function(t){report('fetch.response',{url:r.url||url,status:r.status,headers:rh,body:clip(t,MAX)});});else report('fetch.response',{url:r.url||url,status:r.status,headers:rh});}catch(e){}return r;});};\n"
         "var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send,oh=XMLHttpRequest.prototype.setRequestHeader;\n"
@@ -300,8 +291,8 @@ static NSString *dh_wk_probe_js(void) {
         "['log','info','warn','error'].forEach(function(level){var oc=console[level];if(oc)console[level]=function(){try{var a=[];for(var i=0;i<arguments.length;i++)a.push(clip(arguments[i],MAX));report('console',{url:location.href,level:level,args:a});}catch(e){}return oc.apply(console,arguments);};});\n"
         "if(window.crypto&&crypto.subtle){var cs=crypto.subtle;['digest','encrypt','decrypt','sign','verify','deriveBits','importKey','exportKey'].forEach(function(m){var of=cs[m];if(!of)return;try{cs[m]=function(){var a=arguments;try{var al=a[0];var nm=(al&&(al.name||al))||'';report('crypto.'+m,{url:location.href,algorithm:String(nm),argc:a.length});}catch(e){}return of.apply(cs,a);};}catch(e){}});}\n"
         "if(navigator.sendBeacon){var ob=navigator.sendBeacon;navigator.sendBeacon=function(u,d){try{report('beacon',{url:String(u),body:clip(typeof d==='string'?d:null,MAX)});}catch(e){}return ob.apply(navigator,arguments);};}\n";
-    return [NSString stringWithFormat:@"(function(){var ALLOW=%@;var DENY=%@;var NAME=%@;%s})();",
-            allowJSON, denyJSON, nameJSON, body];
+    return [NSString stringWithFormat:@"(function(){var NAME=%@;%s})();",
+            nameJSON, body];
 }
 
 static void dh_wk_probe_install_configuration(id configuration) {
