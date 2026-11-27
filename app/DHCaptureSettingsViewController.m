@@ -45,7 +45,7 @@ static NSString *captureStatus(NSDictionary *snapshot) {
     editor.view=text;
     __weak typeof(self) weakSelf=self;
     editor.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"应用到草稿" style:UIBarButtonItemStyleDone target:nil action:nil];
-    editor.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithHandler:^(__unused UIAction *action) {
+    editor.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithTitle:@"应用到草稿" image:nil identifier:nil handler:^(__unused UIAction *action) {
         id next=text.text ?: @"";
         if (list) {NSMutableArray *lines=[NSMutableArray new];for(NSString *line in [text.text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) if(line.length)[lines addObject:line];next=lines;}
         if ([f[@"type"] isEqual:@"number"]) {NSScanner *scanner=[NSScanner scannerWithString:text.text];long long n=0;if(![scanner scanLongLong:&n] || !scanner.isAtEnd || n<0) next=NSNull.null;else next=@(n);}
@@ -64,7 +64,7 @@ static NSString *captureStatus(NSDictionary *snapshot) {
 @property(nonatomic,copy) void (^applySections)(NSArray *);
 @end
 @implementation DHImportSectionsController
-- (void)viewDidLoad {[super viewDidLoad];self.title=@"选择导入板块";self.selected=[NSMutableSet setWithArray:DHAppSettingsSections()];__weak typeof(self) weakSelf=self;self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"载入草稿" style:UIBarButtonItemStyleDone target:nil action:nil];self.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithHandler:^(__unused UIAction *action){if(weakSelf.selected.count)weakSelf.applySections(weakSelf.selected.allObjects);[weakSelf.navigationController popViewControllerAnimated:YES];}];}
+- (void)viewDidLoad {[super viewDidLoad];self.title=@"选择导入板块";self.selected=[NSMutableSet setWithArray:DHAppSettingsSections()];__weak typeof(self) weakSelf=self;self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"载入草稿" style:UIBarButtonItemStyleDone target:nil action:nil];self.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithTitle:@"载入草稿" image:nil identifier:nil handler:^(__unused UIAction *action){if(weakSelf.selected.count)weakSelf.applySections(weakSelf.selected.allObjects);[weakSelf.navigationController popViewControllerAnimated:YES];}];}
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(__unused NSInteger)section {return 4;}
 - (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];cell.textLabel.text=@[@"Hook采集",@"噪声规则",@"伪装与绕过",@"日志保留"][path.row];cell.accessoryType=[self.selected containsObject:DHAppSettingsSections()[path.row]]?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;return cell;}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {[tableView deselectRowAtIndexPath:path animated:YES];NSString *key=DHAppSettingsSections()[path.row];if([self.selected containsObject:key])[self.selected removeObject:key];else[self.selected addObject:key];self.navigationItem.rightBarButtonItem.enabled=self.selected.count>0;[tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];}
@@ -305,14 +305,14 @@ static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draf
     if (extra==1 && path.row==2) {
         __weak DHSettingFieldsController *weakEditor=editor;
         editor.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"随机草稿" style:UIBarButtonItemStylePlain target:nil action:nil];
-        editor.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithHandler:^(__unused UIAction *action) {
+        editor.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithTitle:@"随机草稿" image:nil identifier:nil handler:^(__unused UIAction *action) {
             typeof(self) strongSelf=weakSelf;DHSettingFieldsController *visible=weakEditor;
             if(!strongSelf || !visible || strongSelf->_working)return;
             NSDictionary *saved=policyCopy(record);[record addEntriesFromDictionary:DHDeviceProfileGenerate()[@"profile"]];
             if(!DHAppSettingsValidate(strongSelf->_draft)){[record removeAllObjects];[record addEntriesFromDictionary:saved];return;}
             [strongSelf updateSave];[visible.tableView reloadData];
         }];
-        UILabel *note=[UILabel new];note.text=@"随机生成六个草稿字段；不会自动启用或保存。检查后返回上一页保存配置。";note.numberOfLines=0;note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];note.textColor=UIColor.secondaryLabelColor;note.frame=CGRectMake(0,0,self.view.bounds.size.width,85);editor.tableView.tableFooterView=note;
+        UILabel *note=[UILabel new];note.text=@"随机生成六个草稿字段；不会自动启用或保存。检查后返回上一页保存配置。";note.numberOfLines=0;note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];note.textColor=UIColor.secondaryLabelColor;CGFloat width=self.view.bounds.size.width;CGFloat height=MAX(80,[note sizeThatFits:CGSizeMake(width-40,CGFLOAT_MAX)].height+24);UIView *footer=[[UIView alloc] initWithFrame:CGRectMake(0,0,width,height)];note.frame=CGRectInset(footer.bounds,20,12);note.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;[footer addSubview:note];editor.tableView.tableFooterView=footer;
     }
     [self.navigationController pushViewController:editor animated:YES];
 }
