@@ -62,12 +62,29 @@ static NSString *captureStatus(NSDictionary *snapshot) {
 @interface DHImportSectionsController : UITableViewController
 @property(nonatomic,strong) NSMutableSet *selected;
 @property(nonatomic,copy) void (^applySections)(NSArray *);
+@property(nonatomic,copy) NSString *(^previewSections)(NSArray *);
 @end
 @implementation DHImportSectionsController
-- (void)viewDidLoad {[super viewDidLoad];self.title=@"选择导入板块";self.selected=[NSMutableSet setWithArray:DHAppSettingsSections()];__weak typeof(self) weakSelf=self;self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"载入草稿" style:UIBarButtonItemStyleDone target:nil action:nil];self.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithTitle:@"载入草稿" image:nil identifier:nil handler:^(__unused UIAction *action){if(weakSelf.selected.count)weakSelf.applySections(weakSelf.selected.allObjects);[weakSelf.navigationController popViewControllerAnimated:YES];}];}
+- (void)viewDidLoad {
+    [super viewDidLoad];self.title=@"选择导入板块";self.selected=[NSMutableSet setWithArray:DHAppSettingsSections()];
+    __weak typeof(self) weakSelf=self;
+    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"载入草稿" style:UIBarButtonItemStyleDone target:nil action:nil];
+    self.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithTitle:@"载入草稿" image:nil identifier:nil handler:^(__unused UIAction *action){
+        typeof(self) strongSelf=weakSelf;if(!strongSelf || !strongSelf.selected.count)return;
+        NSArray *sections=[strongSelf.selected.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        NSString *message=strongSelf.previewSections?strongSelf.previewSections(sections):@"仅替换所选板块的本地草稿，不保存到设备。";
+        UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"检查导入覆盖范围" message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消，保留草稿" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确认载入草稿" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *item){strongSelf.applySections(sections);[strongSelf.navigationController popViewControllerAnimated:YES];}]];
+        [strongSelf presentViewController:alert animated:YES completion:nil];
+    }];
+}
+- (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(__unused NSInteger)section {
+    return self.previewSections?self.previewSections(self.selected.allObjects):@"只载入草稿；检查后明确保存才会应用。";
+}
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(__unused NSInteger)section {return 4;}
 - (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];cell.textLabel.text=@[@"Hook采集",@"噪声规则",@"伪装与绕过",@"日志保留"][path.row];cell.accessoryType=[self.selected containsObject:DHAppSettingsSections()[path.row]]?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;return cell;}
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {[tableView deselectRowAtIndexPath:path animated:YES];NSString *key=DHAppSettingsSections()[path.row];if([self.selected containsObject:key])[self.selected removeObject:key];else[self.selected addObject:key];self.navigationItem.rightBarButtonItem.enabled=self.selected.count>0;[tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {[tableView deselectRowAtIndexPath:path animated:YES];NSString *key=DHAppSettingsSections()[path.row];if([self.selected containsObject:key])[self.selected removeObject:key];else[self.selected addObject:key];self.navigationItem.rightBarButtonItem.enabled=self.selected.count>0;[tableView reloadData];}
 @end
 
 static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draft, NSDictionary *current) {
@@ -328,6 +345,13 @@ static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draf
     NSURL *url=urls.firstObject;if(!url || !_draft)return;NSData *data=[NSData dataWithContentsOfURL:url];id document=data.length && data.length<=128*1024?[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]:nil;
     NSDictionary *checked=DHAppSettingsValidate(document);if(!checked){_error=@"请选择当前版本的完整配置JSON；旧版本、无效字段或超限内容不会转换。";[self.tableView reloadData];return;}
     _generation++;DHImportSectionsController *selection=[[DHImportSectionsController alloc] initWithStyle:UITableViewStyleInsetGrouped];__weak typeof(self) weakSelf=self;
+    selection.previewSections=^NSString *(NSArray *sections){
+        typeof(self) strongSelf=weakSelf;if(!strongSelf)return @"设置页已关闭，取消导入。";
+        NSDictionary *labels=@{@"capture":@"Hook采集",@"noise":@"噪声",@"spoof":@"伪装",@"logging":@"日志"};
+        NSMutableArray *names=[NSMutableArray array];NSUInteger changed=0,overwritten=0;
+        for(NSString *key in sections){[names addObject:labels[key] ?: key];BOOL replaces=![strongSelf->_draft[key] isEqual:checked[key]];changed+=replaces;overwritten+=replaces && ![strongSelf->_draft[key] isEqual:strongSelf->_snapshot[@"settings"][key]];}
+        return [NSString stringWithFormat:@"所选板块：%@。将替换%lu个板块，其中%lu个含未保存修改。其他板块保留。仅载入本地草稿，不保存到设备。",[names componentsJoinedByString:@"、"],(unsigned long)changed,(unsigned long)overwritten];
+    };
     selection.applySections=^(NSArray *sections){typeof(self) strongSelf=weakSelf;if(!strongSelf)return;NSDictionary *next=DHAppSettingsImportSections(strongSelf->_draft,checked,sections);if(next){strongSelf->_draft=(NSMutableDictionary *)policyCopy(next);strongSelf->_error=@"已载入草稿，检查后保存才会生效。";[strongSelf updateSave];[strongSelf.tableView reloadData];}};
     [self.navigationController pushViewController:selection animated:YES];
 }

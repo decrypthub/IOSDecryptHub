@@ -958,12 +958,21 @@ class DHAppSettingsDraft {
   }
   edit(text) { this.text=text; this.epoch++; }
   set(path,value) { const doc=this.document(); let p=doc; for(const k of path.slice(0,-1)) p=p[k]; p[path.at(-1)]=value; DHAppSettingsDraft.validate(doc,this.base.catalogue,this.base.maxDocumentBytes); this.edit(JSON.stringify(doc,null,2)); }
-  import(text,sections) {
-    const incoming=JSON.parse(text); DHAppSettingsDraft.validate(incoming,this.base.catalogue,this.base.maxDocumentBytes);
-    if(!sections.length || new Set(sections).size!==sections.length || !sections.every(s=>DHAppSettingsDraft.sections.includes(s))) throw new Error('至少选择一个导入板块');
-    const doc=this.document(); for(const s of sections) doc[s]=incoming[s];
-    DHAppSettingsDraft.validate(doc,this.base.catalogue,this.base.maxDocumentBytes); this.edit(JSON.stringify(doc,null,2));
+  static changedPaths(a,b,path=[]) {
+    if(JSON.stringify(a)===JSON.stringify(b))return [];
+    if(a && b && typeof a==='object' && typeof b==='object' && !Array.isArray(a) && !Array.isArray(b))return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>this.changedPaths(a[k],b[k],[...path,k]));
+    return [path];
   }
+  importPreview(text,sections) {
+    const incoming=JSON.parse(text); DHAppSettingsDraft.validate(incoming,this.base.catalogue,this.base.maxDocumentBytes);
+    if(!sections.length || new Set(sections).size!==sections.length || !sections.every(s=>DHAppSettingsDraft.sections.includes(s)))throw new Error('至少选择一个导入板块');
+    const current=this.document(),doc=JSON.parse(JSON.stringify(current));for(const s of sections)doc[s]=incoming[s];
+    DHAppSettingsDraft.validate(doc,this.base.catalogue,this.base.maxDocumentBytes);
+    const paths=DHAppSettingsDraft.changedPaths(current,doc),dirty=DHAppSettingsDraft.changedPaths(this.base.settings,current),replaced=new Set(paths.map(p=>JSON.stringify(p)));
+    const overwritten=dirty.filter(p=>replaced.has(JSON.stringify(p)));
+    return {document:doc,paths,overwritten,retainedDraftCount:dirty.length-overwritten.length,sections:[...sections]};
+  }
+  import(text,sections) { const plan=this.importPreview(text,sections);this.edit(JSON.stringify(plan.document,null,2)); }
   async load() {
     const epoch=this.epoch;
     const next=await this.request();
@@ -1283,7 +1292,7 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
       const hb=$('healthbar'); const h=stats.health||{};
       if (h.summary) {
         hb.style.display='block';
-        hb.innerHTML='失效: '+escapeHTML(h.summary)+'<span class="hint">→ 点击查看审查日志并提交 Issue</span>';
+        hb.innerHTML='当前进程诊断: '+escapeHTML(h.summary)+'<span class="hint">→ 点击查看审查日志并提交 Issue</span>';
       } else { hb.style.display='none'; hb.textContent=''; }
       const dl=$('dlAll'); if(dl){ dl.textContent = '下载全部日志'+(stats.logBytes ? ' ('+fmtSize(stats.logBytes)+')' : ''); dl.href = dlUrl('/download'); }
       setOffline(false);
@@ -1408,7 +1417,7 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
   }
   function renderList(cached) {
     const n = listEntries.length;
-    $('count').textContent = n+' / '+(stats.total||0)+' 条'+(cached?' · 断连前缓存':'');
+    $('count').textContent = '本页 '+n+' 条（当前进程缓存）'+(cached?' · 断连前缓存':'');
     if (!n) { $('list').innerHTML = '<div class="empty">该分类还没有记录…<br>在 App 里触发对应操作看看?</div>'; return; }
     let html = cached ? '<div class="empty" style="padding:9px 14px;color:#b0b8c4;text-align:left;border-bottom:1px solid #414a59;">服务不可达 — 以下为浏览器缓存的断连前数据</div>' : '';
     html += listEntries.map(rowHTML).join('');
@@ -1982,7 +1991,10 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
     try {
       if(f.size>settingsEditor.base.maxDocumentBytes)throw new Error('文件超过配置大小限制');
       const sections=[...document.querySelectorAll('[data-import-section]:checked')].map(e=>e.dataset.importSection);
-      settingsEditor.import(await f.text(),sections);renderSettingsDraft();settingsNotice('已导入 '+sections.join(' / ')+' 到草稿；其他板块保持原样，未保存。');
+      const text=await f.text(),plan=settingsEditor.importPreview(text,sections);
+      const details='将导入 '+sections.join(' / ')+'，替换 '+plan.paths.length+' 项，覆盖 '+plan.overwritten.length+' 项未保存修改；保留其他草稿 '+plan.retainedDraftCount+' 项。\n'+plan.paths.slice(0,6).map(p=>p.join('.')).join('\n')+(plan.paths.length>6?'\n…':'')+'\n仅载入草稿，不保存到设备。继续？';
+      if(!confirm(details)){settingsNotice('已取消导入，原草稿保持不变。');return;}
+      settingsEditor.import(text,sections);renderSettingsDraft();settingsNotice('已导入 '+sections.join(' / ')+' 到草稿；其他板块保持原样，未保存。');
     }catch(e){settingsNotice('导入失败：'+e.message+'；原草稿保留。');}
   });
   $('rawSave').addEventListener('click',()=>{try{settingsEditor.document();renderSettingsDraft();settingsNotice('JSON 校验通过；点击底部「保存到设备」才会写入。');}catch(e){settingsNotice(e.message);}});

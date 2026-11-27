@@ -202,13 +202,13 @@ static NSString *categoryText(NSUInteger category) {
 }
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section != 1) return nil;
-    if (_errorText.length) return _errorText;
+    if (_errorText.length) return _page ? [NSString stringWithFormat:@"%@ · %@", DHHistoryPagePosition(_page, _newerCursors.count + 1), _errorText] : _errorText;
     if (!_page) return @"正在读取记录…";
     if (!_events.count) return @"暂无已保存记录。";
-    if (!_visibleEvents.count && _toolProbeCount) return @"本页工具相关探测已折叠，可在上方展开；记录未删除。更早记录仍可翻页查看。";
+    if (!_visibleEvents.count && _toolProbeCount) return [NSString stringWithFormat:@"%@ · 本页工具相关探测已折叠，可在上方展开；记录未删除。", DHHistoryPagePosition(_page, _newerCursors.count + 1)];
     NSString *mode = _before ? @"历史页" : (_paused ? @"刷新已暂停" : @"实时刷新");
-    return [NSString stringWithFormat:@"共 %@ 条 · 当前 %lu 条 · %@。暂停刷新仅影响此页，不停止采集。",
-        _page[@"summary"][@"count"], (unsigned long)_events.count, mode];
+    return [NSString stringWithFormat:@"%@ · 共 %@ 条 · 当前 %lu 条 · %@。暂停刷新仅影响此页，不停止采集。",
+        DHHistoryPagePosition(_page, _newerCursors.count + 1), _page[@"summary"][@"count"], (unsigned long)_events.count, mode];
 }
 
 - (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -228,7 +228,7 @@ static NSString *categoryText(NSUInteger category) {
             else cell.detailTextLabel.text = @"当前无在线 Agent，已存记录仍可查看";
         } else if (indexPath.row == 1) {
             cell.textLabel.text = _bundleId;
-            cell.detailTextLabel.text = _page ? [NSString stringWithFormat:@"%@ 条已保存记录",_page[@"summary"][@"count"]] : @"正在读取…";
+            cell.detailTextLabel.text = _page ? [NSString stringWithFormat:@"%@ 条已保存记录 · %@",_page[@"summary"][@"count"],DHHistoryPagePosition(_page, _newerCursors.count + 1)] : @"正在读取…";
         } else {
             cell.textLabel.text = [NSString stringWithFormat:@"工具相关探测 · %lu 条",(unsigned long)_toolProbeCount];
             cell.detailTextLabel.text = _showToolProbes ? @"已展开，点按收起。按地址/路径归类，不认定来源。" : @"已折叠，点按展开。仅改变显示，不删除原始记录。";

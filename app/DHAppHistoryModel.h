@@ -49,3 +49,10 @@ static inline NSNumber *DHHistoryOlderCursor(NSDictionary *page) {
     return [page[@"hasOlder"] boolValue] && [oldest isKindOfClass:NSNumber.class] &&
         oldest.unsignedLongLongValue ? oldest : nil;
 }
+
+// Page position uses raw page bounds, so display grouping cannot erase it.
+static inline NSString *DHHistoryPagePosition(NSDictionary *page, NSUInteger pageNumber) {
+    NSUInteger number = MAX((NSUInteger)1, pageNumber);
+    if (![page[@"events"] count]) return [NSString stringWithFormat:@"第%lu页 · 暂无记录", (unsigned long)number];
+    return [NSString stringWithFormat:@"第%lu页 · #%@–#%@", (unsigned long)number, page[@"oldestSeq"], page[@"latestSeq"]];
+}

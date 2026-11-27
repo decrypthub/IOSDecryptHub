@@ -90,6 +90,7 @@ static NSDictionary *IDHSessionRequest(NSDictionary *request) {
 - (instancetype)init { if((self=[super init])){_bundleId=@"gone";_events=@[];_newerCursors=[NSMutableArray array];_requests=dispatch_queue_create("owned.history.fixture",0);self.tableView=[FixtureTable new];}return self; }
 - (void)updateControls {}
 '''
+transport += '#define POSITION ' + ('1' if 'DHHistoryPagePosition' in model else '0') + '\n'
 main = r'''
 @end
 static BOOL settle(HistoryFixture *c) {
@@ -145,9 +146,14 @@ int main(void){@autoreleasepool{
  probeGrouping &= DHHistoryIsToolProbe(@{@"category":@5,@"algorithm":@"stat",@"detail":@"/var/jb/usr/lib/IOSDecryptHub/config/enabledBundles.plist"});
  probeGrouping &= !DHHistoryIsToolProbe(@{@"category":@5,@"algorithm":@"stat",@"detail":@"/var/jb/usr/lib/IOSDecryptHub/config-other"});
  #endif
- NSDictionary *facts=@{@"recordedOnlyAppSelectable":@(selectable),@"readsEventsWithoutSessionOrAgent":@(history),@"requestIsReadOnlyAndBounded":@(requestBounded),@"failedNavigationKeepsPageAndCursor":@(failureAtomic),@"olderNewerLatestNavigation":@(paging),@"wrongBundleAndInvalidSequenceRejected":@(pageGuards),@"unchangedPollDoesNotRedraw":@(stablePoll),@"probeGroupingPreservesRawRecords":@(probeGrouping)};
+ BOOL pagePosition=NO;
+ #if POSITION
+ NSDictionary *positionPage=@{@"events":@[@{}],@"oldestSeq":@100,@"latestSeq":@199};
+ pagePosition=[DHHistoryPagePosition(positionPage,2) isEqual:@"第2页 · #100–#199"] && [DHHistoryPagePosition(@{@"events":@[]},0) isEqual:@"第1页 · 暂无记录"];
+ #endif
+ NSDictionary *facts=@{@"recordedOnlyAppSelectable":@(selectable),@"readsEventsWithoutSessionOrAgent":@(history),@"requestIsReadOnlyAndBounded":@(requestBounded),@"failedNavigationKeepsPageAndCursor":@(failureAtomic),@"olderNewerLatestNavigation":@(paging),@"wrongBundleAndInvalidSequenceRejected":@(pageGuards),@"unchangedPollDoesNotRedraw":@(stablePoll),@"probeGroupingPreservesRawRecords":@(probeGrouping),@"rawPagePositionIndependentOfDisplay":@(pagePosition)};
  NSData *data=[NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys error:NULL];fwrite(data.bytes,1,data.length,stdout);putchar(10);
- return selectable&&history&&requestBounded&&failureAtomic&&paging&&pageGuards&&stablePoll&&probeGrouping?0:1;
+ return selectable&&history&&requestBounded&&failureAtomic&&paging&&pageGuards&&stablePoll&&probeGrouping&&pagePosition?0:1;
 }}
 '''
 with tempfile.TemporaryDirectory(prefix='idh-manager-history-') as temp:

@@ -33,6 +33,9 @@ assert.equal(editor.document().capture.groups.DIGEST.leaves.SHA256,true);assert.
 await editor.save();assert.equal(editor.dirty,false);assert.equal(editor.base.status,'pending');assert.equal(server.settings.capture.groups.DIGEST.enabled,false);assert.equal(server.settings.capture.groups.DIGEST.leaves.MD5,false);results.exactRevisionAndProcessSet=true;
 const incoming=clone(server.settings);incoming.logging.maxEntries=1234;incoming.noise.sys.patterns=['中文'];
 editor.import(JSON.stringify(incoming),['logging']);assert.equal(editor.document().logging.maxEntries,1234);assert.equal(editor.document().noise.sys.patterns.length,0);assert.equal(calls.length,2);results.fullDocumentSelectiveImportPreservesOtherSections=true;
+const previewBase=clone(editor.base.settings),previewDraft=clone(previewBase);previewDraft.logging.maxEntries=1235;previewDraft.noise.sys.enabled=true;
+editor.edit(JSON.stringify(previewDraft,null,2));const preview=editor.importPreview(JSON.stringify(previewBase),['logging']);assert.equal(preview.overwritten.length,1);assert.equal(preview.retainedDraftCount,1);assert.equal(preview.document.noise.sys.enabled,true);assert.equal(editor.document().logging.maxEntries,1235);results.importPreviewDoesNotOverwriteLocalWork=true;
+editor.edit(JSON.stringify({...previewBase,logging:{...previewBase.logging,maxEntries:1234}},null,2));
 const before=editor.text;const invalid=clone(incoming);invalid.logging.maxEntries=true;
 assert.throws(()=>editor.import(JSON.stringify(invalid),['logging']));assert.equal(editor.text,before);
 assert.throws(()=>editor.import('{"noise":{}}',['noise']));assert.equal(editor.text,before);
