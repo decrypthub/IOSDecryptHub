@@ -27,6 +27,10 @@ TARGET  := decrypt_helper.dylib
 test-agent-heartbeat:
 	@python3 -B tests/agent_heartbeat_transport_test.py $(if $(IDH_SDK_ROOT),--sdk-root "$(IDH_SDK_ROOT)",)
 
+.PHONY: test-dump-source-fence
+test-dump-source-fence:
+	@python3 -B tests/dump_source_fence_test.py
+
 .PHONY: test-device-api
 test-device-api:
 	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: device API contract requires macOS Foundation"; else \

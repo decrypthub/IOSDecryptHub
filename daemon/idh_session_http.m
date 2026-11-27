@@ -4,7 +4,9 @@
 #import "idh_device_api.h"
 #import "idh_device_apps.h"
 #import "../src/session/idh_session_ipc.h"
+#import "../src/session/idh_dump_fence.h"
 #include <errno.h>
+#include <limits.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -105,8 +107,52 @@ static int connectLoopback(uint16_t port) {
     return upstream;
 }
 
-static void relayUpstreamResponse(int client, int upstream) {
+static BOOL dumpReceiptMatches(NSData *header, NSDictionary *identity) {
+    NSString *text = [[NSString alloc] initWithData:header encoding:NSISOLatin1StringEncoding];
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\r\n"];
+    if (!lines.count || (![lines[0] hasPrefix:@"HTTP/1.1 "] && ![lines[0] hasPrefix:@"HTTP/1.0 "])) return NO;
+    NSString *generation = nil, *pid = nil;
+    NSUInteger generations = 0, pids = 0;
+    for (NSUInteger i = 1; i < lines.count; i++) {
+        NSString *line = lines[i];
+        if (!line.length || [line hasPrefix:@" "] || [line hasPrefix:@"\t"]) return NO;
+        NSRange split = [line rangeOfString:@":"];
+        if (split.location == NSNotFound) return NO;
+        NSString *name = [line substringToIndex:split.location].lowercaseString;
+        NSString *value = [[line substringFromIndex:NSMaxRange(split)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([name isEqual:@"x-idh-process-generation"]) { generation = value;generations++; }
+        if ([name isEqual:@"x-idh-process-pid"]) { pid = value;pids++; }
+    }
+    if (generations != 1 || pids != 1 || ![generation isEqual:identity[@"processGeneration"]] || !pid.length || pid.length > 10) return NO;
+    if ([pid rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) return NO;
+    NSScanner *scanner = [NSScanner scannerWithString:pid];
+    unsigned long long number = 0;
+    return [scanner scanUnsignedLongLong:&number] && scanner.isAtEnd && number > 1 && number <= INT_MAX && number == [identity[@"pid"] unsignedLongLongValue];
+}
+
+static void relayUpstreamResponse(int client, int upstream, NSDictionary *dumpIdentity) {
     char bytes[16384];
+    if (dumpIdentity) {
+        // Buffer only bounded headers. Neither JSON nor binary bytes from an
+        // unproved/port-reused source may escape before validating its receipt.
+        NSMutableData *initial = [NSMutableData new];
+        NSData *separator = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+        NSRange split = NSMakeRange(NSNotFound, 0);
+        while (split.location == NSNotFound && initial.length < 8192) {
+            ssize_t count = recv(upstream, bytes, MIN(sizeof(bytes), 8192-initial.length), 0);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            [initial appendBytes:bytes length:(NSUInteger)count];
+            split = [initial rangeOfData:separator options:0 range:NSMakeRange(0, initial.length)];
+        }
+        if (split.location == NSNotFound || !dumpReceiptMatches([initial subdataWithRange:NSMakeRange(0, split.location)], dumpIdentity)) {
+            sendHTTP(client, 409, @"Conflict", @{@"ok":@NO,@"error":@"process_source_mismatch"});
+            return;
+        }
+        // Forward actual upstream headers unchanged; never synthesize the
+        // expected identity as if it were an observed receiving Agent receipt.
+        if (!IDHSessionWriteBytes(client, initial.bytes, initial.length)) return;
+    }
     for (;;) {
         ssize_t count = recv(upstream, bytes, sizeof(bytes), 0);
         if (count < 0 && errno == EINTR) continue;
@@ -133,6 +179,12 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
         sendHTTP(fd, 404, @"Not Found", nil);
         return;
     }
+    BOOL dumpRoute = IDHIsDumpRoute([@"/api/" stringByAppendingString:toolPath]);
+    NSDictionary *dumpFence = dumpRoute ? IDHDumpFenceQuery(targetQuery(target)) : nil;
+    if (dumpRoute && ![dumpFence[@"ok"] boolValue]) {
+        sendHTTP(fd, 400, @"Bad Request", dumpFence);
+        return;
+    }
     if (headers[@"transfer-encoding"]) {
         sendHTTP(fd, 400, @"Bad Request", nil);
         return;
@@ -154,10 +206,14 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
 
     __block NSDictionary *identity;
     dispatch_sync(stateQueue, ^{
-        identity = [service read:@"get_process_identity" arguments:@{@"bundleId": bundle}];
+        NSMutableDictionary *arguments = [@{@"bundleId":bundle} mutableCopy];
+        if (dumpRoute) arguments[@"processGeneration"] = dumpFence[@"processGeneration"];
+        identity = [service read:@"get_process_identity" arguments:arguments];
     });
     if (![identity[@"ok"] boolValue]) {
-        sendResult(fd, identity);
+        if (dumpRoute && [@[@"stale_generation",@"pid_reused",@"process_generation_required",@"not_online"] containsObject:identity[@"error"] ?: @""])
+            sendHTTP(fd, 409, @"Conflict", identity);
+        else sendResult(fd, identity);
         return;
     }
     NSNumber *portNumber = identity[@"httpPort"];
@@ -185,7 +241,7 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
     NSData *headerData = [request dataUsingEncoding:NSUTF8StringEncoding];
     BOOL sent = IDHSessionWriteBytes(upstream, headerData.bytes, headerData.length);
     if (sent && length) sent = IDHSessionWriteBytes(upstream, body.bytes, body.length);
-    if (sent) relayUpstreamResponse(fd, upstream);
+    if (sent) relayUpstreamResponse(fd, upstream, dumpRoute ? identity : nil);
     close(upstream);
 }
 
