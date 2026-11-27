@@ -123,7 +123,7 @@
             [self->_saving removeObject:bundle];
             if([data[@"scope"] isKindOfClass:NSArray.class])self->_scope=[NSSet setWithArray:data[@"scope"]];
             else {
-                UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"注入许可未保存" message:DHDeviceErrorText(reply) preferredStyle:UIAlertControllerStyleAlert];
+                UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"注入许可结果未确认" message:DHDeviceErrorText(reply) preferredStyle:UIAlertControllerStyleAlert];
                 [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
                 [self presentViewController:alert animated:YES completion:nil];
             }

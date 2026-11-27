@@ -62,7 +62,7 @@ static NSArray<NSString *> *deviceLANAddresses(void) {
             self->_working=NO;
             if(![reply[@"ok"] boolValue]){
                 NSString *code=[reply[@"error"] isKindOfClass:NSString.class]?reply[@"error"]:@"device_unavailable";
-                UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"设置未保存" message:code preferredStyle:UIAlertControllerStyleAlert];
+                UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"设置结果未确认" message:code preferredStyle:UIAlertControllerStyleAlert];
                 [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:alert animated:YES completion:nil];
             }
             [self refresh];

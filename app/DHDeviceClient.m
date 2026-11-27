@@ -5,7 +5,14 @@ NSDictionary *DHDeviceRequest(NSString *operation, NSDictionary *arguments) {
     NSString *requestID = NSUUID.UUID.UUIDString;
     NSDictionary *request = @{@"protocol":@"idh.device/1", @"requestId":requestID,
                               @"operation":operation, @"arguments":arguments};
-    NSDictionary *response = IDHSessionRequest(@{@"action":@"device_request", @"request":request});
+    NSDictionary *response = IDHSessionRequestWithTimeout(@{@"action":@"device_request", @"request":request},
+                                                         IDH_SESSION_DEVICE_REQUEST_TIMEOUT_MS);
+    if (!response) {
+        NSDictionary *failure = IDHSessionRequestFailureInfo() ?: @{};
+        return @{@"protocol":@"idh.device/1", @"requestId":requestID, @"ok":@NO,
+                 @"error":@{@"code":@"device_transport_failed", @"message":@"设备本机接口未返回结果",
+                              @"details":failure}};
+    }
     if ([response isKindOfClass:NSDictionary.class] && DHDeviceStrictBool(response[@"ok"]) &&
         ![response[@"ok"] boolValue] && [response[@"error"] isKindOfClass:NSString.class]) {
         return @{@"protocol":@"idh.device/1", @"requestId":requestID, @"ok":@NO,
