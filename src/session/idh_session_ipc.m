@@ -46,12 +46,15 @@ static _Thread_local NSTimeInterval requestDeadline;
 static BOOL waitReady(int fd, short events, NSTimeInterval deadline) {
     while (NSProcessInfo.processInfo.systemUptime < deadline) {
         NSTimeInterval remaining=deadline-NSProcessInfo.processInfo.systemUptime;
-        if(remaining<=0)return NO;
+        if(remaining<=0){errno=ETIMEDOUT;return NO;}
         struct pollfd item={.fd=fd,.events=events};
         int result=poll(&item,1,(int)ceil(remaining*1000));
         if(result<0 && errno==EINTR)continue;
-        return result>0 && (item.revents & (events|POLLHUP));
-    } return NO;
+        if(result==0){errno=ETIMEDOUT;return NO;}
+        if(result<0)return NO;
+        if(item.revents & (events|POLLHUP))return YES;
+        errno=(item.revents&POLLNVAL)?EBADF:EIO;return NO;
+    } errno=ETIMEDOUT;return NO;
 }
 static BOOL transfer(int fd, void *bytes, size_t length, BOOL sending) {
     NSTimeInterval deadline=requestDeadline>0?requestDeadline:NSProcessInfo.processInfo.systemUptime+2;
@@ -61,7 +64,7 @@ static BOOL transfer(int fd, void *bytes, size_t length, BOOL sending) {
         char *buffer=(char *)bytes+offset;
         ssize_t count=sending?send(fd,buffer,length-offset,MSG_DONTWAIT):recv(fd,buffer,length-offset,MSG_DONTWAIT);
         if(count<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
-        if(count<=0)return NO;offset+=(size_t)count;
+        if(count<=0){if(!count)errno=ECONNRESET;return NO;}offset+=(size_t)count;
     } return YES;
 }
 
@@ -89,49 +92,83 @@ NSDictionary *IDHSessionReadFrame(int fd) {
     uint32_t magic = ntohl(header[0]), kind = ntohl(header[1]), length = ntohl(header[2]);
     uint32_t budget = frameBudget(kind);
     // Validate before allocating; protocol1 and unknown classes are not accepted.
-    if (magic != IDH_SESSION_FRAME_MAGIC || !budget || !length || length > budget) return nil;
+    if (magic != IDH_SESSION_FRAME_MAGIC || !budget || !length || length > budget) {errno=EPROTO;return nil;}
     NSMutableData *json = [NSMutableData dataWithLength:length];
     if (!IDHSessionReadBytes(fd, json.mutableBytes, length)) return nil;
     id value = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
-    if (![value isKindOfClass:NSDictionary.class] || frameClass(value) != kind) return nil;
+    if (![value isKindOfClass:NSDictionary.class] || frameClass(value) != kind) {errno=EPROTO;return nil;}
     return value;
 }
 
 BOOL IDHSessionWriteFrame(int fd, NSDictionary *response) {
-    if (![response isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:response]) return NO;
+    if (![response isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:response]) {errno=EINVAL;return NO;}
     NSData *json = [NSJSONSerialization dataWithJSONObject:response options:0 error:NULL];
     uint32_t kind = frameClass(response);
-    if (!json.length || json.length > frameBudget(kind)) return NO;
+    if (!json.length || json.length > frameBudget(kind)) {errno=EMSGSIZE;return NO;}
     uint32_t header[3] = {htonl(IDH_SESSION_FRAME_MAGIC), htonl(kind), htonl((uint32_t)json.length)};
     return IDHSessionWriteBytes(fd, header, sizeof(header)) &&
         IDHSessionWriteBytes(fd, json.bytes, json.length);
 }
 
+static _Thread_local const char *lastRequestStage;
+static _Thread_local int lastRequestError;
+static _Thread_local BOOL lastRequestTimeout;
+static _Thread_local unsigned lastRequestBudget;
+
+NSDictionary *IDHSessionRequestFailureInfo(void) {
+    if (!lastRequestStage) return nil;
+    return @{@"stage":@(lastRequestStage), @"errno":@(lastRequestError),
+             @"timeout":@(lastRequestTimeout), @"budgetMs":@(lastRequestBudget)};
+}
+
 NSDictionary *IDHSessionRequest(NSDictionary *request) { return IDHSessionRequestWithTimeout(request,2000); }
 NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeoutMs) {
-    if(!timeoutMs || timeoutMs>2000)return nil;
+    lastRequestStage="request";lastRequestError=EINVAL;lastRequestTimeout=NO;lastRequestBudget=timeoutMs;
+    if (![request isKindOfClass:NSDictionary.class]) return nil;
+    unsigned maximum=[request[@"action"] isEqual:@"device_request"]?IDH_SESSION_DEVICE_REQUEST_TIMEOUT_MS:2000U;
+    if(!timeoutMs || timeoutMs>maximum){lastRequestStage="budget";return nil;}
     NSTimeInterval savedDeadline=requestDeadline;
     requestDeadline=NSProcessInfo.processInfo.systemUptime+(double)timeoutMs/1000;
-    int fd=socket(AF_UNIX,SOCK_STREAM,0);if(fd<0){requestDeadline=savedDeadline;return nil;}
+    lastRequestStage="socket";
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);
+    if(fd<0){lastRequestError=errno;requestDeadline=savedDeadline;return nil;}
 #if DH_DEVICE_SESSIONS
     dh_net_mark_internal_fd(fd);
 #endif
     IDHSessionConfigureSocket(fd);
-    int flags=fcntl(fd,F_GETFL,0);BOOL nonblocking=flags>=0 && fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
-    struct sockaddr_un address={.sun_family=AF_UNIX};
-    strlcpy(address.sun_path,IDHSessionSocketPath.fileSystemRepresentation,sizeof(address.sun_path));
     NSDictionary *response=nil;
     @try {
-        int connected=nonblocking?connect(fd,(void *)&address,sizeof(address)):-1;
+        lastRequestStage="socket_setup";
+        int flags=fcntl(fd,F_GETFL,0);
+        if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0)return nil;
+        struct sockaddr_un address={.sun_family=AF_UNIX};
+        if(strlcpy(address.sun_path,IDHSessionSocketPath.fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
+            errno=ENAMETOOLONG;return nil;
+        }
+        lastRequestStage="connect";
+        int connected=connect(fd,(void *)&address,sizeof(address));
         if(connected<0 && (errno==EINPROGRESS || errno==EWOULDBLOCK) && waitReady(fd,POLLOUT,requestDeadline)) {
             int error=0;socklen_t size=sizeof(error);
-            if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0 && error==0)connected=0;
+            if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0){if(!error)connected=0;else errno=error;}
         }
+        if(connected!=0)return nil;
+        lastRequestStage="peer";
         uid_t uid;gid_t gid;
-        if(connected==0 && getpeereid(fd,&uid,&gid)==0 && uid==0 && NSProcessInfo.processInfo.systemUptime<requestDeadline) {
-            NSMutableDictionary *message=[request mutableCopy];message[@"protocol"]=@(IDH_SESSION_PROTOCOL);
-            if(IDHSessionWriteFrame(fd,message))response=IDHSessionReadFrame(fd);
+        if(getpeereid(fd,&uid,&gid)!=0)return nil;
+        if(uid!=0){errno=EACCES;return nil;}
+        if(NSProcessInfo.processInfo.systemUptime>=requestDeadline){errno=ETIMEDOUT;return nil;}
+        NSMutableDictionary *message=[request mutableCopy];message[@"protocol"]=@(IDH_SESSION_PROTOCOL);
+        lastRequestStage="write";
+        if(!IDHSessionWriteFrame(fd,message))return nil;
+        lastRequestStage="read";
+        response=IDHSessionReadFrame(fd);
+        if(response){lastRequestStage=NULL;lastRequestError=0;}
+    } @finally {
+        if(lastRequestStage){
+            lastRequestTimeout=errno==ETIMEDOUT || NSProcessInfo.processInfo.systemUptime>=requestDeadline;
+            lastRequestError=lastRequestTimeout?ETIMEDOUT:errno;
         }
-    } @finally {close(fd);requestDeadline=savedDeadline;}
+        close(fd);requestDeadline=savedDeadline;
+    }
     return response;
 }

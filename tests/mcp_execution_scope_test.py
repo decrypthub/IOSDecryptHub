@@ -22,7 +22,7 @@ static BOOL maintenanceQuiet=YES,maintenanceMode=YES,maintenanceThrows=NO;
 static BOOL announcePresence(void){if(maintenanceThrows)[NSException raise:@"OWN_MAINTENANCE" format:@"controlled"];return YES;}
 static BOOL IDHSessionModeEnabled(void){maintenanceQuiet &= dh_in_hook==1;return maintenanceMode;}
 static void setRecordingEnabled(__unused BOOL enabled){maintenanceQuiet &= dh_in_hook==1;}
-static void drain(void){maintenanceQuiet &= dh_in_hook==1;}
+static dispatch_source_t syncWake;
 '''+tick
 prefix=r'''
 #import <Foundation/Foundation.h>

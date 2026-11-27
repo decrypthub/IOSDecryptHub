@@ -6,6 +6,7 @@
 #import "log_store.h"
 #import "dh_log_json.h"
 #import "dh_capability_dispatch.h"
+#import "dh_capability_validation.h"
 #import "dh_capture_schema.h"
 #import "dh_capture.h"
 #import "dh_spoof.h"
@@ -18,6 +19,10 @@
 
 static dispatch_source_t syncTimer;
 static dispatch_source_t syncWake;
+static dispatch_queue_t capabilityQueue;
+static dispatch_queue_t waitQueue;
+static atomic_bool capabilityInFlight;
+static atomic_bool waitInFlight;
 static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
 static atomic_bool recording;
 static NSMutableArray<NSDictionary *> *pending;
@@ -189,20 +194,54 @@ static void drain(void) {
     if (syncWake) dispatch_source_merge_data(syncWake, 1);
 }
 
-static void performCall(NSDictionary *call) {
-    NSString *generation = call[@"processGeneration"];
-    if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()]) {
-        IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
-                            @"id": call[@"id"] ?: @"", @"result": IDHCapabilityError(@"stale_generation", nil)});
-        return;
-    }
-    NSDictionary *result = [DHCapabilityDispatcher execute:call[@"name"] ?: @"" arguments:call[@"arguments"] ?: @{}];
-    if (!IDHCapabilityResultIsValid(result)) result = IDHCapabilityError(@"invalid_capability_result", nil);
-    NSData *encoded = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
-    if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_RESULT_BYTES)
-        result = IDHCapabilityError(@"too_large", @{@"limitBytes":@(IDH_SESSION_MAX_TOOL_RESULT_BYTES), @"actualBytes":@(encoded.length)});
+static void sendCallResult(NSDictionary *call, NSDictionary *result) {
     IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
                         @"id": call[@"id"] ?: @"", @"result": result});
+}
+
+static void performCall(NSDictionary *call) {
+    // A separate execution queue must not inherit the heartbeat thread's TLS.
+    // Keep all IPC/serialization quiet; explicit tools set their own scope on
+    // their actual direct/heavy worker, and restore it in @finally.
+    int saved = dh_in_hook;
+    dh_in_hook = 1;
+    @try {
+        NSDictionary *result = IDHCapabilityExecuteSafely(call[@"name"], ^NSDictionary *{
+            NSString *generation = call[@"processGeneration"];
+            if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()])
+                return IDHCapabilityError(@"stale_generation", nil);
+            NSDictionary *value = [DHCapabilityDispatcher execute:call[@"name"] ?: @"" arguments:call[@"arguments"] ?: @{}];
+            if (!IDHCapabilityResultIsValid(value)) value = IDHCapabilityError(@"invalid_capability_result", nil);
+            NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+            if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_RESULT_BYTES)
+                value = IDHCapabilityError(@"too_large", @{@"limitBytes":@(IDH_SESSION_MAX_TOOL_RESULT_BYTES), @"actualBytes":@(encoded.length)});
+            return value;
+        });
+        sendCallResult(call, result);
+    } @finally {
+        dh_in_hook = saved;
+    }
+}
+
+static BOOL enqueueCall(NSDictionary *call) {
+    BOOL waiting = [call[@"name"] isEqual:@"wait_events"];
+    dispatch_queue_t queue = waiting ? waitQueue : capabilityQueue;
+    atomic_bool *slot = waiting ? &waitInFlight : &capabilityInFlight;
+    bool expected = false;
+    // One long-poll slot and one ordinary serial slot, zero queued requests.
+    // A legal 12s wait must not block get_stats or grow an unbounded backlog.
+    // The original dispatcher still owns heavy-tool serialization and TLS.
+    if (!queue || !atomic_compare_exchange_strong(slot, &expected, true)) {
+        sendCallResult(call, IDHCapabilityError(@"busy", @{@"maxInFlight":@2, @"lane":waiting?@"wait":@"ordinary"}));
+        return NO;
+    }
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            @try { performCall(call); }
+            @finally { atomic_store(slot, false); }
+        }
+    });
+    return YES;
 }
 
 static BOOL announcePresence(void) {
@@ -231,7 +270,7 @@ static BOOL announcePresence(void) {
             } else appSettingsRevision=[revision copy];
         }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
-        if (call) performCall(call);
+        if (call) enqueueCall(call);
         BOOL ready=[reply[@"ok"] boolValue] && [reply[@"scopeEnabled"] boolValue] && settings && [appSettingsRevision isEqual:revision] && [DHAppSettingsRuntimeSnapshot() isEqual:settings];
         if(ready) dh_install_spoof_objc_hooks(); // Safe retry for frameworks loaded after bootstrap.
         return ready;
@@ -253,18 +292,21 @@ static void tick(void) {
             return;
         }
         setRecordingEnabled(YES);
-        drain();
+        if (syncWake) dispatch_source_merge_data(syncWake, 1);
     } @finally {
         dh_in_hook = saved;
     }
 }
 
 BOOL dh_session_agent_start(void) {
-    dispatch_queue_t queue = dispatch_queue_create("com.iosdecrypthub.session.agent", DISPATCH_QUEUE_SERIAL);
-    syncWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, queue);
+    dispatch_queue_t heartbeatQueue = dispatch_queue_create("com.iosdecrypthub.session.heartbeat", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t deliveryQueue = dispatch_queue_create("com.iosdecrypthub.session.delivery", DISPATCH_QUEUE_SERIAL);
+    capabilityQueue = dispatch_queue_create("com.iosdecrypthub.session.capability", DISPATCH_QUEUE_SERIAL);
+    waitQueue = dispatch_queue_create("com.iosdecrypthub.session.wait", DISPATCH_QUEUE_SERIAL);
+    syncWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, deliveryQueue);
     dispatch_source_set_event_handler(syncWake, ^{ drain(); });
     dispatch_resume(syncWake);
-    syncTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    syncTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, heartbeatQueue);
     dispatch_source_set_timer(syncTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
     dispatch_source_set_event_handler(syncTimer, ^{ tick(); });
     dispatch_resume(syncTimer);
