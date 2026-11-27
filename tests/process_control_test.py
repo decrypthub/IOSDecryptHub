@@ -83,3 +83,7 @@ with tempfile.TemporaryDirectory(prefix="idh-process-control-") as temp:
     (temp / "fixture.m").write_text(fixture.replace("PRODUCTION", production))
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation", str(temp / "fixture.m"), "-o", str(temp / "test")], check=True)
     subprocess.run([str(temp / "test")], check=True, timeout=10)
+
+# Keep the real service -> process-control empty-Agent/OS distinction in this
+# existing gate, rather than leaving its integration regression test orphaned.
+subprocess.run([sys.executable, "-B", str(root / "tests/offline_app_recovery_test.py")], check=True, timeout=25)
