@@ -28,6 +28,7 @@ test-device-api:
 	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: device API contract requires macOS Foundation"; else \
 		mkdir -p build && xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/device_api_contract_test.m daemon/idh_device_api.m -o build/device_api_contract_test && \
 		./build/device_api_contract_test && \
+		python3 -B tests/device_service_test.py && \
 		xcrun clang -Wall -Wextra -Werror -Isrc/core tests/capability_transport_test.c src/core/dh_health.c -o build/capability_transport_test && ./build/capability_transport_test; fi
 
 .PHONY: test-capability-contract

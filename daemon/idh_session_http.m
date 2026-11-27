@@ -25,15 +25,6 @@ static NSString *queryValue(NSString *query, NSString *key) {
     return nil;
 }
 
-static void sendBody(int fd, int code, NSString *description, NSString *type, NSData *body) {
-    NSString *header = [NSString stringWithFormat:
-        @"HTTP/1.1 %d %@\r\nContent-Length: %lu\r\nContent-Type: %@\r\n"
-         "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        code, description, (unsigned long)body.length, type];
-    NSData *data = [header dataUsingEncoding:NSUTF8StringEncoding];
-    if (IDHSessionWriteBytes(fd, data.bytes, data.length) && body.length)
-        IDHSessionWriteBytes(fd, body.bytes, body.length);
-}
 
 static void sendResult(int fd, NSDictionary *value) {
     BOOL ok = [value[@"ok"] boolValue];
