@@ -7,7 +7,9 @@
 #import <UIKit/UIKit.h>
 #endif
 #import "log_store.h"
+#if !DH_DEVICE_SESSIONS
 #import "ui_float.h"
+#endif
 #import "http_server.h"
 #import "dh_health.h"
 #import "dh_capture.h"
@@ -84,11 +86,13 @@ static void dh_bootstrap(void) {
     });
 
 #if __has_include(<UIKit/UIKit.h>)
+#if !DH_DEVICE_SESSIONS
     // UI 必须等 UIApplication 实例化后再做; 用 didFinishLaunching 通知做后置初始化.
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                        object:nil queue:nil usingBlock:^(NSNotification *_) {
         dh_ui_install_floating();
     }];
+#endif
     // 进入后台/退出前把批量缓冲刷盘, 避免 App 被挂起/终止时丢掉最后一批低价值事件。
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification
                                                        object:nil queue:nil usingBlock:^(NSNotification *_) {
@@ -98,10 +102,12 @@ static void dh_bootstrap(void) {
                                                        object:nil queue:nil usingBlock:^(NSNotification *_) {
         [[DHLogStore shared] flush];
     }];
+#if !DH_DEVICE_SESSIONS
     // 一些 app 加载 dylib 时 UIApplication 已经存在, 直接尝试创建一次, 失败也无所谓.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         dh_ui_install_floating();
     });
+#endif
 #endif
 
     NSLog(@"[IOSDecryptHub] 日志文件: %@", [[DHLogStore shared] logFilePath]);

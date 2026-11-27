@@ -14,7 +14,7 @@ root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pare
 header = (root / "src/core/log_store.h").read_text(encoding="utf-8")
 store = (root / "src/core/log_store.m").read_text(encoding="utf-8")
 http = (root / "src/server/http_server.m").read_text(encoding="utf-8")
-mcp = (root / "src/server/mcp_server.m").read_text(encoding="utf-8")
+mcp = (root / "src/core/dh_capability_dispatch.m").read_text(encoding="utf-8")
 
 
 def extract(text, signature):

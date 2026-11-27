@@ -1,5 +1,5 @@
 // idh_device_apps.h — idhjd 的设备应用管理与注入范围接口。
-// 供会话 HTTP(/api/apps, /api/injection-scope, /api/apps/relaunch)与 MCP 工具共用一份实现。
+// 供会话 HTTP(/api/apps, /api/injection-scope, /api/apps/relaunch)与领域设备API共用一份实现。
 // 全部函数在 stateQueue 上同步调用；只碰文件与进程表，不依赖 updater 请求通道。
 
 #import <Foundation/Foundation.h>
@@ -17,6 +17,8 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove);
 
 // 结束指定 App 进程并用 uiopen 拉起；@{@"ok",@"relaunched",@"killed"}
 NSDictionary *idh_app_relaunch(NSString *bundleID);
+// Exact executable ownership and optional observed PID set, never shell/name fallback.
+NSDictionary *idh_app_control(NSString *bundleID, BOOL relaunch, NSArray<NSNumber *> *expectedPids);
 
 // 应用图标 PNG（MobileIcons/UIKit 私有类目，含 Assets.car 编译图标）；取不到返回 nil
 NSData *idh_app_icon(NSString *bundleId);

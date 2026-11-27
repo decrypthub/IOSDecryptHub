@@ -60,7 +60,13 @@ static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t sta
     if (!message) return;
     NSData *credential = [NSData dataWithBytes:audit length:sizeof(audit)];
     __block NSDictionary *response;
-    dispatch_sync(stateQueue, ^{ response = [service handleLocalMessage:message executable:executable pid:pid audit:credential]; });
+    if ([message[@"action"] isEqualToString:@"device_request"]) {
+        id version=message[@"protocol"];
+        if(![version isKindOfClass:NSNumber.class] || [version doubleValue] != IDH_SESSION_PROTOCOL)
+            response=@{@"ok":@NO,@"error":@"unsupported_protocol"};
+        else response = [service localDeviceRequest:message[@"request"] executable:executable queue:stateQueue];
+    } else
+        dispatch_sync(stateQueue, ^{ response = [service handleLocalMessage:message executable:executable pid:pid audit:credential]; });
     IDHSessionWriteFrame(fd, response);
 }
 
@@ -129,7 +135,7 @@ int main(void) {
                 if (!http) {
                     int listener = httpListener();
                     if (listener >= 0) http = serve(listener, ^(int client) { IDHSessionHandleHTTP(client, service, state); });
-                    service.mcpStatus = http ? @"listening" : (errno == EADDRINUSE ? @"port_busy" : @"listen_failed");
+                    service.apiStatus = http ? @"listening" : (errno == EADDRINUSE ? @"port_busy" : @"listen_failed");
                 }
             }
         });

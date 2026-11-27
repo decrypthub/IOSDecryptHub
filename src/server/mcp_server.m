@@ -34,6 +34,14 @@ static NSDictionary *rpc_error(id reqId, NSInteger code, NSString *message) {
 
 // MCP 协议分发
 // ============================================================
+static NSArray *mcp_tools(void) {
+    NSMutableArray *tools=[NSMutableArray new];
+    for(NSDictionary *operation in [DHCapabilityDispatcher operations])
+        [tools addObject:@{@"name":operation[@"name"],@"description":operation[@"description"],
+            @"inputSchema":operation[@"inputSchema"],@"annotations":@{@"readOnlyHint":operation[@"readOnly"]}}];
+    return tools;
+}
+
 @implementation MCPServer
 
 + (NSString *)sessionId {
@@ -84,7 +92,7 @@ static NSDictionary *rpc_error(id reqId, NSInteger code, NSString *message) {
 
     // ---- tools/list ----
     if ([method isEqualToString:@"tools/list"]) {
-        return rpc_result(reqId, @{@"tools": [DHCapabilityDispatcher operations]});
+        return rpc_result(reqId, @{@"tools": mcp_tools()});
     }
 
     // ---- tools/call ----

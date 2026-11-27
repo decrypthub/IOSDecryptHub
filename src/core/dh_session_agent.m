@@ -5,15 +5,14 @@
 #import "dh_health.h"
 #import "log_store.h"
 #import "dh_log_json.h"
-#import "mcp_server.h"
-#import "http_server.h"
+#import "dh_capability_dispatch.h"
 #import "dh_capture_schema.h"
 #import "dh_capture.h"
 #import "dh_spoof.h"
 #import "dh_app_settings_schema.h"
 #import "dh_app_settings_runtime.h"
 #import "../session/idh_session_ipc.h"
-#import "../session/idh_mcp_result.h"
+#import "../session/idh_capability_result.h"
 #include <os/lock.h>
 #include <stdatomic.h>
 
@@ -194,20 +193,14 @@ static void performCall(NSDictionary *call) {
     NSString *generation = call[@"processGeneration"];
     if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()]) {
         IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
-                            @"id": call[@"id"] ?: @"", @"result": IDHMCPToolError(@"stale_generation", nil)});
+                            @"id": call[@"id"] ?: @"", @"result": IDHCapabilityError(@"stale_generation", nil)});
         return;
     }
-    NSDictionary *message = @{@"jsonrpc": @"2.0", @"id": call[@"id"] ?: @"", @"method": @"tools/call",
-                              @"params": @{@"name": call[@"name"] ?: @"", @"arguments": call[@"arguments"] ?: @{}}};
-    NSDictionary *handled = [MCPServer handleMessage:message];
-    NSDictionary *result = handled[@"result"];
-    if ([handled[@"error"] isKindOfClass:NSDictionary.class])
-        result = IDHMCPToolError(@"tool_rpc_error", handled[@"error"]);
-    else if (!IDHMCPToolResultIsValid(result))
-        result = IDHMCPToolError(@"invalid_tool_result", nil);
+    NSDictionary *result = [DHCapabilityDispatcher execute:call[@"name"] ?: @"" arguments:call[@"arguments"] ?: @{}];
+    if (!IDHCapabilityResultIsValid(result)) result = IDHCapabilityError(@"invalid_capability_result", nil);
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
     if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_RESULT_BYTES)
-        result = IDHMCPToolError(@"too_large", @{@"limitBytes":@(IDH_SESSION_MAX_TOOL_RESULT_BYTES), @"actualBytes":@(encoded.length)});
+        result = IDHCapabilityError(@"too_large", @{@"limitBytes":@(IDH_SESSION_MAX_TOOL_RESULT_BYTES), @"actualBytes":@(encoded.length)});
     IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
                         @"id": call[@"id"] ?: @"", @"result": result});
 }
@@ -219,7 +212,7 @@ static BOOL announcePresence(void) {
         NSMutableDictionary *presence = [@{@"action": @"agent_presence",
                                            @"processGeneration": DHProcessGeneration(),
                                            @"agentBuild": @DH_VERSION_STR} mutableCopy];
-        uint16_t httpPort = dh_http_port();
+        unsigned httpPort = dh_health_transport_get().port;
         if (httpPort) presence[@"httpPort"] = @(httpPort);
         presence[@"appSettings"]=DHAppSettingsRuntimeSnapshot();
         presence[@"captureBindings"]=DHCaptureRuntimeBindings();
@@ -239,7 +232,7 @@ static BOOL announcePresence(void) {
         }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
         if (call) performCall(call);
-        BOOL ready=[reply[@"ok"] boolValue] && settings && [appSettingsRevision isEqual:revision] && [DHAppSettingsRuntimeSnapshot() isEqual:settings];
+        BOOL ready=[reply[@"ok"] boolValue] && [reply[@"scopeEnabled"] boolValue] && settings && [appSettingsRevision isEqual:revision] && [DHAppSettingsRuntimeSnapshot() isEqual:settings];
         if(ready) dh_install_spoof_objc_hooks(); // Safe retry for frameworks loaded after bootstrap.
         return ready;
     } @finally {

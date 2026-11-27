@@ -1,5 +1,5 @@
 #import "idh_session_service.h"
-#import "../src/session/idh_mcp_result.h"
+#import "idh_device_api.h"
 
 @interface IDHForward : NSObject
 @property (nonatomic, copy) NSString *callID;
@@ -161,7 +161,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     _presence = [NSMutableDictionary new];
     _replaced = [NSMutableDictionary new];
     _forwards = [NSMutableDictionary new];
-    _mcpStatus = @"starting";
+    _apiStatus = @"starting";
     _appSettings = [[IDHAppSettings alloc] initWithPath:
         [IDHSessionStateDirectory stringByAppendingPathComponent:@"app-settings-v2.json"]];
     _settingsPath = [IDHSessionStateDirectory stringByAppendingPathComponent:@"session-settings.json"];
@@ -224,7 +224,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         pid_t pid = [entry[@"pid"] intValue];
         BOOL exited = pid > 1 && kill(pid, 0) == -1 && errno == ESRCH;
         BOOL quiet = now - [entry[@"seen"] doubleValue] > heartbeatSeconds;
-        if (exited || quiet || !scopeContains(_scopePath, entry[@"bundleId"])) [stale addObject:generation];
+        if (exited || quiet) [stale addObject:generation];
     }
     [_presence removeObjectsForKeys:stale];
 }
@@ -244,7 +244,6 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 }
 
 - (NSDictionary *)notePresence:(NSDictionary *)message bundle:(NSString *)bundle pid:(pid_t)pid {
-    if (!scopeContains(_scopePath, bundle)) return failure(@"scope_disabled");
     NSString *generation = identifier(message[@"processGeneration"]);
     NSString *build = stringValue(message[@"agentBuild"], 40);
     if(build && ![build isEqual:@DH_VERSION_STR])return @{@"ok":@NO,@"error":@"component_mismatch",@"expectedVersion":@DH_VERSION_STR,@"observedVersion":build};
@@ -284,7 +283,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     _presence[generation]=agentInfo;
     if (!_agents[bundle] && _agents.count >= 32) [_agents removeObjectForKey:_agents.allKeys.firstObject];
     _agents[bundle] = @{@"info": agentInfo, @"seen": @(now)};
-    return @{@"ok": @YES};
+    return @{@"ok": @YES,@"scopeEnabled":@(scopeContains(_scopePath,bundle)),@"modeEnabled":@(IDHSessionModeEnabled())};
 }
 
 - (NSArray<NSDictionary *> *)liveProcessesForBundle:(NSString *)bundle {
@@ -368,7 +367,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 - (void)completeForward:(NSString *)generation callID:(NSString *)callID result:(NSDictionary *)result {
     IDHForward *call = _forwards[generation];
     if (!call || ![call.callID isEqualToString:callID] || call.result) return;
-    call.result = IDHMCPToolResultIsValid(result) ? result : IDHMCPToolError(@"protocol_mismatch", @{@"expected": @"single_mcp_result"});
+    call.result = IDHCapabilityResultIsValid(result) ? result : IDHCapabilityError(@"protocol_mismatch", @{@"expected": @"domain_capability_result"});
     dispatch_semaphore_signal(call.semaphore);
 }
 
@@ -379,14 +378,60 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         begun = [self beginForwardLocked:name arguments:arguments];
         if ([begun[@"ok"] boolValue]) call = _forwards[begun[@"generation"]];
     });
-    if (![begun[@"ok"] boolValue]) return IDHMCPToolError(begun[@"error"], begun);
+    if (![begun[@"ok"] boolValue]) return IDHCapabilityError(begun[@"error"], begun);
     long wait = dispatch_semaphore_wait(call.semaphore, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
     __block NSDictionary *result;
     dispatch_sync(queue, ^{
         if (_forwards[call.generation] == call) [_forwards removeObjectForKey:call.generation];
-        result = wait == 0 && call.result ? call.result : IDHMCPToolError(@"agent_timeout", nil);
+        result = wait == 0 && call.result ? call.result : IDHCapabilityError(@"agent_timeout", nil);
     });
     return result;
+}
+
+- (NSDictionary *)deviceRequest:(id)request queue:(dispatch_queue_t)queue {
+    NSDictionary *checked=IDHValidateDeviceRequest(request);
+    id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;
+    if(![checked[@"ok"] boolValue])return IDHDeviceResponse(requestId,checked);
+    NSString *operation=request[@"operation"];NSDictionary *arguments=request[@"arguments"];
+    if([operation isEqual:@"capabilities.list"]) {
+        for(NSString *key in arguments)if(![@[@"bundleId",@"processGeneration"] containsObject:key])
+            return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_arguments",nil));
+        NSMutableArray *operations=[IDHDeviceOperations() mutableCopy];
+        if(!arguments[@"bundleId"] && !arguments[@"processGeneration"])
+            return IDHDeviceResponse(requestId,IDHCapabilitySuccess(@{@"operations":operations,@"source":@{@"scope":@"device",@"available":@YES,@"processAvailable":@NO}}));
+        __block NSDictionary *identity;
+        dispatch_sync(queue, ^{identity=[self processIdentity:arguments];});
+        if(![identity[@"ok"] boolValue])return IDHDeviceResponse(requestId,IDHDomainFromBusinessResult(identity));
+        NSDictionary *bound=@{@"bundleId":identity[@"bundleId"],@"processGeneration":identity[@"processGeneration"]};
+        NSDictionary *result=[self forwardTool:@"capabilities.list" arguments:bound queue:queue];
+        if(![result[@"ok"] boolValue])return IDHDeviceResponse(requestId,result);
+        id remote=result[@"data"][@"operations"];
+        if(![remote isKindOfClass:NSArray.class] || [remote count]>128)return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_capability_catalogue",nil));
+        NSMutableSet *seen=[NSMutableSet new];for(NSDictionary *d in operations)[seen addObject:d[@"name"]];
+        for(id raw in remote) {
+            if(![raw isKindOfClass:NSDictionary.class])return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_capability_catalogue",nil));
+            NSDictionary *d=raw;id ro=d[@"readOnly"],rp=d[@"requiresProcess"];
+            if(![d[@"name"] isKindOfClass:NSString.class] || ![d[@"name"] length] || [seen containsObject:d[@"name"]] ||
+               ![d[@"description"] isKindOfClass:NSString.class] || ![d[@"inputSchema"] isKindOfClass:NSDictionary.class] ||
+               ![ro isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)ro)!=CFBooleanGetTypeID() ||
+               ![rp isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)rp)!=CFBooleanGetTypeID() || ![rp boolValue] || ![d[@"origin"] isEqual:@"process"])
+                return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_capability_catalogue",nil));
+            [seen addObject:d[@"name"]];[operations addObject:d];
+        }
+        __block NSDictionary *after;dispatch_sync(queue, ^{after=[self processIdentity:bound];});
+        if(![after[@"ok"] boolValue] || ![after[@"pid"] isEqual:identity[@"pid"]])return IDHDeviceResponse(requestId,IDHCapabilityError(@"stale_generation",nil));
+        NSMutableDictionary *source=[identity mutableCopy];[source removeObjectForKey:@"ok"];source[@"scope"]=@"process";source[@"available"]=@YES;
+        return IDHDeviceResponse(requestId,IDHCapabilitySuccess(@{@"operations":operations,@"source":source}));
+    }
+    __block NSDictionary *value;dispatch_sync(queue, ^{value=[self read:operation arguments:arguments];});
+    NSDictionary *result=[value[@"error"] isEqual:@"unknown_tool"]?
+        [self forwardTool:operation arguments:arguments queue:queue]:IDHDomainFromBusinessResult(value);
+    return IDHDeviceResponse(requestId,result);
+}
+- (NSDictionary *)localDeviceRequest:(id)request executable:(NSString *)executable queue:(dispatch_queue_t)queue {
+    if(![_managerExecutable isEqualToString:executable])
+        return IDHDeviceResponse(nil,IDHCapabilityError(@"manager_required",nil));
+    return [self deviceRequest:request queue:queue];
 }
 
 - (NSDictionary *)productContract {
@@ -490,7 +535,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 - (NSDictionary *)statusForBundle:(NSString *)bundle {
     NSDictionary *summary = [_store appSummaryForBundle:bundle];
     BOOL mode = IDHSessionModeEnabled();
-    return @{@"ok": @YES, @"modeEnabled": @(mode), @"mcpStatus": self.mcpStatus,
+    return @{@"ok": @YES, @"modeEnabled": @(mode), @"apiStatus": self.apiStatus,
              @"scopeEnabled": @(scopeContains(_scopePath, bundle)),
              @"agent": (mode ? [self onlineAgentForBundle:bundle] : nil) ?: NSNull.null,
              @"settings": [self settingsSnapshot],
@@ -511,6 +556,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         if(!IDHSessionModeEnabled())return failure(@"scope_or_mode_disabled");
         NSString *bundle=bundleForExecutable(executable);
         if(!bundle || [bundle isEqual:@"com.iosdecrypthub.manager"])return failure(@"invalid_agent");
+        if(!scopeContains(_scopePath,bundle))return failure(@"scope_disabled");
         NSDictionary *noted=[self notePresence:message bundle:bundle pid:pid];
         if(![noted[@"ok"] boolValue])return noted;
         return @{@"ok":@YES,@"appSettings":[_appSettings deliveryForBundle:bundle] ?: (id)NSNull.null};
@@ -525,7 +571,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSDictionary *call = [self pendingCallForGeneration:generation];
         if (call) reply[@"call"] = call;
         NSDictionary *settings = [_appSettings deliveryForBundle:bundle];
-        if (settings) reply[@"appSettings"] = settings;
+        if (settings && [noted[@"scopeEnabled"] boolValue] && IDHSessionModeEnabled()) reply[@"appSettings"] = settings;
         return reply;
     }
     if ([action isEqualToString:@"agent_app_settings_get"] || [action isEqualToString:@"agent_app_settings_set"]) {
@@ -557,21 +603,14 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         request:[message[@"settings"] isKindOfClass:NSDictionary.class] ? message[@"settings"] : @{}];
     if ([action isEqualToString:@"registrations"]) {
         NSMutableDictionary *online = [NSMutableDictionary new];
-        if (IDHSessionModeEnabled()) {
-            for (NSDictionary *entry in _presence.allValues) {
-                NSString *bundle = entry[@"bundleId"];
-                if (bundle && scopeContains(_scopePath, bundle)) online[bundle] = entry;
-            }
-            for (NSString *bundle in _agents) {
-                if (!online[bundle]) {
-                    NSDictionary *agent = [self onlineAgentForBundle:bundle];
-                    if (agent) online[bundle] = agent;
-                }
-            }
+        [self expirePresence];
+        for (NSDictionary *entry in _presence.allValues) {
+            NSString *bundle=entry[@"bundleId"];
+            if(bundle)online[bundle]=entry;
         }
         return @{@"ok": @YES, @"agents": online, @"modeEnabled": @(IDHSessionModeEnabled()),
                  @"remoteListen": @(access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0),
-                 @"mcpStatus": self.mcpStatus};
+                 @"apiStatus": self.apiStatus};
     }
     if ([action isEqualToString:@"set_remote_listen"]) {
         NSNumber *enabled = integerValue(message[@"enabled"], 1);
@@ -640,6 +679,8 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         }
         return @{@"ok": @YES, @"sessions": items};
     }
+    if ([tool isEqualToString:@"get_session_settings"]) return [self settingsSnapshot];
+    if ([tool isEqualToString:@"set_session_settings"]) return [self updateSettings:arguments];
     if ([tool isEqualToString:@"get_process_identity"]) return [self processIdentity:arguments];
     if ([tool isEqual:@"generate_device_profile"]) return DHDeviceProfileGenerate();
     if ([tool isEqual:@"get_app_settings"])
@@ -656,7 +697,20 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return idh_scope_apply([addList isKindOfClass:NSArray.class] ? addList : @[],
                                [removeList isKindOfClass:NSArray.class] ? removeList : @[]);
     }
-    if ([tool isEqualToString:@"relaunch_app"]) return idh_app_relaunch(arguments[@"bundleId"]);
+    if ([tool isEqualToString:@"relaunch_app"] || [tool isEqualToString:@"stop_app"]) {
+        NSString *bundle=stringValue(arguments[@"bundleId"],255);if(!bundle)return failure(@"invalid_arguments");
+        [self expirePresence];NSArray *live=[self liveProcessesForBundle:bundle];
+        id requested=arguments[@"processGenerations"];NSArray *expectedPids=nil;
+        if(requested){
+            if(![requested isKindOfClass:NSArray.class] || [requested count]>32)return failure(@"invalid_process_set");
+            NSMutableSet *set=[NSMutableSet new];for(id item in requested){NSString *g=identifier(item);if(!g || [set containsObject:g])return failure(@"invalid_process_set");[set addObject:g];}
+            NSMutableSet *actual=[NSMutableSet new];NSMutableArray *pids=[NSMutableArray new];
+            for(NSDictionary *entry in live){[actual addObject:entry[@"processGeneration"]];[pids addObject:entry[@"pid"]];}
+            if(![actual isEqualToSet:set])return failure(@"stale_generation");expectedPids=pids;
+        }
+        NSMutableDictionary *result=[idh_app_control(bundle,[tool isEqual:@"relaunch_app"],expectedPids) mutableCopy];
+        result[@"observedProcesses"]=live;return result;
+    }
     if ([tool isEqualToString:@"clear_app_events"]) {
         NSString *bundle = stringValue(arguments[@"bundleId"] ?: arguments[@"bundle_id"], 255);
         if (!bundle) return failure(@"invalid_arguments");
