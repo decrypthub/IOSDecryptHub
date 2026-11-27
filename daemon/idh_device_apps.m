@@ -3,6 +3,7 @@
 // 扫同样的目录、写同样的两份名单、走同样的 kill+uiopen 重启路径。
 
 #import "idh_device_apps.h"
+#import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -176,36 +177,6 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
     return @{@"ok": @YES, @"scope": scope, @"configMirror": @(mirrored)};
 }
 
-static NSArray *idh_kill_named(NSSet *names) {
-    NSMutableArray *killed = [NSMutableArray array];
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-    size_t len = 0;
-    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return killed;
-    struct kinfo_proc *procs = malloc(len);
-    if (!procs) return killed;
-    if (sysctl(mib, 4, procs, &len, NULL, 0) == 0) {
-        pid_t selfPid = getpid();
-        size_t n = len / sizeof(struct kinfo_proc);
-        for (size_t i = 0; i < n; i++) {
-            pid_t pid = procs[i].kp_proc.p_pid;
-            if (pid <= 1 || pid == selfPid) continue;
-            char comm[MAXCOMLEN + 1];
-            memcpy(comm, procs[i].kp_proc.p_comm, MAXCOMLEN);
-            comm[MAXCOMLEN] = '\0';
-            for (NSString *name in names) {
-                const char *want = name.UTF8String;
-                if (!want || !want[0]) continue;
-                BOOL match = (strlen(want) <= MAXCOMLEN - 1)
-                    ? (strcmp(comm, want) == 0) : (strncmp(comm, want, MAXCOMLEN - 1) == 0);
-                if (match && kill(pid, SIGKILL) == 0 && ![killed containsObject:name])
-                    [killed addObject:name];
-            }
-        }
-    }
-    free(procs);
-    return killed;
-}
-
 static BOOL idh_reap_child(pid_t pid, int attempts) {
     for (int i = 0; i < attempts; i++) {
         int status = 0;
@@ -295,18 +266,55 @@ static BOOL idh_uiopen(NSString *bundleID, NSString *execName) {
     return NO;
 }
 
-NSDictionary *idh_app_relaunch(NSString *bundleID) {
-    if (![bundleID isKindOfClass:NSString.class] || !bundleID.length || bundleID.length > 255)
-        return @{@"ok": @NO, @"error": @"invalid_arguments"};
-    NSDictionary *meta = idh_app_map()[bundleID];
-    NSString *execName = meta[@"execName"];
-    if (!execName.length) return @{@"ok": @NO, @"error": @"unknown_bundle_id"};
-    NSArray *killed = idh_kill_named([NSSet setWithObject:execName]);
-    BOOL relaunched = idh_uiopen(bundleID, execName);
-    if (!relaunched && [meta[@"kind"] isEqualToString:@"jb"])
-        relaunched = idh_spawn_mobile([meta[@"appPath"] stringByAppendingPathComponent:execName], execName);
-    return @{@"ok": @YES, @"relaunched": @(relaunched), @"killed": killed};
+NSDictionary *idh_app_control(NSString *bundleID, BOOL relaunch, NSArray<NSNumber *> *expectedPids) {
+    if(!idh_valid_bundle(bundleID) || [bundleID isEqual:@"com.iosdecrypthub.manager"])
+        return @{@"ok":@NO,@"error":@"invalid_arguments"};
+    NSDictionary *meta=idh_app_map()[bundleID];NSString *execName=meta[@"execName"],*appPath=meta[@"appPath"];
+    if(!execName.length || !appPath.length)return @{@"ok":@NO,@"error":@"unknown_bundle_id"};
+    NSString *wanted=[[appPath stringByAppendingPathComponent:execName] stringByResolvingSymlinksInPath];
+    int mib[4]={CTL_KERN,KERN_PROC,KERN_PROC_ALL,0};size_t len=0;
+    if(sysctl(mib,4,NULL,&len,NULL,0)!=0 || !len)return @{@"ok":@NO,@"error":@"process_inventory_failed"};
+    struct kinfo_proc *procs=malloc(len);if(!procs)return @{@"ok":@NO,@"error":@"allocation_failed"};
+    if(sysctl(mib,4,procs,&len,NULL,0)!=0){free(procs);return @{@"ok":@NO,@"error":@"process_inventory_failed"};}
+    NSMutableArray *matched=[NSMutableArray new];
+    for(size_t i=0;i<len/sizeof(struct kinfo_proc);i++){
+        pid_t pid=procs[i].kp_proc.p_pid;if(pid<=1 || pid==getpid())continue;
+        NSString *path=IDHSessionExecutablePath(pid);
+        if(path && [[path stringByResolvingSymlinksInPath] isEqualToString:wanted])[matched addObject:@(pid)];
+    }
+    free(procs);
+    if(expectedPids && ![[NSSet setWithArray:expectedPids] isEqualToSet:[NSSet setWithArray:matched]])
+        return @{@"ok":@NO,@"error":@"stale_generation",@"observedPids":matched};
+    NSMutableArray *killed=[NSMutableArray new],*failed=[NSMutableArray new];
+    for(NSNumber *number in matched){
+        pid_t pid=number.intValue;NSString *path=IDHSessionExecutablePath(pid);
+        // Recheck exact ownership immediately before the signal; never fall back to comm/name.
+        if(!path || ![[path stringByResolvingSymlinksInPath] isEqualToString:wanted]){[failed addObject:number];continue;}
+        if(kill(pid,SIGKILL)==0)[killed addObject:number];
+        else if(errno!=ESRCH)[failed addObject:number];
+    }
+    if(failed.count)return @{@"ok":@NO,@"error":@"process_stop_failed",@"bundleId":bundleID,@"killedPids":killed,@"failedPids":failed};
+    NSMutableArray *remaining=[NSMutableArray new];
+    for(NSNumber *number in matched){
+        pid_t pid=number.intValue;
+        for(unsigned attempt=0;attempt<20;attempt++){
+            if(kill(pid,0)!=0 && errno==ESRCH)break;
+            usleep(10000);
+        }
+        NSString *path=IDHSessionExecutablePath(pid);
+        if(path && [[path stringByResolvingSymlinksInPath] isEqualToString:wanted])[remaining addObject:number];
+    }
+    if(remaining.count)return @{@"ok":@NO,@"error":@"process_still_running",@"bundleId":bundleID,@"remainingPids":remaining,@"killedPids":killed};
+    BOOL relaunched=NO;
+    if(relaunch){
+        relaunched=idh_uiopen(bundleID,execName);
+        if(!relaunched && [meta[@"kind"] isEqual:@"jb"])
+            relaunched=idh_spawn_mobile([appPath stringByAppendingPathComponent:execName],execName);
+        if(!relaunched)return @{@"ok":@NO,@"error":@"relaunch_failed",@"bundleId":bundleID,@"stopped":@YES,@"killedPids":killed};
+    }
+    return @{@"ok":@YES,@"bundleId":bundleID,@"stopped":@YES,@"relaunched":@(relaunched),@"matchedPids":matched,@"killedPids":killed,@"generationFenced":expectedPids?@YES:@NO};
 }
+NSDictionary *idh_app_relaunch(NSString *bundleID) { return idh_app_control(bundleID,YES,nil); }
 
 // UIKit 私有类目走 MobileIcons，任意进程可用；idhjd 不链 UIKit，用时 dlopen + NSInvocation。
 static id idh_uikit_icon(Class cls, NSString *bid, int format) {

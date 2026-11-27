@@ -24,8 +24,10 @@
 #import <string.h>
 #import "http_server.h"
 #import "log_store.h"
+#if !DH_DEVICE_SESSIONS
 #import "web_index_html.h"
 #import "web_wechat_png.h"
+#endif
 #import "dh_health.h"
 #import "dh_capture.h"
 #import "dh_capture_schema.h"
@@ -39,7 +41,9 @@
 #import "dh_symtab.h"
 #import "dh_files.h"
 #import "dh_log_json.h"
+#if !DH_DEVICE_SESSIONS
 #import "mcp_server.h"
+#endif
 #import "hook_network.h"
 #import "hook_keychain.h"
 
@@ -637,6 +641,7 @@ static void handle_symbols(int fd, NSDictionary *q) {
 }
 
 // ============================================================
+#if !DH_DEVICE_SESSIONS
 // MCP (Model Context Protocol) — Streamable HTTP 传输
 //
 // POST /api/mcp  接收单条 JSON-RPC 消息或批量数组。
@@ -723,6 +728,8 @@ static void handle_wechat_png(int fd) {
 }
 
 // ============================================================
+#endif
+
 // 请求 dispatch
 // ============================================================
 static void handle_app_settings(int fd, NSString *body) {
@@ -808,10 +815,12 @@ static void handle_connection(int fd) {
                 handle_app_settings(fd, nil);
             } else if ([path isEqualToString:@"/api/app-settings/profile"]) {
                 send_json(fd, 200, DHDeviceProfileGenerate());
+#if !DH_DEVICE_SESSIONS
             } else if ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"]) {
                 handle_index(fd);
             } else if ([path isEqualToString:@"/wechat-follow.png"]) {
                 handle_wechat_png(fd);
+#endif
             } else if ([path isEqualToString:@"/api/stats"]) {
                 handle_stats(fd);
             } else if ([path isEqualToString:@"/api/logs"]) {
@@ -852,11 +861,13 @@ static void handle_connection(int fd) {
                 handle_files_download(fd, q);
             } else if ([path isEqualToString:@"/favicon.ico"]) {
                 send_response(fd, 204, @"No Content", @"image/x-icon", [NSData data]);
+#if !DH_DEVICE_SESSIONS
             } else if ([path isEqualToString:@"/api/mcp"]) {
                 // MCP over Streamable HTTP: 本服务不提供 GET 主动推流, 按规范回 405。
                 send_response_ex(fd, 405, @"Method Not Allowed", @"text/plain; charset=utf-8",
                                  [@"MCP endpoint accepts POST only" dataUsingEncoding:NSUTF8StringEncoding],
                                  @"Allow: POST, OPTIONS\r\n");
+#endif
             } else {
                 send_text(fd, 404, @"not found");
             }
@@ -871,8 +882,10 @@ static void handle_connection(int fd) {
                 handle_pause(fd, q);
             } else if ([path isEqualToString:@"/api/dump"]) {
                 handle_dump_start(fd, q);
+#if !DH_DEVICE_SESSIONS
             } else if ([path isEqualToString:@"/api/mcp"]) {
                 handle_mcp(fd, reqBody, acceptsSSE);
+#endif
             } else {
                 send_text(fd, 404, @"not found");
             }
@@ -1014,6 +1027,7 @@ void dh_http_start(void) {
         gConcurrency = dispatch_semaphore_create(DH_HTTP_MAX_CONCURRENCY);
         dispatch_async(gAcceptQ, ^{ accept_loop(); });
         dh_health_http_ok();
+        dh_health_transport_set(gPort,dh_listen_mode_name());
         NSLog(@"[IOSDecryptHub] HTTP 服务已启动: %@ (listen=%s)", gURL, dh_listen_mode_name());
     });
 }

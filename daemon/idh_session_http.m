@@ -1,9 +1,8 @@
 #import "../src/core/dh_app_settings_schema.h"
 #import "idh_session_http.h"
 #import "idh_session_service.h"
-#import "../src/session/idh_mcp_result.h"
+#import "idh_device_api.h"
 #import "idh_device_apps.h"
-#import "panel_html.h"
 #import "../src/session/idh_session_ipc.h"
 #include <errno.h>
 #include <arpa/inet.h>
@@ -12,51 +11,6 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-static NSArray *tools(void) {
-    return @[
-        @{@"name":@"generate_device_profile",@"description":@"Generate six device-profile draft fields without enabling, saving or applying any setting.",@"inputSchema":@{@"type":@"object",@"additionalProperties":@NO,@"properties":@{}}},
-        @{@"name":@"get_app_settings",@"description":@"Read complete schema2 App settings, revision, active process generations, actual acknowledgements and Hook methods.",
-          @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId"],@"additionalProperties":@NO,@"properties":@{@"bundleId":@{@"type":@"string"}}}},
-        @{@"name":@"set_app_settings",@"description":@"Atomically save one complete schema2 settings document using revision and the exact observed process-generation set. Does not restart Apps. No old-schema conversion.",
-          @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId",@"revision",@"settings",@"processGenerations"],@"additionalProperties":@NO,
-            @"properties":@{@"bundleId":@{@"type":@"string"},@"revision":@{@"type":@"string"},@"settings":@{@"type":@"object"},
-                @"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}}}}},
-
-        @{@"name": @"list_installed_apps", @"description": @"List installed apps, current injection scope, and per-app stored event summaries.",
-          @"inputSchema": @{@"type": @"object", @"properties": @{}}},
-        @{@"name": @"read_app_events", @"description": @"Read an app's stored events. Omit after/before to read the latest slice; pass before=oldestSeq to page older events, or after=latestSeq to poll newer events.",
-          @"inputSchema": @{@"type": @"object", @"required": @[@"bundle_id"], @"properties": @{
-              @"bundle_id": @{@"type": @"string", @"description": @"App bundle identifier"},
-              @"categories": @{@"type": @"array", @"items": @{@"type": @"integer", @"minimum": @0, @"maximum": @8}},
-              @"after": @{@"type": @"integer", @"minimum": @0},
-              @"before": @{@"type": @"integer", @"minimum": @1},
-              @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @500},
-          }}},
-        @{@"name": @"clear_app_events", @"description": @"Delete all stored events on the device for one app bundle.",
-          @"inputSchema": @{@"type": @"object", @"required": @[@"bundleId"], @"properties": @{
-              @"bundleId": @{@"type": @"string"},
-          }}},
-        @{@"name": @"get_injection_scope", @"description": @"Read the enabled bundle list the loader injects into.",
-          @"inputSchema": @{@"type": @"object", @"properties": @{}}},
-
-
-        @{@"name": @"set_injection_scope", @"description": @"Add or remove bundle IDs from the injection scope (writes take effect on next app launch).",
-          @"inputSchema": @{@"type": @"object", @"properties": @{
-              @"add": @{@"type": @"array", @"items": @{@"type": @"string"}},
-              @"remove": @{@"type": @"array", @"items": @{@"type": @"string"}},
-          }}},
-        @{@"name": @"relaunch_app", @"description": @"Kill a target app by bundle ID and reopen it so scope changes apply.",
-          @"inputSchema": @{@"type": @"object", @"required": @[@"bundleId"], @"properties": @{
-              @"bundleId": @{@"type": @"string"},
-          }}},
-        @{@"name": @"get_process_identity",
-          @"description": @"Read one live process. Multiple processes of one app are selected by processGeneration.",
-          @"inputSchema": @{@"type": @"object", @"required": @[@"bundleId"], @"properties": @{
-              @"bundleId": @{@"type": @"string"},
-              @"processGeneration": @{@"type": @"string"},
-          }}},
-    ];
-}
 
 static void sendHTTP(int fd, int code, NSString *description, NSDictionary *value);
 static void sendData(int fd, NSString *type, NSData *body);
@@ -333,49 +287,6 @@ static void sendHTTP(int fd, int code, NSString *description, NSDictionary *valu
         IDHSessionWriteBytes(fd, body.bytes, body.length);
 }
 
-static NSDictionary *rpcError(id identity, NSInteger code, NSString *reason) {
-    return @{@"jsonrpc": @"2.0", @"id": identity ?: NSNull.null,
-             @"error": @{@"code": @(code), @"message": reason}};
-}
-
-static NSDictionary *rpc(NSDictionary *request, IDHSessionService *service, dispatch_queue_t stateQueue) {
-    NSString *method = request[@"method"];
-    id identity = request[@"id"];
-    if (![identity isKindOfClass:NSNumber.class] && ![identity isKindOfClass:NSString.class]) identity = nil;
-    if (![request[@"jsonrpc"] isEqual:@"2.0"] || ![method isKindOfClass:NSString.class])
-        return rpcError(identity, -32600, @"Invalid Request");
-    NSDictionary *parameters = request[@"params"] ?: @{};
-    if (![parameters isKindOfClass:NSDictionary.class]) return rpcError(identity, -32602, @"Invalid params");
-    if ([method isEqualToString:@"notifications/initialized"] && !identity) return nil;
-    if (!identity) return rpcError(nil, -32600, @"Request ID required");
-    NSDictionary *result;
-    if ([method isEqualToString:@"initialize"]) {
-        NSString *protocol = [@[@"2024-11-05", @"2025-03-26", @"2025-06-18"] containsObject:parameters[@"protocolVersion"] ?: NSNull.null]
-            ? parameters[@"protocolVersion"] : @"2025-03-26";
-        NSDictionary *contract=[service productContract];
-        result = @{@"protocolVersion": protocol, @"serverInfo": @{@"name": @"idhjd", @"version":contract[@"productVersion"],@"productContract":contract},
-                   @"capabilities": @{@"tools": @{}}};
-    } else if ([method isEqualToString:@"ping"]) {
-        result = @{};
-    } else if ([method isEqualToString:@"tools/list"]) {
-        result = @{@"tools": tools()};
-    } else if ([method isEqualToString:@"tools/call"]) {
-        __block NSDictionary *value;
-        NSString *name = [parameters[@"name"] isKindOfClass:NSString.class] ? parameters[@"name"] : @"";
-        dispatch_sync(stateQueue, ^{ value = [service read:name arguments:parameters[@"arguments"] ?: @{}]; });
-        if ([value[@"error"] isEqualToString:@"unknown_tool"]) {
-            result = [service forwardTool:name arguments:
-                [parameters[@"arguments"] isKindOfClass:NSDictionary.class] ? parameters[@"arguments"] : @{}
-                queue:stateQueue];
-        } else {
-            result = IDHMCPToolResult(value, ![value[@"ok"] boolValue]);
-        }
-    } else {
-        return rpcError(identity, -32601, @"Method not found");
-    }
-    return @{@"jsonrpc": @"2.0", @"id": identity, @"result": result};
-}
-
 static void sendSettings(int fd, NSDictionary *result) {
     if ([result[@"ok"] boolValue]) sendHTTP(fd, 200, @"OK", result);
     else if ([result[@"error"] isEqualToString:@"revision_conflict"]) sendHTTP(fd, 409, @"Conflict", result);
@@ -412,11 +323,6 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     NSString *method = requestLine[0];
     NSString *target = requestLine[1];
     NSString *path = targetPath(target);
-    if ([method isEqualToString:@"GET"] && ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"])) {
-        NSData *page = [NSData dataWithBytes:kDHDaemonPanelHTML length:kDHDaemonPanelHTML_len];
-        sendBody(fd, 200, @"OK", @"text/html; charset=utf-8", page);
-        return;
-    }
     if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/health"]) {
         __block NSDictionary *health;
         dispatch_sync(stateQueue, ^{ health = [service health]; });
@@ -428,6 +334,7 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     BOOL settingsRoute = [target isEqualToString:@"/api/session-settings"];
     BOOL settingsRead = settingsRoute && [method isEqualToString:@"GET"];
     BOOL toolsRoute = parseToolsRoute(path, nil, nil);
+    BOOL deviceRoute = [path isEqualToString:@"/api/device"];
     NSString *captureBundle = nil;
     BOOL captureRoute = parseAppSettingsRoute(path, &captureBundle);
     BOOL captureRead = captureRoute && [method isEqualToString:@"GET"];
@@ -437,7 +344,7 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     BOOL relaunchRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/relaunch"];
     BOOL clearRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/clear"];
     if (!profileRead && !sessionRead && !settingsRoute && !appsRead && !scopeRoute && !relaunchRoute && !clearRoute &&
-        !toolsRoute && !captureRoute && ![path isEqualToString:@"/api/mcp"]) {
+        !toolsRoute && !captureRoute && !deviceRoute) {
         sendHTTP(fd, 404, @"Not Found", nil);
         return;
     }
@@ -547,12 +454,12 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
         sendResult(fd, value);
         return;
     }
-    if (![request isKindOfClass:NSDictionary.class]) {
-        sendHTTP(fd, 400, @"Bad Request", @{@"jsonrpc": @"2.0", @"id": NSNull.null,
-                 @"error": @{@"code": @(-32700), @"message": @"Parse error"}});
-        return;
+    if (!deviceRoute) { sendHTTP(fd, 404, @"Not Found", nil); return; }
+    NSDictionary *validated=IDHValidateDeviceRequest(request);
+    if(![validated[@"ok"] boolValue]) {
+        id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;
+        sendHTTP(fd,400,@"Bad Request",IDHDeviceResponse(requestId,validated));return;
     }
-    NSDictionary *reply = rpc(request, service, stateQueue);
-    if (reply) sendHTTP(fd, 200, @"OK", reply);
-    else sendHTTP(fd, 202, @"Accepted", nil);
+    // Shared domain service path. Forwarded target work waits outside stateQueue.
+    sendHTTP(fd,200,@"OK",[service deviceRequest:request queue:stateQueue]);
 }

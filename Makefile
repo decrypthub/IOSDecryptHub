@@ -18,11 +18,18 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 1.29.3
+VERSION := 2.0.0
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
+.PHONY: test-device-api
+test-device-api:
+	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: device API contract requires macOS Foundation"; else \
+		mkdir -p build && xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/device_api_contract_test.m daemon/idh_device_api.m -o build/device_api_contract_test && \
+		./build/device_api_contract_test && \
+		xcrun clang -Wall -Wextra -Werror -Isrc/core tests/capability_transport_test.c src/core/dh_health.c -o build/capability_transport_test && ./build/capability_transport_test; fi
+
 .PHONY: test-capability-contract
 test-capability-contract:
 	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: capability contract requires macOS Foundation"; else \

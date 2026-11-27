@@ -12,9 +12,9 @@ if sys.platform != 'darwin':
     print('SKIP: MCP execution scope fixture requires macOS Foundation')
     raise SystemExit(0)
 root=Path(__file__).resolve().parent.parent
-text=(root/'src/server/mcp_server.m').read_text(encoding='utf-8')
+text=(root/'src/core/dh_capability_dispatch.m').read_text(encoding='utf-8')
 start=text.index('static BOOL tool_is_heavy')
-production=text[start:text.index('// MCP 协议分发',start)]
+production=text[start:text.index('// Public domain boundary',start)]
 agent=(root/'src/core/dh_session_agent.m').read_text(encoding='utf-8')
 tick=agent[agent.index('static void tick(void) {'):agent.index('BOOL dh_session_agent_start(void)')]
 maintenance=r'''

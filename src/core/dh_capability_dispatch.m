@@ -6,7 +6,6 @@
 #import <setjmp.h>
 #import <signal.h>
 #import "dh_symtab.h"
-#import "http_server.h"
 #include <dlfcn.h>
 #include "dh_capability_dispatch.h"
 #include "analysis.h"
@@ -1708,6 +1707,7 @@ static NSDictionary *tool_list_keychain_items(NSDictionary *args) {
 
 // get_stats —— 取证总览: 事件计数 / 捕获开关 / 进程 / 健康 / 落盘量 / 噪声
 static NSDictionary *tool_get_stats(NSDictionary *args) {
+    dh_transport_snapshot transport = dh_health_transport_get();
     DHLogStore *s = [DHLogStore shared];
     NSMutableDictionary *byCat = [NSMutableDictionary dictionary];
     for (NSInteger c = 0; c < dh_log_category_count(); c++)   // 由分类表派生, 不再硬编码
@@ -1722,8 +1722,8 @@ static NSDictionary *tool_get_stats(NSDictionary *args) {
         @"byCategory": byCat,
         @"capture":    capture,
         @"logBytes":   @([s totalLogBytes]),
-        @"port":       @(dh_http_port()),
-        @"listen":     [NSString stringWithUTF8String:dh_http_listen_mode()],   // loopback | any
+        @"port":       @(transport.port),
+        @"listen":     [NSString stringWithUTF8String:transport.listen],   // loopback | any
         @"pipeline":   [s pipelineStats],
         @"process":    [s processInfo] ?: @{},
         @"noise":      @{@"crypto": @([s noiseCountForBoard:DHNoiseBoardCrypto]),

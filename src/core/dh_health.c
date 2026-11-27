@@ -18,6 +18,17 @@ static char g_hook_names[256] = {0};   // 拼接没挂上的符号名
 static char g_http_reason[128] = {0};
 static char g_summary[512]     = {0};
 
+static _Atomic unsigned g_transport_snapshot = 0;
+void dh_health_transport_set(unsigned port, const char *listen) {
+    unsigned mode = listen && !strcmp(listen,"loopback") ? 1U : listen && !strcmp(listen,"any") ? 2U : 0U;
+    unsigned snapshot = port && port <= 65535 && mode ? (mode << 16) | port : 0;
+    atomic_store(&g_transport_snapshot,snapshot);
+}
+dh_transport_snapshot dh_health_transport_get(void) {
+    unsigned value=atomic_load(&g_transport_snapshot);
+    return (dh_transport_snapshot){value & 0xffffU,(value >> 16)==1?"loopback":(value >> 16)==2?"any":"not-listening"};
+}
+
 __thread int dh_in_hook = 0;   // 见 dh_health.h: hook 记录路径的递归保护标志
 
 // ============================================================
