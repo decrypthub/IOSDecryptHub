@@ -19,6 +19,7 @@ if sys.platform != "darwin":
 parser = argparse.ArgumentParser()
 parser.add_argument("--sdk-root", type=Path)
 parser.add_argument("--baseline-agent", type=Path)
+parser.add_argument("--saturation", action="store_true")
 options = parser.parse_args()
 root = Path(__file__).resolve().parent.parent
 sdk = options.sdk_root or root
@@ -89,6 +90,7 @@ NSDictionary *idh_scope_apply(__unused NSArray *a,__unused NSArray *b){return @{
 NSDictionary *idh_apps_list(void){return @{@"ok":@YES,@"apps":@[]};}
 NSData *idh_app_icon(__unused NSString *b){return nil;}
 NSDictionary *idh_app_control(__unused NSString *b,__unused BOOL r,__unused NSArray *p){return @{@"ok":@YES};}
+NSDictionary *idh_app_relaunch(__unused NSString *b){return @{@"ok":@YES};}
 NSString *DHProcessGeneration(void){return generation;}
 NSDictionary *DHAppSettingsRuntimeSnapshot(void){return runtimeSettings;}
 NSDictionary *DHAppSettingsApplyRuntime(NSDictionary *s){runtimeSettings=s;return @{@"ok":@YES,@"settings":s};}
@@ -101,7 +103,7 @@ void dh_diag_append(__unused int b,__unused const char *l,__unused const char *m
 dh_transport_snapshot dh_health_transport_get(void){return (dh_transport_snapshot){0,"not-listening"};}
 void dh_net_mark_internal_fd(__unused int fd){}
 const char *dh_diag_dump(__unused int b){
- if(atomic_load(&throwDiag))[NSException raise:@"OWN_RPC_THROW" format:@"controlled diagnostic failure"];
+ if(atomic_load(&throwDiag) || (MULTIPROCESS && b==DH_DIAG_FILE))[NSException raise:@"OWN_RPC_THROW" format:@"controlled diagnostic failure"];
  if(atomic_load(&holdDiag)){atomic_store(&diagHeld,true);dispatch_semaphore_wait(diagRelease,DISPATCH_TIME_FOREVER);}
  return "controlled diagnostic";
 }
@@ -139,14 +141,18 @@ EXECUTE
 AGENT
 
 // The actual daemon handler/8-worker serving code runs below. Only kernel
-// credential values are controlled: this unprivileged macOS binary plays both
-// the Manager and owned App, not an iOS authentication/security verification.
+// credential values are controlled: the single-process case plays both roles;
+// saturation uses8 actual child PIDs/proc paths, with macOS UID502 mapped to
+// iOS mobile501 and a fixture audit token carrying the real kernel peer PID.
+// This is not an iOS authentication/security verification.
 #ifndef LOCAL_PEERTOKEN
 #define LOCAL_PEERTOKEN 0x7f00
 #endif
-static int fixturePeer(__unused int fd,uid_t *u,gid_t *g){*u=501;*g=getgid();return 0;}
-static int fixtureOption(__unused int fd,int level,int option,void *out,socklen_t *size){
+static int fixturePeer(int fd,uid_t *u,gid_t *g){if(MULTIPROCESS){int result=getpeereid(fd,u,g);if(!result)*u=501;return result;}*u=501;*g=getgid();return 0;}
+static int fixtureOption(int fd,int level,int option,void *out,socklen_t *size){
  if(level!=SOL_LOCAL)return -1;
+ if(MULTIPROCESS && option==LOCAL_PEERPID)return getsockopt(fd,level,option,out,size);
+ if(MULTIPROCESS && option==LOCAL_PEERTOKEN){pid_t peer=0;socklen_t n=sizeof(peer);if(getsockopt(fd,SOL_LOCAL,LOCAL_PEERPID,&peer,&n))return -1;memset(out,0,8*sizeof(uint32_t));((uint32_t *)out)[5]=(uint32_t)peer;*size=8*sizeof(uint32_t);return 0;}
  if(option==LOCAL_PEERPID){*(pid_t *)out=getpid();*size=sizeof(pid_t);return 0;}
  if(option==LOCAL_PEERTOKEN){memset(out,0,8*sizeof(uint32_t));((uint32_t *)out)[5]=(uint32_t)getpid();*size=8*sizeof(uint32_t);return 0;}
  return -1;
@@ -168,7 +174,7 @@ SERVE
 static NSDictionary *health(IDHSessionService *s,dispatch_queue_t q){__block NSDictionary *v;dispatch_sync(q,^{v=[s health];});return v;}
 static NSDictionary *bound(NSDictionary *extra){NSMutableDictionary *a=[@{@"bundleId":@"owned.demo",@"processGeneration":generation} mutableCopy];[a addEntriesFromDictionary:extra];return a;}
 static NSDictionary *receipt(NSString *callID){[receiptLock lock];NSDictionary *result;for(NSDictionary *r in receipts)if([r[@"id"] isEqual:callID])result=r;[receiptLock unlock];return result;}
-int main(void){@autoreleasepool{
+int one_agent_main(void){@autoreleasepool{
  began=NSProcessInfo.processInfo.systemUptime;receiptLock=[NSLock new];receipts=[NSMutableArray new];generation=NSUUID.UUID.UUIDString.lowercaseString;runtimeSettings=DHAppSettingsDefault();
  NSString *state=IDHSessionStateDirectory;[[NSFileManager defaultManager] createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:NULL];scopeFile=[state stringByAppendingPathComponent:@"scope.plist"];[@{@"enabledBundles":@[@"owned.demo"]} writeToFile:scopeFile atomically:YES];
  NSString *executable=IDHSessionExecutablePath(getpid());CHECK(executable);
@@ -251,6 +257,8 @@ for key, value in {
 }.items():
     fixture = fixture.replace(key, value)
 fixture = fixture.replace("ROOT", str(root)).replace("BASELINE", "1" if options.baseline_agent else "0")
+fixture = fixture.replace("MULTIPROCESS", "1" if options.saturation else "0")
+fixture += (root / "tests/agent_saturation_fixture.inc.m").read_text().replace("ROOT", str(root)) if options.saturation else "\nint main(void){return one_agent_main();}\n"
 with tempfile.TemporaryDirectory(prefix="idh-agent-timing-") as work:
     work = Path(work)
     (work / "app").mkdir()
@@ -274,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix="idh-agent-timing-") as work:
     app = work / "Owned.app"
     app.mkdir()
     (app / "Info.plist").write_text('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Owned</string><key>CFBundleIdentifier</key><string>owned.demo</string></dict></plist>')
-    sources = [work / "fixture.m", work / "app/DHDeviceClient.m", work / "src/session/idh_session_ipc.m"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
+    sources = [work / "fixture.m", work / "app/DHDeviceClient.m", work / "src/session/idh_session_ipc.m"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_session_http.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
     command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-incomplete-implementation", "-DDH_DEVICE_SESSIONS=1", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-I"+str(root / "src/core"), "-I"+str(root / "src/server"), "-I"+str(root / "src/session"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(app / "Owned")]
     subprocess.run(command, check=True)
-    raise SystemExit(subprocess.run([str(app / "Owned")], timeout=65).returncode)
+    raise SystemExit(subprocess.run([str(app / "Owned")] + (["--saturation"] if options.saturation else []), timeout=65).returncode)

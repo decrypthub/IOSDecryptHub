@@ -148,6 +148,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSMutableDictionary<NSString *, NSDictionary *> *_replaced;
     NSMutableDictionary<NSString *, IDHForward *> *_forwards;
     IDHAppSettings *_appSettings;
+    dispatch_semaphore_t _domainRequests;
 }
 
 - (instancetype)initWithManagerExecutable:(NSString *)path scopePreferences:(NSString *)scopePath {
@@ -161,6 +162,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     _presence = [NSMutableDictionary new];
     _replaced = [NSMutableDictionary new];
     _forwards = [NSMutableDictionary new];
+    _domainRequests = dispatch_semaphore_create(4);
     _apiStatus = @"starting";
     _appSettings = [[IDHAppSettings alloc] initWithPath:
         [IDHSessionStateDirectory stringByAppendingPathComponent:@"app-settings-v2.json"]];
@@ -397,6 +399,26 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 }
 
 - (NSDictionary *)deviceRequest:(id)request queue:(dispatch_queue_t)queue {
+    id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;
+    // HTTP and authenticated local SDK calls share this admission limit.
+    // Four long domain calls must never consume all eight Unix workers needed
+    // by Agent presence/results. Admission never waits or adds another queue.
+    if (dispatch_semaphore_wait(_domainRequests, DISPATCH_TIME_NOW))
+        return IDHDeviceResponse(requestId,IDHCapabilityError(@"busy",@{@"maxInFlight":@4}));
+    @try {
+        NSString *operation=[request isKindOfClass:NSDictionary.class]?request[@"operation"]:nil;
+        NSDictionary *response=IDHCapabilityExecuteSafely(operation, ^{
+            return [self executeDeviceRequest:request queue:queue];
+        });
+        // The helper returns a complete response normally; an unexpected outer
+        // RPC exception is still a pure domain result that needs its envelope.
+        return [response[@"protocol"] isEqual:IDH_DEVICE_PROTOCOL]?response:IDHDeviceResponse(requestId,response);
+    } @finally {
+        dispatch_semaphore_signal(_domainRequests);
+    }
+}
+
+- (NSDictionary *)executeDeviceRequest:(id)request queue:(dispatch_queue_t)queue {
     NSDictionary *checked=IDHValidateDeviceRequest(request);
     id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;
     if(![checked[@"ok"] boolValue])return IDHDeviceResponse(requestId,checked);

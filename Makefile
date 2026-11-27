@@ -27,6 +27,10 @@ TARGET  := decrypt_helper.dylib
 test-agent-heartbeat:
 	@python3 -B tests/agent_heartbeat_transport_test.py $(if $(IDH_SDK_ROOT),--sdk-root "$(IDH_SDK_ROOT)",)
 
+.PHONY: test-agent-saturation
+test-agent-saturation:
+	@python3 -B tests/agent_heartbeat_transport_test.py --saturation $(if $(IDH_SDK_ROOT),--sdk-root "$(IDH_SDK_ROOT)",)
+
 .PHONY: test-dump-source-fence
 test-dump-source-fence:
 	@python3 -B tests/dump_source_fence_test.py
