@@ -1,5 +1,6 @@
 #import "idh_session_http.h"
 #import "idh_session_service.h"
+#import "../src/session/idh_mcp_result.h"
 #import "idh_device_apps.h"
 #import "panel_html.h"
 #import "../src/session/idh_session_ipc.h"
@@ -360,14 +361,13 @@ static NSDictionary *rpc(NSDictionary *request, IDHSessionService *service, disp
         __block NSDictionary *value;
         NSString *name = [parameters[@"name"] isKindOfClass:NSString.class] ? parameters[@"name"] : @"";
         dispatch_sync(stateQueue, ^{ value = [service read:name arguments:parameters[@"arguments"] ?: @{}]; });
-        if ([value[@"error"] isEqualToString:@"unknown_tool"])
-            value = [service forwardTool:name arguments:
+        if ([value[@"error"] isEqualToString:@"unknown_tool"]) {
+            result = [service forwardTool:name arguments:
                 [parameters[@"arguments"] isKindOfClass:NSDictionary.class] ? parameters[@"arguments"] : @{}
                 queue:stateQueue];
-        NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
-        NSString *text = [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
-        result = @{@"content": @[@{@"type": @"text", @"text": text ?: @"{}"}],
-                   @"structuredContent": value, @"isError": @(![value[@"ok"] boolValue])};
+        } else {
+            result = IDHMCPToolResult(value, ![value[@"ok"] boolValue]);
+        }
     } else {
         return rpcError(identity, -32601, @"Method not found");
     }

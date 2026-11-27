@@ -8,6 +8,7 @@
 #import "http_server.h"
 #import "dh_capture_schema.h"
 #import "../session/idh_session_ipc.h"
+#import "../session/idh_mcp_result.h"
 #include <os/lock.h>
 #include <stdatomic.h>
 
@@ -177,17 +178,20 @@ static void performCall(NSDictionary *call) {
     NSString *generation = call[@"processGeneration"];
     if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()]) {
         IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
-                            @"id": call[@"id"] ?: @"", @"result": @{@"ok": @NO, @"error": @"stale_generation"}});
+                            @"id": call[@"id"] ?: @"", @"result": IDHMCPToolError(@"stale_generation", nil)});
         return;
     }
     NSDictionary *message = @{@"jsonrpc": @"2.0", @"id": call[@"id"] ?: @"", @"method": @"tools/call",
                               @"params": @{@"name": call[@"name"] ?: @"", @"arguments": call[@"arguments"] ?: @{}}};
     NSDictionary *handled = [MCPServer handleMessage:message];
     NSDictionary *result = handled[@"result"];
-    if (![result isKindOfClass:NSDictionary.class]) result = @{@"ok": @NO, @"error": @"no_result"};
+    if ([handled[@"error"] isKindOfClass:NSDictionary.class])
+        result = IDHMCPToolError(@"tool_rpc_error", handled[@"error"]);
+    else if (!IDHMCPToolResultIsValid(result))
+        result = IDHMCPToolError(@"invalid_tool_result", nil);
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
     if (!encoded || encoded.length > IDH_SESSION_MAX_MESSAGE / 2)
-        result = @{@"ok": @NO, @"error": @"too_large"};
+        result = IDHMCPToolError(@"too_large", nil);
     IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
                         @"id": call[@"id"] ?: @"", @"result": result});
 }

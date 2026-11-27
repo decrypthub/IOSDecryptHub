@@ -1,4 +1,5 @@
 #import "idh_session_service.h"
+#import "../src/session/idh_mcp_result.h"
 
 @interface IDHForward : NSObject
 @property (nonatomic, copy) NSString *callID;
@@ -375,7 +376,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 - (void)completeForward:(NSString *)generation callID:(NSString *)callID result:(NSDictionary *)result {
     IDHForward *call = _forwards[generation];
     if (!call || ![call.callID isEqualToString:callID] || call.result) return;
-    call.result = result;
+    call.result = IDHMCPToolResultIsValid(result) ? result : IDHMCPToolError(@"protocol_mismatch", @{@"expected": @"single_mcp_result"});
     dispatch_semaphore_signal(call.semaphore);
 }
 
@@ -386,12 +387,12 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         begun = [self beginForwardLocked:name arguments:arguments];
         if ([begun[@"ok"] boolValue]) call = _forwards[begun[@"generation"]];
     });
-    if (![begun[@"ok"] boolValue]) return begun;
+    if (![begun[@"ok"] boolValue]) return IDHMCPToolError(begun[@"error"], begun);
     long wait = dispatch_semaphore_wait(call.semaphore, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
     __block NSDictionary *result;
     dispatch_sync(queue, ^{
         if (_forwards[call.generation] == call) [_forwards removeObjectForKey:call.generation];
-        result = wait == 0 && call.result ? call.result : failure(@"agent_timeout");
+        result = wait == 0 && call.result ? call.result : IDHMCPToolError(@"agent_timeout", nil);
     });
     return result;
 }

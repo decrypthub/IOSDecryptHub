@@ -4,6 +4,7 @@
 // 传输层 (HTTP/SSE/会话头) 在 http_server.m 的 handle_mcp 里。
 
 #import <Foundation/Foundation.h>
+#import "../session/idh_mcp_result.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <setjmp.h>
@@ -69,21 +70,11 @@ static NSDictionary *rpc_error(id reqId, NSInteger code, NSString *message) {
 
 // tools/call 的标准结果信封: content(文本, JSON 串) + structuredContent(机器可读) + isError。
 static NSDictionary *tool_ok(NSDictionary *structured) {
-    NSData *jd = [NSJSONSerialization dataWithJSONObject:structured ?: @{}
-                                                options:NSJSONWritingPrettyPrinted error:nil];
-    NSString *text = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
-    return @{
-        @"content": @[@{@"type": @"text", @"text": text ?: @"{}"}],
-        @"structuredContent": structured ?: @{},
-        @"isError": @NO,
-    };
+    return IDHMCPToolResult(structured, NO);
 }
 
 static NSDictionary *tool_err(NSString *message) {
-    return @{
-        @"content": @[@{@"type": @"text", @"text": [NSString stringWithFormat:@"Error: %@", message ?: @"failed"]}],
-        @"isError": @YES,
-    };
+    return IDHMCPToolError(@"tool_failed", @{@"message": message ?: @"failed"});
 }
 
 // ============================================================
