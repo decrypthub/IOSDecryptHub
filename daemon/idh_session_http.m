@@ -4,7 +4,7 @@
 #import "idh_device_api.h"
 #import "idh_device_apps.h"
 #import "../src/session/idh_session_ipc.h"
-#import "../src/session/idh_dump_fence.h"
+#import "../src/session/idh_process_resource_fence.h"
 #include <errno.h>
 #include <limits.h>
 #include <arpa/inet.h>
@@ -74,18 +74,7 @@ static void sendAppSettings(int fd, NSDictionary *result) {
 }
 
 static BOOL allowedToolPath(NSString *toolPath, NSString *method) {
-    if ([method isEqualToString:@"GET"]) {
-        return [toolPath isEqualToString:@"files"] ||
-               [toolPath isEqualToString:@"files/preview"] ||
-               [toolPath isEqualToString:@"files/download"] ||
-               [toolPath isEqualToString:@"symbols"] ||
-               [toolPath isEqualToString:@"symbols/images"] ||
-               [toolPath isEqualToString:@"dump/images"] ||
-               [toolPath isEqualToString:@"dump/status"] ||
-               [toolPath isEqualToString:@"dump/download"] ||
-               [toolPath isEqualToString:@"dump/image"];
-    }
-    return [method isEqualToString:@"POST"] && [toolPath isEqualToString:@"dump"];
+    return IDHProcessHTTPResourceAllowed([@"/api/" stringByAppendingString:toolPath], method);
 }
 
 static int connectLoopback(uint16_t port) {
@@ -107,7 +96,7 @@ static int connectLoopback(uint16_t port) {
     return upstream;
 }
 
-static BOOL dumpReceiptMatches(NSData *header, NSDictionary *identity) {
+static BOOL processReceiptMatches(NSData *header, NSDictionary *identity) {
     NSString *text = [[NSString alloc] initWithData:header encoding:NSISOLatin1StringEncoding];
     NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\r\n"];
     if (!lines.count || (![lines[0] hasPrefix:@"HTTP/1.1 "] && ![lines[0] hasPrefix:@"HTTP/1.0 "])) return NO;
@@ -130,9 +119,9 @@ static BOOL dumpReceiptMatches(NSData *header, NSDictionary *identity) {
     return [scanner scanUnsignedLongLong:&number] && scanner.isAtEnd && number > 1 && number <= INT_MAX && number == [identity[@"pid"] unsignedLongLongValue];
 }
 
-static void relayUpstreamResponse(int client, int upstream, NSDictionary *dumpIdentity) {
+static void relayUpstreamResponse(int client, int upstream, NSDictionary *identity) {
     char bytes[16384];
-    if (dumpIdentity) {
+    {
         // Buffer only bounded headers. Neither JSON nor binary bytes from an
         // unproved/port-reused source may escape before validating its receipt.
         NSMutableData *initial = [NSMutableData new];
@@ -145,7 +134,7 @@ static void relayUpstreamResponse(int client, int upstream, NSDictionary *dumpId
             [initial appendBytes:bytes length:(NSUInteger)count];
             split = [initial rangeOfData:separator options:0 range:NSMakeRange(0, initial.length)];
         }
-        if (split.location == NSNotFound || !dumpReceiptMatches([initial subdataWithRange:NSMakeRange(0, split.location)], dumpIdentity)) {
+        if (split.location == NSNotFound || !processReceiptMatches([initial subdataWithRange:NSMakeRange(0, split.location)], identity)) {
             sendHTTP(client, 409, @"Conflict", @{@"ok":@NO,@"error":@"process_source_mismatch"});
             return;
         }
@@ -179,10 +168,10 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
         sendHTTP(fd, 404, @"Not Found", nil);
         return;
     }
-    BOOL dumpRoute = IDHIsDumpRoute([@"/api/" stringByAppendingString:toolPath]);
-    NSDictionary *dumpFence = dumpRoute ? IDHDumpFenceQuery(targetQuery(target)) : nil;
-    if (dumpRoute && ![dumpFence[@"ok"] boolValue]) {
-        sendHTTP(fd, 400, @"Bad Request", dumpFence);
+    BOOL requiresExplicitGeneration = IDHIsDumpRoute([@"/api/" stringByAppendingString:toolPath]);
+    NSDictionary *fence = IDHProcessResourceFenceQuery(targetQuery(target), requiresExplicitGeneration);
+    if (![fence[@"ok"] boolValue]) {
+        sendHTTP(fd, 400, @"Bad Request", fence);
         return;
     }
     if (headers[@"transfer-encoding"]) {
@@ -207,11 +196,11 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
     __block NSDictionary *identity;
     dispatch_sync(stateQueue, ^{
         NSMutableDictionary *arguments = [@{@"bundleId":bundle} mutableCopy];
-        if (dumpRoute) arguments[@"processGeneration"] = dumpFence[@"processGeneration"];
+        if (fence[@"processGeneration"]) arguments[@"processGeneration"] = fence[@"processGeneration"];
         identity = [service read:@"get_process_identity" arguments:arguments];
     });
     if (![identity[@"ok"] boolValue]) {
-        if (dumpRoute && [@[@"stale_generation",@"pid_reused",@"process_generation_required",@"not_online"] containsObject:identity[@"error"] ?: @""])
+        if ([@[@"stale_generation",@"pid_reused",@"process_generation_required",@"not_online"] containsObject:identity[@"error"] ?: @""])
             sendHTTP(fd, 409, @"Conflict", identity);
         else sendResult(fd, identity);
         return;
@@ -228,7 +217,7 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
         return;
     }
 
-    NSString *query = targetQuery(target);
+    NSString *query = IDHProcessResourceBoundQuery(targetQuery(target), identity[@"processGeneration"]);
     NSString *upstreamTarget = [NSString stringWithFormat:@"/api/%@%@", toolPath,
                                 query.length ? [NSString stringWithFormat:@"?%@", query] : @""];
     NSMutableString *request = [NSMutableString stringWithFormat:
@@ -241,7 +230,7 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
     NSData *headerData = [request dataUsingEncoding:NSUTF8StringEncoding];
     BOOL sent = IDHSessionWriteBytes(upstream, headerData.bytes, headerData.length);
     if (sent && length) sent = IDHSessionWriteBytes(upstream, body.bytes, body.length);
-    if (sent) relayUpstreamResponse(fd, upstream, dumpRoute ? identity : nil);
+    if (sent) relayUpstreamResponse(fd, upstream, identity);
     close(upstream);
 }
 

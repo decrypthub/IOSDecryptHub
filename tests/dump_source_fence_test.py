@@ -6,6 +6,7 @@ and complete daemon HTTP/domain/presence code are production implementations.
 """
 from pathlib import Path
 import json
+import argparse
 import re
 import subprocess
 import sys
@@ -15,6 +16,9 @@ if sys.platform != "darwin":
     print("SKIP: Dump TCP source fence fixture requires macOS Foundation")
     raise SystemExit(0)
 root = Path(__file__).resolve().parent.parent
+parser = argparse.ArgumentParser()
+parser.add_argument("--resources", action="store_true")
+resources = parser.parse_args().resources
 source = (root / "src/server/http_server.m").read_text()
 
 
@@ -39,6 +43,8 @@ def function(text, needle):
 
 connection = function(source, "static void handle_connection(")
 dump_functions = ["handle_dump_images", "handle_dump_start", "handle_dump_status", "send_file_as_download", "handle_dump_download", "handle_dump_image_download"]
+if resources:
+    dump_functions += ["handle_files_list", "handle_files_preview", "handle_files_download", "sym_name_collect_cb", "handle_symbols_images", "handle_symbols"]
 stubs = []
 for name in sorted(set(re.findall(r"\b(handle_\w+)\(fd", connection)) - set(dump_functions) - {"handle_mcp", "handle_index", "handle_wechat_png"}):
     signature = function(source, "static void " + name + "(").split("{", 1)[0]
@@ -57,10 +63,13 @@ fixture = r'''
 #import "ROOT/src/core/dh_health.h"
 #import "ROOT/src/core/dh_app_settings_schema.h"
 #import "ROOT/src/core/dump_manager.h"
+#import "ROOT/src/core/dh_files.h"
+#import "ROOT/src/core/dh_symtab.h"
 #import "ROOT/src/session/idh_session_ipc.h"
-#import "ROOT/src/session/idh_dump_fence.h"
+#import "ROOT/src/session/idh_process_resource_fence.h"
 #define DH_HTTP_MAX_HEADER (64*1024)
 #define DH_HTTP_MAX_BODY (2*1024*1024)
+#define RESOURCE_TESTS RESOURCE_MODE
 #define CHECK(v) do{if(!(v)){fprintf(stderr,"FAIL line%d: %s\n",__LINE__,#v);return 1;}}while(0)
 static NSString *generationA,*generationB,*artifact,*executable;
 static _Thread_local const char *receiverGeneration;
@@ -88,6 +97,7 @@ void dh_diag_append(__unused int b,__unused const char *l,__unused const char *m
  NSString *copy=[artifact stringByAppendingString:@".image"];[[NSFileManager defaultManager] copyItemAtPath:artifact toPath:copy error:NULL];return copy;
 }
 @end
+RESOURCE_HELPERS
 IO
 QUERY
 HEADERS
@@ -105,22 +115,26 @@ static int listenTCP(uint16_t *port){
 }
 static void rawResponse(int fd){
  char request[4096];(void)recv(fd,request,sizeof(request),0);unsigned mode=atomic_load(&rawMode);
- NSString *g=mode==2?generationB:generationA;NSString *p=[NSString stringWithFormat:@"%d",mode==3?getpid()+1:getpid()];
+ NSString *g=(mode==2 || mode==10)?generationB:generationA;NSString *p=[NSString stringWithFormat:@"%d",mode==3?getpid()+1:getpid()];
  NSMutableString *headers=[NSMutableString new];
  if(mode!=1 && mode!=7)[headers appendFormat:@"X-IDH-Process-Generation: %@\r\n",g];
  if(mode!=1 && mode!=8)[headers appendFormat:@"X-IDH-Process-Pid: %@\r\n",p];
  if(mode==4)[headers appendFormat:@"x-idh-process-generation: %@\r\n",g];
  if(mode==5)[headers appendFormat:@"x-idh-process-pid: %@\r\n",p];
  if(mode==9)[headers appendString:@" folded: invalid\r\n"];
- NSData *body=[(mode==6?@"{\"ok\":false,\"error\":\"owned_not_ready\"}":@"UNTRUSTED_BINARY_MUST_NOT_ESCAPE") dataUsingEncoding:NSUTF8StringEncoding];
- NSString *head=[NSString stringWithFormat:@"HTTP/1.1 %d %@\r\n%@Content-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",mode==6?404:200,mode==6?@"Not Found":@"OK",headers,(unsigned long)body.length];
+ NSData *body=[(mode==10?@"{\"error\":\"FILE_FROM_B_ERROR\"}":mode==6?@"{\"ok\":false,\"error\":\"owned_not_ready\"}":@"UNTRUSTED_BINARY_MUST_NOT_ESCAPE") dataUsingEncoding:NSUTF8StringEncoding];
+ NSString *head=[NSString stringWithFormat:@"HTTP/1.1 %d %@\r\n%@Content-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",(mode==6 || mode==10)?404:200,(mode==6 || mode==10)?@"Not Found":@"OK",headers,(unsigned long)body.length];
  NSData *bytes=[head dataUsingEncoding:NSUTF8StringEncoding];IDHSessionWriteBytes(fd,bytes.bytes,bytes.length);IDHSessionWriteBytes(fd,body.bytes,body.length);close(fd);
 }
 static void runListener(int fd,unsigned kind){
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{for(;;){int client=accept(fd,NULL,NULL);if(client<0)break;IDHSessionConfigureSocket(client);dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{@autoreleasepool{
   if(kind==0){IDHSessionHandleHTTP(client,service,stateQueue);close(client);}
   else if(kind==3)rawResponse(client);
-  else {receiverGeneration=(kind==1?generationA:generationB).UTF8String;handle_connection(client);if(dumpResponse)atomic_fetch_add(&scopeFailures,1);receiverGeneration=NULL;}
+  else {
+#if RESOURCE_TESTS
+   observeResourceRequest(client);
+#endif
+   receiverGeneration=(kind==1?generationA:generationB).UTF8String;handle_connection(client);if(processResourceResponse)atomic_fetch_add(&scopeFailures,1);receiverGeneration=NULL;}
  }});}});
 }
 static NSDictionary *request(uint16_t port,NSString *method,NSString *path){
@@ -141,8 +155,10 @@ int main(void){@autoreleasepool{
  NSString *state=IDHSessionStateDirectory;[[NSFileManager defaultManager] createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:NULL];NSString *scope=[state stringByAppendingPathComponent:@"scope.plist"];[@{@"enabledBundles":@[@"owned.demo"]} writeToFile:scope atomically:YES];
  NSString *app=[state stringByAppendingPathComponent:@"Owned.app"];[[NSFileManager defaultManager] createDirectoryAtPath:app withIntermediateDirectories:YES attributes:nil error:NULL];[@{@"CFBundleExecutable":@"Owned",@"CFBundleIdentifier":@"owned.demo"} writeToFile:[app stringByAppendingPathComponent:@"Info.plist"] atomically:YES];executable=[app stringByAppendingPathComponent:@"Owned"];
  artifact=[state stringByAppendingPathComponent:@"owned.bin"];NSMutableData *payload=[NSMutableData dataWithLength:3*65536+13];memset(payload.mutableBytes,0x45,payload.length);CHECK([payload writeToFile:artifact atomically:YES]);
+RESOURCE_SETUP
  service=[[IDHSessionService alloc] initWithManagerExecutable:@"/controlled/Manager" scopePreferences:scope];CHECK(service);stateQueue=dispatch_queue_create("owned.dump.state",DISPATCH_QUEUE_SERIAL);
  uint16_t proxyPort,portA,portB,rawPort;int proxy=listenTCP(&proxyPort),a=listenTCP(&portA),b=listenTCP(&portB),raw=listenTCP(&rawPort);CHECK(proxy>=0 && a>=0 && b>=0 && raw>=0);runListener(proxy,0);runListener(a,1);runListener(b,2);runListener(raw,3);advertise(portA);
+RESOURCE_CHECKS
  NSString *base=@"/api/apps/owned.demo/tools/dump";NSString *selector=[@"?processGeneration=" stringByAppendingString:generationA];
  for(NSString *suffix in @[@"/status",@"/images",@"/download?kind=bin",@"/image?name=Owned"]){NSString *join=[suffix containsString:@"?"]?@"&":@"?";NSString *path=[NSString stringWithFormat:@"%@%@%@processGeneration=%@",base,suffix,join,generationA];NSDictionary *r=request(proxyPort,@"GET",path);CHECK([r[@"status"] intValue]==200 && receiptOK(r,generationA));if([suffix hasPrefix:@"/download"] || [suffix hasPrefix:@"/image?"])CHECK([r[@"body"] isEqual:payload]);fact(suffix,r);}
  NSDictionary *start=request(proxyPort,@"POST",[base stringByAppendingString:selector]);CHECK([start[@"status"] intValue]==200 && [start[@"json"][@"started"] boolValue] && receiptOK(start,generationA));CHECK(atomic_load(&dumpStarts)==1);
@@ -167,7 +183,7 @@ int main(void){@autoreleasepool{
 }return 0;}
 '''
 
-headers = source[source.index("#if DH_DEVICE_SESSIONS\nstatic _Thread_local BOOL dumpResponse"):source.index("// extraHeaders:")]
+headers = source[source.index("#if DH_DEVICE_SESSIONS\nstatic _Thread_local BOOL processResourceResponse"):source.index("// extraHeaders:")]
 fixture = fixture.replace("ROOT", str(root)).replace("\nIO\n", "\n" + function(source, "static BOOL write_all(") + "\n")
 fixture = fixture.replace("QUERY", function(source, "static NSString *url_decode(") + "\n" + function(source, "static NSDictionary *parse_query("))
 fixture = fixture.replace("HEADERS", headers)
@@ -175,6 +191,9 @@ fixture = fixture.replace("SENDERS", "\n".join(function(source, needle) for need
 fixture = fixture.replace("STUBS", "\n".join(stubs))
 fixture = fixture.replace("DUMP_HANDLERS", "\n".join(function(source, "static void " + name + "(") for name in dump_functions))
 fixture = fixture.replace("CONNECTION", connection)
+resource_parts = (root / "tests/process_resource_fence_fixture.inc.m").read_text().split("// === RESOURCE_SETUP ===") if resources else ["", ""]
+resource_checks = resource_parts[1].split("// === RESOURCE_CHECKS ===") if resources else ["", ""]
+fixture = fixture.replace("RESOURCE_HELPERS", resource_parts[0]).replace("RESOURCE_SETUP", resource_checks[0]).replace("RESOURCE_CHECKS", resource_checks[1]).replace("RESOURCE_MODE", "1" if resources else "0")
 with tempfile.TemporaryDirectory(prefix="idh-dump-source-") as temp:
     temp = Path(temp)
     ipc = (root / "src/session/idh_session_ipc.m").read_text()
@@ -185,6 +204,14 @@ with tempfile.TemporaryDirectory(prefix="idh-dump-source-") as temp:
     (temp / "fixture.m").write_text(fixture)
     (temp / "ipc.m").write_text(ipc)
     sources = [temp / "fixture.m", temp / "ipc.m"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_session_http.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
+    if resources:
+        # Only the App-container root is controlled; actual filesystem path
+        # restrictions, text/hex formatting, preview limits and file I/O run.
+        files = (root / "src/core/dh_files.m").read_text()
+        files = files.replace(function(files, "static NSString *dh_files_container(void)"), "extern NSString *IDHFixtureFilesContainer(void);\nstatic NSString *dh_files_container(void){return IDHFixtureFilesContainer();}")
+        files += "\n" + function((root / "src/core/log_store.m").read_text(), "NSString *DHHexDumpFromData(")
+        (temp / "files.m").write_text(files)
+        sources.append(temp / "files.m")
     command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-incompatible-pointer-types", "-DDH_DEVICE_SESSIONS=1", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-I"+str(root / "src/core"), "-I"+str(root / "src/session"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(temp / "test")]
     subprocess.run(command, check=True)
     raise SystemExit(subprocess.run([str(temp / "test")], timeout=25).returncode)
