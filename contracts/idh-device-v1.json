@@ -62,5 +62,22 @@
   },
   "cliVersion": "1.0.0",
   "compatibility": "none; jailbreak /api/mcp and in-process MCP/page are removed, not retained as fallback; independent TrollStore remains outside this task",
-  "authority": "native contracts/idh-device-v1.json; copied byte-identically to CLI, never cross-repo runtime imports"
+  "authority": "native contracts/idh-device-v1.json; copied byte-identically to CLI, never cross-repo runtime imports",
+  "additionalDeviceOperations": [
+    {
+      "name": "get_session_settings",
+      "purpose": "existing session-limit snapshot",
+      "readOnly": true
+    },
+    {
+      "name": "set_session_settings",
+      "purpose": "existing session-limit update with existing validation/revision semantics",
+      "readOnly": false
+    },
+    {
+      "name": "stop_app",
+      "purpose": "existing stop-App business exposed as domain operation; explicit user confirmation and optional exact processGenerations fence",
+      "readOnly": false
+    }
+  ]
 }

@@ -1,4 +1,4 @@
-// DHRootViewController.h — 主界面：管理与查看注入的 App
+// DHRootViewController.h — 主界面：应用注入许可与真实设备状态
 
 #import <UIKit/UIKit.h>
 

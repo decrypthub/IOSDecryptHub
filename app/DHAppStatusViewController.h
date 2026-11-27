@@ -1,5 +1,4 @@
 #import <UIKit/UIKit.h>
-
-@interface DHCaptureSettingsViewController : UITableViewController
+@interface DHAppStatusViewController : UITableViewController
 - (instancetype)initWithBundleId:(NSString *)bundleId name:(NSString *)name;
 @end

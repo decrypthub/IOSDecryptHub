@@ -55,3 +55,9 @@ A16 最终交接入口/版本/手机、功能矩阵、责任提交、清理决�
 
 ## 记录与防失控
 任务状态与接口变更写本轮STATUS.json/TEAM_LEDGER.json，不把每次截图归档当进度。每个失败保留原error/exit，修正命令后继续。未变化的真实证据按源码等价性复用，不重跑只为刷新时间。Root负责最终整合，不将所有子任务绿灯直接当全项目通过。
+
+## 已冻结的协作补充
+
+设备目录保留原90项，并新增既有业务的3个领域入口：get_session_settings、set_session_settings、stop_app，不当兼容别名。本机已认证Manager使用action=device_request/request=完整idh.device/1信封，与HTTP复用同一请求执行器；不能在stateQueue上阻塞等待Agent回执。registrations使用apiStatus且真实驻留不因scope关闭而隐藏。
+CLI多页固定边界归档读取进入共享ApplicationService，面板POST /api/apps/<bundle>/export接NDJSON page/complete/error流；断开后停止后续读取，不产生冒充完整的部分文件。当前页/选择/展示筛选仍归UI，不改变原始归档。
+Manager专业Hook/历史控制器退役，设备历史/完整配置/运行时能力保留。新版仅应用许可/状态/显式进程恢复及连接诊断，新增DHDeviceClient不依赖CLI/MCP。旧manager_history UI夹具由执行真实本机client/model的manager_surface测试替代，设备历史仍须独立API验收。
