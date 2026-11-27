@@ -8,6 +8,7 @@
 #import "dh_symtab.h"
 #include <dlfcn.h>
 #include "dh_capability_dispatch.h"
+#import "dh_capability_validation.h"
 #include "analysis.h"
 #include "dh_symtab.h"
 #include "log_store.h"
@@ -3035,7 +3036,7 @@ static NSArray *operation_definitions(void) {
                     @"thread_id": @{@"type": @"number", @"description": @"Only events on this thread"},
                     @"stack_contains": @{@"type": @"string", @"description": @"Only events whose call stack contains this substring"},
                     @"limit": @{@"type": @"number", @"description": @"Max results to return once matched (default 20, max 200)"},
-                    @"timeout_ms": @{@"type": @"number", @"description": @"How long to wait (default 5000, max 12000). Returns as soon as something matches. Capped below the idh-cli client timeout (15s) on purpose"},
+                    @"timeout_ms": @{@"type": @"number", @"minimum":@0, @"maximum":@12000, @"description": @"How long to wait (default 5000, max 12000). Returns as soon as something matches. Capped below the idh-cli client timeout (15s) on purpose"},
                 },
             },
         },
@@ -3183,7 +3184,7 @@ static NSArray *operation_definitions(void) {
             @"description": @"Get the diagnostic/audit log timeline (hook health, persistence, service events) and the list of symbols that failed to hook. Omit board for all boards.",
             @"inputSchema": @{
                 @"type": @"object",
-                @"properties": @{@"board": @{@"type": @"string", @"enum": @[@"general", @"crypto", @"file", @"sys", @"dump"], @"description": @"Diag board (default all)"}},
+                @"properties": @{@"board": @{@"type": @"string", @"enum": @[@"all", @"general", @"crypto", @"file", @"sys", @"dump"], @"description": @"Diag board (default all)"}},
             },
         },
         @{
@@ -3780,7 +3781,7 @@ static NSDictionary *dispatch_tool_scoped(NSString *name, NSDictionary *args) {
     // Apply this on the actual execution thread: dispatch_sync may run inline.
     int saved = dh_in_hook;
     dh_in_hook = tool_executes_target_code(name) ? 0 : 1;
-    @try { return dispatch_tool(name, args); }
+    @try { return IDHCapabilityExecuteSafely(name, ^{ return dispatch_tool(name, args); }); }
     @finally { dh_in_hook = saved; }
 }
 
@@ -3807,6 +3808,8 @@ static NSDictionary *dispatch_tool_guarded(NSString *name, NSDictionary *args) {
 // Public domain boundary: no UI, CLI or external tool protocol is involved.
 @implementation DHCapabilityDispatcher
 + (NSArray<NSDictionary *> *)operations {
+    static NSArray *operations; static dispatch_once_t once;
+    dispatch_once(&once, ^{
     NSMutableArray *out = [NSMutableArray new];
     NSSet *extraReads = [NSSet setWithArray:@[@"disassemble", @"analyze_function", @"disassemble_function",
         @"resolve_symbol", @"symbolicate", @"objc_resolve_imp", @"objc_dump_ivars", @"search_memory",
@@ -3817,19 +3820,33 @@ static NSDictionary *dispatch_tool_guarded(NSString *name, NSDictionary *args) {
         for (NSString *prefix in @[@"get_", @"list_", @"read_", @"query_", @"wait_", @"find_"])
             if ([name hasPrefix:prefix]) readOnly = YES;
         [out addObject:@{@"name": name, @"description": definition[@"description"],
-            @"inputSchema": definition[@"inputSchema"], @"readOnly": readOnly ? @YES : @NO,
+            @"inputSchema": IDHCapabilityStrictSchema(definition[@"inputSchema"]), @"readOnly": readOnly ? @YES : @NO,
             @"requiresProcess": @YES, @"origin": @"process"}];
     }
-    return out;
+    operations=[out copy];
+    });
+    return operations;
 }
+// The small outer guard also covers schema/metadata failures. Actual runtime
+// execution has its own guard inside dispatch_tool_scoped on the real worker.
 + (NSDictionary *)execute:(NSString *)name arguments:(NSDictionary *)arguments {
-    if (![name isKindOfClass:NSString.class] || !name.length ||
-        [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64 ||
-        ![arguments isKindOfClass:NSDictionary.class])
-        return IDHCapabilityError(@"invalid_arguments", nil);
-    if ([name isEqualToString:@"capabilities.list"])
-        return IDHCapabilitySuccess(@{@"operations": [self operations]});
-    NSDictionary *result = dispatch_tool_guarded(name, arguments);
-    return result ?: IDHCapabilityError(@"unknown_operation", @{@"operation":name});
+    return IDHCapabilityExecuteSafely(name, ^{
+        if (![name isKindOfClass:NSString.class] || !name.length ||
+            [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64 ||
+            ![arguments isKindOfClass:NSDictionary.class])
+            return IDHCapabilityError(@"invalid_arguments", nil);
+        if ([name isEqualToString:@"capabilities.list"]) {
+            NSDictionary *error=IDHCapabilityArgumentError(arguments,@{@"type":@"object",@"properties":@{},@"additionalProperties":@NO});
+            return error?IDHCapabilityError(@"invalid_arguments",error):IDHCapabilitySuccess(@{@"operations": [self operations]});
+        }
+        NSDictionary *definition=nil;
+        for (NSDictionary *candidate in [self operations])
+            if ([candidate[@"name"] isEqualToString:name]) { definition=candidate; break; }
+        if (!definition) return IDHCapabilityError(@"unknown_operation",@{@"operation":name});
+        NSDictionary *error=IDHCapabilityArgumentError(arguments,definition[@"inputSchema"]);
+        if (error) return IDHCapabilityError(@"invalid_arguments",error);
+        NSDictionary *result=dispatch_tool_guarded(name,arguments);
+        return result?:IDHCapabilityError(@"unknown_operation",@{@"operation":name});
+    });
 }
 @end

@@ -51,12 +51,16 @@ static NSArray *device_definitions(void) {
 }
 
 NSArray<NSDictionary *> *IDHDeviceOperations(void) {
+    static NSArray *operations;static dispatch_once_t once;
+    dispatch_once(&once, ^{
     NSMutableArray *out = [NSMutableArray new];
     NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings"]];
     for(NSDictionary *d in device_definitions())
-        [out addObject:@{@"name":d[@"name"],@"description":d[@"description"],@"inputSchema":d[@"inputSchema"],
+        [out addObject:@{@"name":d[@"name"],@"description":d[@"description"],@"inputSchema":IDHCapabilityStrictSchema(d[@"inputSchema"]),
             @"readOnly":[reads containsObject:d[@"name"]]?@YES:@NO,@"requiresProcess":@NO,@"origin":@"device"}];
-    return out;
+    operations=[out copy];
+    });
+    return operations;
 }
 NSDictionary *IDHValidateDeviceRequest(id raw) {
     if(![raw isKindOfClass:NSDictionary.class])return IDHCapabilityError(@"invalid_request",nil);

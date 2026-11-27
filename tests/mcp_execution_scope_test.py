@@ -43,6 +43,7 @@ static NSDictionary *dispatch_tool(__unused NSString *name,NSDictionary *args){
  return @{@"guard":@(current)};
 }
 '''
+prefix = '#import "' + str(root/'src/core/dh_capability_validation.h') + '"\n' + prefix
 main=r'''
 int main(void){@autoreleasepool{
  BOOL target=YES,quiet=YES,restored=YES,nested=YES,exceptions=YES;
@@ -55,7 +56,11 @@ int main(void){@autoreleasepool{
   for(NSString *name in @[@"get_diag",@"get_webkit_probe",@"set_webkit_probe",@"get_capabilities"]){dh_in_hook=flag.intValue;NSDictionary *r=dispatch_tool_guarded(name,@{});quiet&=[r[@"guard"] intValue]==1;restored&=dh_in_hook==flag.intValue;}
   dh_in_hook=flag.intValue;NSDictionary *r=dispatch_tool_guarded(@"objc_call",@{@"nested":@YES});
   nested&=[r[@"guard"] intValue]==0 && [r[@"nestedGuard"] intValue]==1 && [r[@"afterNested"] intValue]==0;restored&=dh_in_hook==flag.intValue;
-  dh_in_hook=flag.intValue;@try{dispatch_tool_guarded(@"objc_call",@{@"throw":@YES});exceptions=NO;}@catch(NSException *e){exceptions&=[e.name isEqual:@"OWN_SCOPE_FIXTURE"] && dh_in_hook==flag.intValue;}
+  for(NSString *name in @[@"objc_call",@"run_flow_selftest"]){
+   dh_in_hook=flag.intValue;NSDictionary *failure=dispatch_tool_guarded(name,@{@"throw":@YES});
+   exceptions &= ![failure[@"ok"] boolValue] && [failure[@"error"][@"code"] isEqual:@"operation_exception"] && dh_in_hook==flag.intValue;
+  }
+  @try{dispatch_tool(@"objc_call",@{@"throw":@YES});exceptions=NO;}@catch(NSException *e){exceptions&=[e.name isEqual:@"OWN_SCOPE_FIXTURE"] && dh_in_hook==flag.intValue;}
  }
  __block _Atomic int failures=0;
  dispatch_apply(200,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t i){
