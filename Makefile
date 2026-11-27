@@ -503,3 +503,7 @@ test-mcp-execution-scope:
 .PHONY: test-web-app-settings
 test-web-app-settings:
 	@if command -v node >/dev/null 2>&1; then node tests/web_app_settings_test.mjs; else echo "SKIP: Web settings client fixture needs Node.js"; fi
+
+.PHONY: test-local-log-controls
+test-local-log-controls:
+	@python3 -B tests/local_log_controls_test.py

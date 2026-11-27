@@ -22,6 +22,12 @@ typedef NS_ENUM(NSInteger, DHCategory) {
     DHCategoryOther,
 };
 
+// Same category group as PC: category8 carries PBKDF2 and custom runtime records.
+// One predicate is shared by local reading, pause and clear; raw category IDs stay unchanged.
+static inline BOOL DHCategoryIsCryptoGroup(NSInteger category) {
+    return (category >= DHCategoryDigest && category <= DHCategoryAsymmetric) || category == DHCategoryOther;
+}
+
 // 单条日志
 @interface DHLogEntry : NSObject
 @property (nonatomic, assign) DHCategory category;

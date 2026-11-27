@@ -2630,8 +2630,9 @@ static NSDictionary *tool_dump_status(NSDictionary *args) {
 
 // set_pause —— 暂停/恢复记录 (全局或按分类)
 static NSDictionary *tool_set_pause(NSDictionary *args) {
+    if(args[@"category"] && ![args[@"category"] isKindOfClass:NSString.class]) return tool_err(@"category must be a string");
     NSNumber *paused = args[@"paused"];
-    if (![paused isKindOfClass:NSNumber.class]) return tool_err(@"need 'paused' (bool)");
+    if (![paused isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)paused)!=CFBooleanGetTypeID()) return tool_err(@"need 'paused' (bool)");
     DHLogStore *s = [DHLogStore shared];
     NSString *cat = args[@"category"];
     if ([cat isKindOfClass:NSString.class] && ![cat isEqualToString:@"all"]) {
@@ -2646,6 +2647,7 @@ static NSDictionary *tool_set_pause(NSDictionary *args) {
 
 // clear_events —— 清空内存事件 (破坏性; 落盘文件不动, 仍可 /download 取回)
 static NSDictionary *tool_clear_events(NSDictionary *args) {
+    if(args[@"category"] && ![args[@"category"] isKindOfClass:NSString.class]) return tool_err(@"category must be a string");
     NSString *cat = args[@"category"];
     DHLogStore *s = [DHLogStore shared];
     if ([cat isKindOfClass:NSString.class] && ![cat isEqualToString:@"all"]) {

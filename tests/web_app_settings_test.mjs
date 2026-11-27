@@ -27,6 +27,7 @@ const transport=async(url,opts={})=>{
  return {ok:true,status:200,json:async()=>clone(server)};
 };
 const editor=new Model(transport);const results={};
+const cold=new Model(transport);assert.throws(()=>cold.importPreview(JSON.stringify(settings),['logging']),/设置尚未载入/);assert.equal(cold.text,'');assert.equal(calls.length,0);results.importBeforeReadyIsFriendlyAndDoesNotReadFileOrWrite=true;
 await editor.load();assert.equal(editor.dirty,false);results.canonicalSettings=true;
 editor.set(['capture','groups','DIGEST','enabled'],false);editor.set(['capture','groups','DIGEST','leaves','MD5'],false);
 assert.equal(editor.document().capture.groups.DIGEST.leaves.SHA256,true);assert.equal(calls.length,1);results.twoLevelDraftDoesNotWrite=true;

@@ -481,7 +481,7 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
     }
     if (entry.threadId == 0) { uint64_t t = 0; pthread_threadid_np(NULL, &t); entry.threadId = t; }
     NSInteger ci = (entry.category >= 0 && entry.category <= DHCategoryOther) ? entry.category : DHCategoryOther;
-    if (dh_capture_cat_paused((int)ci)) return;            // 该分类已暂停(单一真相源在 dh_capture, 已持久化)
+    if (dh_capture_cat_paused((int)ci)) return;            // 该分类在当前进程暂停；不改已保存的应用策略
 
     // 背压: 低价值分类(系统/文件/其它)在 soft 水位开始丢弃; 所有分类到 hard 水位都丢弃。
     // 高价值事件(加解密/网络/Keychain)在 hard 之前全部保留, 不改变正常使用体验。
@@ -593,7 +593,7 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
 
 - (void)setPaused:(BOOL)paused forCategory:(DHCategory)cat {
     if (cat < 0 || cat > DHCategoryOther) return;
-    dh_capture_set_cat_paused((int)cat, paused ? 1 : 0);   // 写入 dh_capture 并持久化
+    dh_capture_set_cat_paused((int)cat, paused ? 1 : 0);   // 当前进程原子状态，不写应用配置
 }
 - (BOOL)isPausedForCategory:(DHCategory)cat {
     if (cat < 0 || cat > DHCategoryOther) return NO;
@@ -610,11 +610,11 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
     return all;
 }
 
-// 取某分类切片: -2=加密组(0..3); -3=系统组(文件+模块); 0..Other=单桶; 其它=全部。须在 _queue 内调用。
+// 取某分类切片: -2=加密/其它组(0..3,8); -3=系统组(文件+模块); 0..Other=单桶; 其它=全部。须在 _queue 内调用。
 - (NSArray<DHLogEntry *> *)_categorySliceLocked:(NSInteger)cat {
     if (cat == -2) {
         NSMutableArray *m = [NSMutableArray array];
-        for (int c = DHCategoryDigest; c <= DHCategoryAsymmetric; c++) [m addObjectsFromArray:_buckets[c]];
+        for (int c = DHCategoryDigest; c <= DHCategoryOther; c++) if (DHCategoryIsCryptoGroup(c)) [m addObjectsFromArray:_buckets[c]];
         [m sortUsingComparator:^NSComparisonResult(DHLogEntry *a, DHLogEntry *b) {
             return a.seq < b.seq ? NSOrderedAscending : (a.seq > b.seq ? NSOrderedDescending : NSOrderedSame);
         }];
@@ -855,7 +855,7 @@ static NSMutableString *dh_entry_block(DHLogEntry *e) {
         uint64_t nowMs = (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
         NSMutableArray<NSNumber *> *marked = [NSMutableArray array];
         if (cat == -2) {            // 加密组
-            for (int c = DHCategoryDigest; c <= DHCategoryAsymmetric; c++) {
+            for (int c = DHCategoryDigest; c <= DHCategoryOther; c++) if (DHCategoryIsCryptoGroup(c)) {
                 [self->_buckets[c] removeAllObjects]; self->_categoryCounts[c] = 0;
                 [marked addObject:@(c)];
             }

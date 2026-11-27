@@ -607,7 +607,7 @@
 <div class='healthbar' id='healthbar'></div>
 <div class='offlinebar' id='offlinebar'></div>
 <nav class='tabbar' id='tabbar'>
-  <button class='tab active' data-tab='crypto'>加解密<span class='n' id='n-crypto'></span></button>
+  <button class='tab active' data-tab='crypto'>加解密 / 其它<span class='n' id='n-crypto'></span></button>
   <button class='tab' data-tab='sys'>系统<span class='n' id='n-sys'></span></button>
   <button class='tab' data-tab='net'>网络<span class='n' id='n-net'></span></button>
   <button class='tab' data-tab='keychain'>Keychain<span class='n' id='n-keychain'></span></button>
@@ -645,6 +645,7 @@
         <option value='1'>HMAC</option>
         <option value='2'>对称</option>
         <option value='3'>非对称</option>
+        <option value='8'>其它 / 密钥派生</option>
       </select>
     </span>
     <span id='sizeWrap' class='size-filter'>
@@ -815,7 +816,7 @@
           <p class='set-lead'>各板块独立维护噪声规则。任意完全相同的字符串均可添加为特征串；当日志 input 或 detail 与之完全相等时，路由到对应板块的「查看噪声」，不进该板块主事件流(仍照常落盘)。</p>
           <div class='set-section-title'>加解密噪声</div>
           <div class='set-toggle-row'>
-            <div class='lab'><b>启用加解密噪声过滤</b><span>仅影响摘要/HMAC/对称/非对称/KDF；input/detail 与特征串完全相等时过滤</span></div>
+            <div class='lab'><b>启用加解密噪声过滤</b><span>仅影响摘要/HMAC/对称/非对称；其它/派生记录不参与本地噪声分桶；input/detail 与特征串完全相等时过滤</span></div>
             <label class='set-switch'><input type='checkbox' id='setNoiseEnabledCrypto'><span class='slider'></span></label>
           </div>
           <div id='noisePatternsCrypto' style='display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;'></div>
@@ -964,9 +965,10 @@ class DHAppSettingsDraft {
     return [path];
   }
   importPreview(text,sections) {
+    const current=this.document(); // Readiness guard precedes every base/catalogue access.
     const incoming=JSON.parse(text); DHAppSettingsDraft.validate(incoming,this.base.catalogue,this.base.maxDocumentBytes);
     if(!sections.length || new Set(sections).size!==sections.length || !sections.every(s=>DHAppSettingsDraft.sections.includes(s)))throw new Error('至少选择一个导入板块');
-    const current=this.document(),doc=JSON.parse(JSON.stringify(current));for(const s of sections)doc[s]=incoming[s];
+    const doc=JSON.parse(JSON.stringify(current));for(const s of sections)doc[s]=incoming[s];
     DHAppSettingsDraft.validate(doc,this.base.catalogue,this.base.maxDocumentBytes);
     const paths=DHAppSettingsDraft.changedPaths(current,doc),dirty=DHAppSettingsDraft.changedPaths(this.base.settings,current),replaced=new Set(paths.map(p=>JSON.stringify(p)));
     const overwritten=dirty.filter(p=>replaced.has(JSON.stringify(p)));
@@ -997,7 +999,8 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
 </script>
 <script>
   const GITHUB_REPO = 'decrypthub/IOSDecryptHub';
-  const CAT_NAMES = ['摘要','HMAC','对称','非对称','文件','系统','其它'];
+  const CAT_NAMES = ['摘要','HMAC','对称','非对称','文件','系统','网络','Keychain','其它 / 派生'];
+  const CRYPTO_CATEGORIES=[0,1,2,3,8];
   // 分类短名: 兜底值; 后端 /api/stats.categoryNames 到达后覆盖(单一真相源在后端分类表)。
   let CAT_CLS     = ['digest','hmac','sym','asym','file','sys','net','keychain','other'];
   const TAB_CAT   = { crypto:-2, sys:-3, net: CAT_CLS.indexOf('net'), keychain: CAT_CLS.indexOf('keychain') };
@@ -1167,7 +1170,7 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
     if (!LOG_TABS.includes(activeTab) && !noiseView) return;
     if (noiseView) { updateNoiseToolbar(); return; }
     const pbc=(stats&&stats.pausedByCat)||[];
-    const paused = activeTab==='crypto' ? !!pbc[0]
+    const paused = activeTab==='crypto' ? CRYPTO_CATEGORIES.every(c=>!!pbc[c])
       : activeTab==='net' ? !!pbc[6]
       : activeTab==='keychain' ? !!pbc[7]
       : (!!pbc[4] && !!pbc[5]);   // 系统组: 文件+模块都暂停才算暂停
@@ -1270,7 +1273,7 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
       const dotCls = (stats.health && stats.health.summary) ? 'err' : (stats.paused ? 'paused' : 'ok');
       const ver = stats.version ? '<span class="ver">v'+escapeHTML(stats.version)+'</span>' : '';
       $('stats').innerHTML = '<span><span class="status-dot '+dotCls+'"></span>'+sp+'</span>'+ver;
-      const cryptoN = (bc[0]||0)+(bc[1]||0)+(bc[2]||0)+(bc[3]||0);
+      const cryptoN = CRYPTO_CATEGORIES.reduce((n,c)=>n+(bc[c]||0),0);
       $('n-crypto').textContent = cryptoN ? cryptoN : '';
       $('n-sys').textContent = ((bc[4]||0)+(bc[5]||0)) ? ((bc[4]||0)+(bc[5]||0)) : '';
       const iNet = CAT_CLS.indexOf('net'), iKc = CAT_CLS.indexOf('keychain');
@@ -1902,7 +1905,7 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
   $('tabPauseBtn').addEventListener('click', async () => {
     const c=tabCat();
     const pbc=(stats.pausedByCat||[]);
-    const paused = activeTab==='crypto' ? pbc[0] : activeTab==='net' ? pbc[6] : activeTab==='keychain' ? pbc[7] : (pbc[4] && pbc[5]);
+    const paused = activeTab==='crypto' ? CRYPTO_CATEGORIES.every(c=>!!pbc[c]) : activeTab==='net' ? pbc[6] : activeTab==='keychain' ? pbc[7] : (pbc[4] && pbc[5]);
     await fetch('/api/pause?cat='+c+'&paused='+(paused?'0':'1'),{method:'POST'});
     await refreshStats(); refreshList();
   });
@@ -1988,6 +1991,7 @@ globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
   $('rawDownload').addEventListener('click',downloadSettings);
   $('rawFile').addEventListener('change',async ev=>{
     const f=ev.target.files && ev.target.files[0];ev.target.value='';if(!f)return;
+    if(settingsBusy || !settingsEditor.base){settingsNotice('设置尚未就绪，请等待读取完成或重新载入后再选择文件。未导入，原草稿保留。');return;}
     try {
       if(f.size>settingsEditor.base.maxDocumentBytes)throw new Error('文件超过配置大小限制');
       const sections=[...document.querySelectorAll('[data-import-section]:checked')].map(e=>e.dataset.importSection);

@@ -257,8 +257,18 @@ static void handle_log_detail(int fd, NSString *seqStr) {
     send_json(fd, 200, dh_log_entry_detail(e));
 }
 
+static BOOL parse_local_category(id value, NSInteger *category) {
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSScanner *scanner=[NSScanner scannerWithString:value];scanner.charactersToBeSkipped=nil;
+    NSInteger parsed=0;if(![scanner scanInteger:&parsed] || !scanner.isAtEnd)return NO;
+    if (!(parsed == -2 || parsed == -3 || (parsed >= DHCategoryDigest && parsed <= DHCategoryOther)))return NO;
+    *category=parsed;return YES;
+}
+
 static void handle_clear(int fd, NSDictionary *q) {
-    if (q[@"cat"]) [[DHLogStore shared] clearCategory:[q[@"cat"] integerValue]];   // 清空本类
+    NSInteger category=0;
+    if(q[@"cat"] && !parse_local_category(q[@"cat"],&category)){send_json(fd,400,@{@"ok":@NO,@"error":@"invalid_category"});return;}
+    if (q[@"cat"]) [[DHLogStore shared] clearCategory:category];   // 清空本类
     else           [[DHLogStore shared] clearAll];                                 // 清空全部(含落盘)
     send_json(fd, 200, @{@"ok": @YES});
 }
@@ -299,12 +309,15 @@ static void handle_noise_clear(int fd, NSDictionary *q) {
 
 
 static void handle_pause(int fd, NSDictionary *q) {
-    BOOL p = [(q[@"paused"] ?: @"1") isEqualToString:@"1"];
+    id flag=q[@"paused"] ?: @"1";
+    if(![flag isEqual:@"0"] && ![flag isEqual:@"1"]){send_json(fd,400,@{@"ok":@NO,@"error":@"invalid_paused"});return;}
+    BOOL p = [flag isEqual:@"1"];
     DHLogStore *s = [DHLogStore shared];
     if (q[@"cat"]) {
-        NSInteger cat = [q[@"cat"] integerValue];
+        NSInteger cat=0;
+        if(!parse_local_category(q[@"cat"],&cat)){send_json(fd,400,@{@"ok":@NO,@"error":@"invalid_category"});return;}
         if (cat == -2) {                                // 加密组(摘要/HMAC/对称/非对称)
-            for (int c = DHCategoryDigest; c <= DHCategoryAsymmetric; c++) [s setPaused:p forCategory:(DHCategory)c];
+            for (int c = DHCategoryDigest; c <= DHCategoryOther; c++) if(DHCategoryIsCryptoGroup(c)) [s setPaused:p forCategory:(DHCategory)c];
         } else if (cat == -3) {                         // 系统组(文件+模块)
             [s setPaused:p forCategory:DHCategoryFile];
             [s setPaused:p forCategory:DHCategorySystem];
