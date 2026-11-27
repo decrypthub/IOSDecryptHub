@@ -23,6 +23,10 @@ VERSION := 2.0.0
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
+.PHONY: test-agent-heartbeat
+test-agent-heartbeat:
+	@python3 -B tests/agent_heartbeat_transport_test.py $(if $(IDH_SDK_ROOT),--sdk-root "$(IDH_SDK_ROOT)",)
+
 .PHONY: test-device-api
 test-device-api:
 	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: device API contract requires macOS Foundation"; else \

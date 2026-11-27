@@ -340,7 +340,13 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSDictionary *identity = [self processIdentity:arguments];
     if (![identity[@"ok"] boolValue]) return identity;
     NSString *generation = identity[@"processGeneration"];
-    if (_forwards[generation]) return failure(@"busy");
+    // Keep the original ordinary-operation serialization, but reserve a
+    // separate bounded lane for wait_events so a long poll cannot freeze reads.
+    if (_forwards.count >= 64) return failure(@"busy");
+    BOOL waiting = [name isEqual:@"wait_events"];
+    for (IDHForward *existing in _forwards.allValues)
+        if ([existing.generation isEqual:generation] && [existing.name isEqual:@"wait_events"] == waiting)
+            return failure(@"busy");
     NSMutableDictionary *forwarded = [arguments mutableCopy] ?: [NSMutableDictionary new];
     [forwarded removeObjectForKey:@"bundleId"];
     [forwarded removeObjectForKey:@"processGeneration"];
@@ -352,21 +358,23 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     call.name = name;
     call.arguments = forwarded;
     call.semaphore = dispatch_semaphore_create(0);
-    _forwards[generation] = call;
-    return @{@"ok": @YES, @"generation": generation};
+    _forwards[call.callID] = call;
+    return @{@"ok": @YES, @"generation": generation, @"callID": call.callID};
 }
 
 - (NSDictionary *)pendingCallForGeneration:(NSString *)generation {
-    IDHForward *call = _forwards[generation];
-    if (!call || call.delivered) return nil;
-    call.delivered = YES;
-    return @{@"id": call.callID, @"name": call.name, @"arguments": call.arguments ?: @{},
-             @"processGeneration": generation};
+    for (IDHForward *call in _forwards.allValues) {
+        if (![call.generation isEqual:generation] || call.delivered) continue;
+        call.delivered = YES;
+        return @{@"id": call.callID, @"name": call.name, @"arguments": call.arguments ?: @{},
+                 @"processGeneration": generation};
+    }
+    return nil;
 }
 
 - (void)completeForward:(NSString *)generation callID:(NSString *)callID result:(NSDictionary *)result {
-    IDHForward *call = _forwards[generation];
-    if (!call || ![call.callID isEqualToString:callID] || call.result) return;
+    IDHForward *call = _forwards[callID];
+    if (!call || ![call.generation isEqualToString:generation] || call.result) return;
     call.result = IDHCapabilityResultIsValid(result) ? result : IDHCapabilityError(@"protocol_mismatch", @{@"expected": @"domain_capability_result"});
     dispatch_semaphore_signal(call.semaphore);
 }
@@ -376,13 +384,13 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     __block IDHForward *call;
     dispatch_sync(queue, ^{
         begun = [self beginForwardLocked:name arguments:arguments];
-        if ([begun[@"ok"] boolValue]) call = _forwards[begun[@"generation"]];
+        if ([begun[@"ok"] boolValue]) call = _forwards[begun[@"callID"]];
     });
     if (![begun[@"ok"] boolValue]) return IDHCapabilityError(begun[@"error"], begun);
     long wait = dispatch_semaphore_wait(call.semaphore, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
     __block NSDictionary *result;
     dispatch_sync(queue, ^{
-        if (_forwards[call.generation] == call) [_forwards removeObjectForKey:call.generation];
+        if (_forwards[call.callID] == call) [_forwards removeObjectForKey:call.callID];
         result = wait == 0 && call.result ? call.result : IDHCapabilityError(@"agent_timeout", nil);
     });
     return result;
