@@ -536,3 +536,7 @@ test-web-app-settings:
 .PHONY: test-local-log-controls
 test-local-log-controls:
 	@python3 -B tests/local_log_controls_test.py
+
+.PHONY: test-log-persistence
+test-log-persistence:
+	@python3 -B tests/log_persistence_test.py
