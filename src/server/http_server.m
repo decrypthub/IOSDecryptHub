@@ -34,6 +34,7 @@
 #import "dh_app_settings_schema.h"
 #import "dh_event.h"
 #import "../session/idh_session_ipc.h"
+#import "../session/idh_dump_fence.h"
 #import "dh_noise.h"
 #import "dh_spoof.h"
 #import "ui_float.h"
@@ -143,11 +144,23 @@ static BOOL write_all(int fd, const void *buf, size_t len) {
     return YES;
 }
 
+#if DH_DEVICE_SESSIONS
+static _Thread_local BOOL dumpResponse;
+#endif
+static NSString *dump_response_headers(void) {
+#if DH_DEVICE_SESSIONS
+    if (dumpResponse)
+        return [NSString stringWithFormat:@"X-IDH-Process-Generation: %@\r\nX-IDH-Process-Pid: %d\r\n", DHProcessGeneration(), getpid()];
+#endif
+    return @"";
+}
+
 // extraHeaders: 每行需自带 "\r\n" 结尾; 传 nil 表示无额外头。
 static void send_response_ex(int fd, int status, NSString *statusMsg, NSString *contentType,
                              NSData *body, NSString *extraHeaders) {
     NSMutableString *headers = [NSMutableString string];
     [headers appendFormat:@"HTTP/1.1 %d %@\r\n", status, statusMsg];
+    [headers appendString:dump_response_headers()];
     if (contentType) [headers appendFormat:@"Content-Type: %@\r\n", contentType];
     [headers appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
     [headers appendString:@"Cache-Control: no-store\r\n"];
@@ -494,6 +507,7 @@ static void send_file_as_download(int fd, NSString *path, NSString *downloadName
 
     NSMutableString *headers = [NSMutableString string];
     [headers appendString:@"HTTP/1.1 200 OK\r\n"];
+    [headers appendString:dump_response_headers()];
     [headers appendString:@"Content-Type: application/octet-stream\r\n"];
     [headers appendFormat:@"Content-Length: %llu\r\n", total];
     [headers appendFormat:@"Content-Disposition: attachment; filename=%@\r\n", downloadName];
@@ -745,6 +759,9 @@ static void handle_app_settings(int fd, NSString *body) {
 }
 
 static void handle_connection(int fd) {
+#if DH_DEVICE_SESSIONS
+    dumpResponse = NO;
+#endif
     // 设置读超时, 防止恶意连接卡死
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -775,7 +792,22 @@ static void handle_connection(int fd) {
     if (qrange.location == NSNotFound) { path = target; qs = @""; }
     else { path = [target substringToIndex:qrange.location]; qs = [target substringFromIndex:qrange.location + 1]; }
     NSDictionary *q = parse_query(qs);
+#if DH_DEVICE_SESSIONS
+    dumpResponse = IDHIsDumpRoute(path);
+    if (dumpResponse) {
+        NSDictionary *fence = IDHDumpFenceQuery(qs);
+        if (![fence[@"ok"] boolValue]) {
+            send_json(fd, 400, fence);dumpResponse = NO;close(fd);return;
+        }
+        // Check the receiving Agent's actual generation after the connection
+        // was made. A preflight daemon PID/port lookup is not source proof.
+        if (![fence[@"processGeneration"] isEqual:DHProcessGeneration().lowercaseString]) {
+            send_json(fd, 409, @{@"ok":@NO,@"error":@"stale_generation"});dumpResponse = NO;close(fd);return;
+        }
+    }
+#endif
 
+#if !DH_DEVICE_SESSIONS
     // Accept 头: MCP 传输据此协商 application/json vs text/event-stream (SSE)。
     BOOL acceptsSSE = NO;
     for (NSString *line in lines) {
@@ -784,6 +816,8 @@ static void handle_connection(int fd) {
             break;
         }
     }
+
+#endif
 
     // 读取请求体(POST import 等需要): 头部已在 buf 中(以 \r\n\r\n 分隔), 按 Content-Length 补齐剩余字节。
     NSString *reqBody = @"";
@@ -893,6 +927,7 @@ static void handle_connection(int fd) {
             // 预检只声明方法, 不回 Access-Control-Allow-*: 跨源请求会被浏览器拦掉.
             NSMutableString *h = [NSMutableString string];
             [h appendString:@"HTTP/1.1 204 No Content\r\n"];
+            [h appendString:dump_response_headers()];
             [h appendString:@"Allow: GET, POST, OPTIONS\r\n"];
             [h appendString:@"Connection: close\r\n\r\n"];
             NSData *hd = [h dataUsingEncoding:NSUTF8StringEncoding];
@@ -902,6 +937,10 @@ static void handle_connection(int fd) {
         }
     } @catch (NSException *ex) {
         send_text(fd, 500, [NSString stringWithFormat:@"server error: %@", ex.reason]);
+    } @finally {
+#if DH_DEVICE_SESSIONS
+        dumpResponse = NO;
+#endif
     }
     close(fd);
 }
