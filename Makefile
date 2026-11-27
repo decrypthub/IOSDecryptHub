@@ -492,3 +492,7 @@ clean:
 .PHONY: test-webkit-probe-bridge
 test-webkit-probe-bridge:
 	@python3 -B tests/webkit_probe_bridge_test.py
+
+.PHONY: test-mcp-execution-scope
+test-mcp-execution-scope:
+	@python3 -B tests/mcp_execution_scope_test.py

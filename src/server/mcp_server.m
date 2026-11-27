@@ -3792,8 +3792,30 @@ static BOOL tool_is_heavy(NSString *name) {
     return [heavy containsObject:name];
 }
 
+static BOOL tool_executes_target_code(NSString *name) {
+    static NSSet<NSString *> *executing;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        executing = [NSSet setWithArray:@[@"objc_call", @"trace_function", @"prepare_control_trace",
+            @"run_hook_selftest", @"run_live_selftest", @"run_control_selftest",
+            @"run_flow_selftest", @"run_swift_selftest", @"run_operation_selftest",
+            @"run_dispatch_entry_selftest", @"run_unwind_selftest"]];
+    });
+    return [executing containsObject:name];
+}
+
+static NSDictionary *dispatch_tool_scoped(NSString *name, NSDictionary *args) {
+    // Transport, inspection and settings work must not capture their own I/O.
+    // Explicit target execution must not inherit the transport's suppression.
+    // Apply this on the actual execution thread: dispatch_sync may run inline.
+    int saved = dh_in_hook;
+    dh_in_hook = tool_executes_target_code(name) ? 0 : 1;
+    @try { return dispatch_tool(name, args); }
+    @finally { dh_in_hook = saved; }
+}
+
 static NSDictionary *dispatch_tool_guarded(NSString *name, NSDictionary *args) {
-    if (!tool_is_heavy(name)) return dispatch_tool(name, args);
+    if (!tool_is_heavy(name)) return dispatch_tool_scoped(name, args);
     static dispatch_queue_t q = NULL;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -3805,7 +3827,7 @@ static NSDictionary *dispatch_tool_guarded(NSString *name, NSDictionary *args) {
                    [[NSString stringWithFormat:@"heavy tool %@ 开始", name] UTF8String]);
     NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
     __block NSDictionary *res = nil;
-    dispatch_sync(q, ^{ res = dispatch_tool(name, args); });
+    dispatch_sync(q, ^{ res = dispatch_tool_scoped(name, args); });
     double ms = ([NSDate timeIntervalSinceReferenceDate] - t0) * 1000.0;
     dh_diag_append(DH_DIAG_SYS, "INFO",
                    [[NSString stringWithFormat:@"heavy tool %@ 完成 用时 %.0fms", name, ms] UTF8String]);
