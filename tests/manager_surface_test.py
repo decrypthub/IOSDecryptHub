@@ -8,6 +8,8 @@ assert 'DHCaptureSettingsViewController' not in main and 'DHSessionViewControlle
 assert 'DHWriteEnabledBundles' not in main and 'DHProbeInjectedApps' not in main
 assert 'DHDeviceRequest(@"set_injection_scope"' in main
 assert 'apiStatus' in status and 'mcpStatus' not in status
+client=(root/'app/DHDeviceClient.m').read_text(encoding='utf-8')
+assert 'DHManagerState.h' not in client and 'UIKit' not in client and 'MCP' not in client
 if sys.platform!='darwin':
  print('PASS source responsibilities; SKIP production Foundation client runtime: macOS unavailable')
  raise SystemExit(0)

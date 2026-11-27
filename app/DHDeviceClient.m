@@ -1,5 +1,4 @@
 #import "DHDeviceClient.h"
-#import "DHManagerState.h"
 #import "../src/session/idh_session_ipc.h"
 
 NSDictionary *DHDeviceRequest(NSString *operation, NSDictionary *arguments) {
@@ -7,13 +6,13 @@ NSDictionary *DHDeviceRequest(NSString *operation, NSDictionary *arguments) {
     NSDictionary *request = @{@"protocol":@"idh.device/1", @"requestId":requestID,
                               @"operation":operation, @"arguments":arguments};
     NSDictionary *response = IDHSessionRequest(@{@"action":@"device_request", @"request":request});
-    if ([response isKindOfClass:NSDictionary.class] && DHManagerStrictBool(response[@"ok"]) &&
+    if ([response isKindOfClass:NSDictionary.class] && DHDeviceStrictBool(response[@"ok"]) &&
         ![response[@"ok"] boolValue] && [response[@"error"] isKindOfClass:NSString.class]) {
         return @{@"protocol":@"idh.device/1", @"requestId":requestID, @"ok":@NO,
                  @"error":@{@"code":@"local_transport_error", @"message":@"设备本机接口调用失败",
                               @"details":@{@"transportCode":response[@"error"]}}};
     }
-    if (!DHManagerDeviceResponseIsValid(response, requestID)) {
+    if (!DHDeviceResponseIsValid(response, requestID)) {
         return @{@"protocol":@"idh.device/1", @"requestId":requestID, @"ok":@NO,
                  @"error":@{@"code":@"device_protocol_error", @"message":@"设备服务未返回当前请求的有效结果"}};
     }

@@ -1,24 +1,6 @@
 #pragma once
 #import <Foundation/Foundation.h>
-#import <CoreFoundation/CoreFoundation.h>
-
-static inline BOOL DHManagerStrictBool(id value) {
-    return [value isKindOfClass:NSNumber.class] &&
-        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
-}
-
-static inline BOOL DHManagerDeviceResponseIsValid(id value, NSString *requestID) {
-    if (![value isKindOfClass:NSDictionary.class]) return NO;
-    NSDictionary *response = value;
-    if (![response[@"protocol"] isEqual:@"idh.device/1"] ||
-        ![response[@"requestId"] isEqual:requestID] || !DHManagerStrictBool(response[@"ok"])) return NO;
-    if ([response[@"ok"] boolValue]) return response.count == 4 && !response[@"error"] && [response[@"data"] isKindOfClass:NSDictionary.class];
-    if (response.count != 4 || response[@"data"]) return NO;
-    NSDictionary *error = response[@"error"];
-    return [error isKindOfClass:NSDictionary.class] &&
-        [error[@"code"] isKindOfClass:NSString.class] && [error[@"code"] length] &&
-        [error[@"message"] isKindOfClass:NSString.class];
-}
+#import "DHDeviceClient.h"
 
 static inline BOOL DHManagerCatalogueIsValid(NSDictionary *value) {
     if (![value isKindOfClass:NSDictionary.class] ||
@@ -28,7 +10,7 @@ static inline BOOL DHManagerCatalogueIsValid(NSDictionary *value) {
         if (![raw isKindOfClass:NSDictionary.class]) return NO;
         NSString *bundle = raw[@"bundleId"];
         if (![bundle isKindOfClass:NSString.class] || !bundle.length || [bundles containsObject:bundle] ||
-            ![raw[@"name"] isKindOfClass:NSString.class] || !DHManagerStrictBool(raw[@"running"])) return NO;
+            ![raw[@"name"] isKindOfClass:NSString.class] || !DHDeviceStrictBool(raw[@"running"])) return NO;
         [bundles addObject:bundle];
     }
     NSMutableSet *scope = [NSMutableSet set];
