@@ -1,232 +1,218 @@
+// Per-App history; the internal controller name is not a session protocol.
 #import "DHSessionViewController.h"
+#import "DHAppHistoryModel.h"
 #import "../src/session/idh_session_ipc.h"
 
-static NSString *reasonText(NSString *reason) {
-    return @{
-        @"agent_timeout": @"等待 Agent 超时", @"target_exited": @"目标 App 已退出",
-        @"agent_disconnected": @"Agent 连接超时", @"service_restarted": @"设备服务已重启",
-        @"user_ended": @"用户结束", @"deadline": @"达到时间上限", @"capacity": @"达到容量上限",
-        @"drain_timeout": @"确认尾部超时",
-        @"mode_disabled": @"设备会话模式已关闭", @"scope_disabled": @"应用注入配置已关闭",
-        @"active_session": @"手机上已有一个会话，请先结束该会话。",
-        @"storage_error": @"保存会话失败，请查看服务日志。",
-        @"service_unavailable": @"设备服务不可达。",
-    }[reason ?: @""] ?: reason ?: @"";
-}
-
+static NSString *historyText(id value) { return [value isKindOfClass:NSString.class] ? value : @""; }
 static NSString *categoryText(NSUInteger category) {
-    NSArray *names = @[@"摘要算法", @"HMAC", @"对称加密", @"非对称加密", @"文件", @"系统", @"网络", @"钥匙串", @"其他"];
+    NSArray *names = @[@"摘要", @"HMAC", @"对称加密", @"非对称加密", @"文件", @"系统", @"网络", @"Keychain", @"其他"];
     return category < names.count ? names[category] : @"其他";
 }
+
+@interface DHHistoryEventDetail : UIViewController
+@property (nonatomic, copy) NSString *payload;
+@end
+@implementation DHHistoryEventDetail
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"事件原始数据";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    UITextView *text = [UITextView new];
+    text.editable = NO; text.selectable = YES; text.text = self.payload;
+    text.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    text.adjustsFontForContentSizeCategory = YES;
+    text.accessibilityLabel = @"事件原始 JSON";
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:text];
+    [NSLayoutConstraint activateConstraints:@[
+        [text.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:12],
+        [text.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [text.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [text.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor]]];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"复制"
+        style:UIBarButtonItemStylePlain target:self action:@selector(copyPayload)];
+}
+- (void)copyPayload { UIPasteboard.generalPasteboard.string = self.payload; }
+@end
 
 @implementation DHSessionViewController {
     NSString *_bundleId;
     NSDictionary *_status;
-    NSDictionary *_session;
+    NSDictionary *_page;
     NSArray<NSDictionary *> *_events;
-    NSString *_selected;
+    NSNumber *_before;
+    NSMutableArray<NSNumber *> *_newerCursors;
     NSTimer *_timer;
     dispatch_queue_t _requests;
     BOOL _loading;
-    BOOL _working;
+    BOOL _paused;
+    NSString *_errorText;
+    UIBarButtonItem *_newerButton;
+    UIBarButtonItem *_latestButton;
+    UIBarButtonItem *_olderButton;
 }
 
 - (instancetype)initWithBundleId:(NSString *)bundleId name:(NSString *)name {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _bundleId = [bundleId copy];
-        self.title = name.length ? name : @"设备会话";
-        _requests = dispatch_queue_create("com.iosdecrypthub.manager.session", DISPATCH_QUEUE_SERIAL);
+        self.title = name.length ? name : bundleId;
+        _requests = dispatch_queue_create("com.iosdecrypthub.manager.app-history", DISPATCH_QUEUE_SERIAL);
         _events = @[];
+        _newerCursors = [NSMutableArray array];
     }
     return self;
 }
 
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 68;
+    _newerButton = [[UIBarButtonItem alloc] initWithTitle:@"较新" style:UIBarButtonItemStylePlain target:self action:@selector(newerPage)];
+    _latestButton = [[UIBarButtonItem alloc] initWithTitle:@"最新" style:UIBarButtonItemStylePlain target:self action:@selector(latestPage)];
+    _olderButton = [[UIBarButtonItem alloc] initWithTitle:@"更早" style:UIBarButtonItemStylePlain target:self action:@selector(olderPage)];
+    self.toolbarItems = @[_newerButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil], _latestButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil], _olderButton];
+    [self updateControls];
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self refresh];
+    [self.navigationController setToolbarHidden:NO animated:animated];
+    [self loadPageBefore:_before navigation:0];
     __weak typeof(self) weakSelf = self;
     _timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *timer) {
-        [weakSelf refresh];
+        DHSessionViewController *strongSelf = weakSelf;
+        if (strongSelf && !strongSelf->_paused && !strongSelf->_before)
+            [strongSelf loadPageBefore:nil navigation:0];
     }];
 }
 
-- (void)viewDidDisappear:(BOOL)animated {
-    [super viewDidDisappear:animated];
-    [_timer invalidate];
-    _timer = nil;
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_timer invalidate]; _timer = nil;
+    [self.navigationController setToolbarHidden:YES animated:animated];
 }
 
-- (void)refresh {
+- (void)loadPageBefore:(NSNumber *)cursor navigation:(NSInteger)navigation {
     if (_loading) return;
     _loading = YES;
+    [self updateControls];
     NSString *bundle = _bundleId;
-    NSString *selection = _selected;
+    NSDictionary *request = DHHistoryReadRequest(bundle, cursor);
     dispatch_async(_requests, ^{
-        NSDictionary *status = IDHSessionRequest(@{@"action": @"status", @"bundleId": bundle});
-        NSArray *sessions = status[@"sessions"];
-        NSDictionary *session;
-        for (NSDictionary *value in sessions) if ([value[@"sessionId"] isEqual:selection]) { session = value; break; }
-        if (!session) session = sessions.firstObject;
-        NSDictionary *page;
-        if (session) {
-            uint64_t last = [session[@"lastSeq"] unsignedLongLongValue];
-            page = IDHSessionRequest(@{@"action": @"read", @"tool": @"read_session_events",
-                                       @"arguments": @{@"session_id": session[@"sessionId"],
-                                                        @"after_seq": @(last > 30 ? last - 30 : 0), @"limit": @100}});
-        }
+        NSDictionary *status = IDHSessionRequest(@{@"action":@"status", @"bundleId":bundle});
+        NSDictionary *page = IDHSessionRequest(request);
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_status = status;
-            self->_session = page[@"session"] ?: session;
-            self->_events = page[@"events"] ?: @[];
             self->_loading = NO;
+            if (DHHistoryPageIsValid(page, bundle)) {
+                // Commit page/cursor together only after successful readback.
+                // A failed older/newer request keeps the visible page intact.
+                if (navigation == 1) [self->_newerCursors addObject:self->_before ?: @0];
+                else if (navigation == -1 && self->_newerCursors.count) [self->_newerCursors removeLastObject];
+                else if (navigation == -2) { [self->_newerCursors removeAllObjects]; self->_paused = NO; }
+                self->_before = cursor;
+                self->_page = page;
+                self->_events = [[page[@"events"] reverseObjectEnumerator] allObjects];
+                self->_status = [status[@"ok"] boolValue] ? status : nil;
+                self->_errorText = nil;
+            } else {
+                self->_errorText = @"读取失败，保留上次记录。请检查设备服务后重试。";
+            }
+            [self updateControls];
             [self.tableView reloadData];
         });
     });
 }
 
-- (void)perform:(NSDictionary *)request {
-    if (_working) return;
-    _working = YES;
-    NSMutableDictionary *message = [request mutableCopy];
-    message[@"bundleId"] = _bundleId;
-    dispatch_async(_requests, ^{
-        NSDictionary *response = IDHSessionRequest(message);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_working = NO;
-            if (![response[@"ok"] boolValue]) {
-                UIAlertController *error = [UIAlertController alertControllerWithTitle:@"设备会话"
-                    message:reasonText(response[@"error"] ?: @"service_unavailable") preferredStyle:UIAlertControllerStyleAlert];
-                [error addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
-                [self presentViewController:error animated:YES completion:nil];
-            } else if (response[@"session"]) {
-                self->_selected = response[@"session"][@"sessionId"];
-            }
-            [self refresh];
-        });
-    });
+- (void)updateControls {
+    _newerButton.enabled = !_loading && _newerCursors.count > 0;
+    _latestButton.enabled = !_loading;
+    _olderButton.enabled = !_loading && DHHistoryOlderCursor(_page) != nil;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:(_paused ? @"继续刷新" : @"暂停刷新")
+        style:UIBarButtonItemStylePlain target:self action:@selector(toggleRefresh)];
+}
+- (void)toggleRefresh {
+    _paused = !_paused;
+    [self updateControls];
+    [self.tableView reloadData];
+    if (!_paused && !_before) [self loadPageBefore:nil navigation:0];
+}
+- (void)scrollViewWillBeginDragging:(__unused UIScrollView *)scrollView {
+    // Reading must not jump as the latest fixed-size window moves.
+    _paused = YES; [self updateControls];
+}
+- (void)olderPage {
+    NSNumber *cursor = DHHistoryOlderCursor(_page);
+    if (!_loading && cursor) [self loadPageBefore:cursor navigation:1];
+}
+- (void)newerPage {
+    if (_loading || !_newerCursors.count) return;
+    NSNumber *cursor = _newerCursors.lastObject;
+    [self loadPageBefore:cursor.unsignedLongLongValue ? cursor : nil navigation:-1];
+}
+- (void)latestPage { if (!_loading) [self loadPageBefore:nil navigation:-2]; }
+
+- (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 2 : _events.count;
+}
+- (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? @"应用状态" : @"已保存记录";
+}
+- (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section != 1) return nil;
+    if (_errorText.length) return _errorText;
+    if (!_page) return @"正在读取记录…";
+    if (!_events.count) return @"暂无已保存记录。";
+    NSString *mode = _before ? @"历史页" : (_paused ? @"刷新已暂停" : @"实时刷新");
+    return [NSString stringWithFormat:@"共 %@ 条 · 当前 %lu 条 · %@。暂停刷新仅影响此页，不停止采集。",
+        _page[@"summary"][@"count"], (unsigned long)_events.count, mode];
 }
 
-- (NSString *)sessionTitle:(NSDictionary *)session {
-    if (!session) return @"尚无会话";
-    if ([session[@"status"] isEqualToString:@"waiting"]) return @"等待 Agent 确认";
-    if ([session[@"status"] isEqualToString:@"observing"]) return @"观察中";
-    if ([session[@"status"] isEqualToString:@"closing"]) return @"正在确认尾部";
-    return [NSString stringWithFormat:@"已结束 · %@", reasonText(session[@"endReason"])];
-}
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    switch (section) {
-        case 0: return 4;
-        case 1: return [_status[@"modeEnabled"] boolValue] ? 2 : 1;
-        case 2: return _events.count;
-        default: return [_status[@"sessions"] count];
-    }
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"应用状态", @"操作", @"最近写入的摘要", @"会话记录"][section];
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+- (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.textLabel.numberOfLines = 0;
-    cell.detailTextLabel.numberOfLines = 0;
+    cell.textLabel.numberOfLines = 0; cell.detailTextLabel.numberOfLines = 0;
+    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    BOOL mode = [_status[@"modeEnabled"] boolValue];
-    BOOL active = _session && ![_session[@"status"] isEqualToString:@"ended"];
     if (indexPath.section == 0) {
-        switch (indexPath.row) {
-            case 0: {
-                cell.textLabel.text = @"注入配置";
-                cell.detailTextLabel.text = _status ? ([_status[@"scopeEnabled"] boolValue] ? @"已启用" : @"已关闭") : @"设备服务不可达";
-                break;
-            }
-            case 1: {
-                cell.textLabel.text = @"Agent";
-                NSDictionary *agent = [_status[@"agent"] isKindOfClass:NSDictionary.class] ? _status[@"agent"] : nil;
-                if (agent) {
-                    NSMutableArray *names = [NSMutableArray array];
-                    for (NSNumber *number in agent[@"enabledCategories"]) [names addObject:categoryText(number.unsignedIntegerValue)];
-                    NSString *generation = agent[@"processGeneration"];
-                    cell.detailTextLabel.text = [NSString stringWithFormat:@"PID %@ · %@ · %@\n%@",
-                        agent[@"pid"], agent[@"agentBuild"], [generation substringToIndex:MIN(generation.length, 8)],
-                        [agent[@"paused"] boolValue] ? @"源采集已暂停" : [names componentsJoinedByString:@"、"]];
-                } else {
-                    cell.detailTextLabel.text = @"等待登记";
-                }
-                break;
-            }
-            case 2: {
-                cell.textLabel.text = [self sessionTitle:_session];
-                NSString *tail = [_session[@"tailUnconfirmed"] boolValue] ? @" · 尾部未确认" :
-                    (_session[@"finalSeq"] ? @" · 尾部已确认" : @"");
-                if (_session) cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ 条 · 摘要丢失 %@ · 源队列丢失 %@%@",
-                    _session[@"count"], _session[@"dropped"], _session[@"sourceDropped"],
-                    tail];
-                break;
-            }
-            default: {
-                cell.textLabel.text = @"MCP";
-                NSString *state = _status[@"mcpStatus"] ?: @"";
-                cell.detailTextLabel.text = @{@"listening": @"本机 8088 · 只读",
-                    @"port_busy": @"8088 被旧进程占用，退出该进程后自动重试",
-                    @"disabled": @"设备会话模式已关闭", @"listen_failed": @"本机监听失败",
-                    @"starting": @"正在启动"}[state] ?: @"设备服务不可达";
-                break;
-            }
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"采集状态";
+            NSDictionary *agent = [_status[@"agent"] isKindOfClass:NSDictionary.class] ? _status[@"agent"] : nil;
+            if (_errorText.length) cell.detailTextLabel.text = @"连接未确认；保留上次记录";
+            else if (agent) cell.detailTextLabel.text = [NSString stringWithFormat:@"Agent 已响应 · PID %@ · %@",agent[@"pid"],agent[@"agentBuild"]];
+            else cell.detailTextLabel.text = @"当前无在线 Agent，已存记录仍可查看";
+        } else {
+            cell.textLabel.text = _bundleId;
+            cell.detailTextLabel.text = _page ? [NSString stringWithFormat:@"%@ 条已保存记录",_page[@"summary"][@"count"]] : @"正在读取…";
         }
-    } else if (indexPath.section == 1) {
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.textLabel.textColor = [_status[@"ok"] boolValue] ? self.view.tintColor : UIColor.secondaryLabelColor;
-        if (indexPath.row == 0) cell.textLabel.text = mode ? @"关闭设备会话模式" : @"启用设备会话模式";
-        if (indexPath.row == 1) {
-            cell.textLabel.text = active ? @"结束会话" : @"开始会话";
-            if ([_session[@"status"] isEqualToString:@"closing"]) {
-                cell.textLabel.text = @"正在确认尾部";
-                cell.textLabel.textColor = UIColor.secondaryLabelColor;
-                cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            }
-        }
-    } else if (indexPath.section == 2) {
-        NSDictionary *event = _events[indexPath.row];
-        cell.textLabel.text = [NSString stringWithFormat:@"#%@ · %@%@", event[@"seq"],
-            categoryText([event[@"category"] unsignedIntegerValue]), [event[@"update"] boolValue] ? @" · 更新" : @""];
-        cell.detailTextLabel.text = event[@"phase"] ?: event[@"kind"];
     } else {
-        NSDictionary *session = _status[@"sessions"][indexPath.row];
+        NSDictionary *event = _events[indexPath.row];
+        NSString *algorithm = historyText(event[@"algorithm"]);
+        cell.textLabel.text = [NSString stringWithFormat:@"#%@ · %@", event[@"seq"], algorithm.length ? algorithm : categoryText([event[@"category"] unsignedIntegerValue])];
+        NSString *operation = historyText(event[@"operation"]);
+        NSString *preview = historyText(event[@"preview"]);
+        if (!preview.length) preview = historyText(event[@"detail"]);
+        if (preview.length > 180) preview = [[preview substringToIndex:180] stringByAppendingString:@"…"];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@%@",operation,operation.length && preview.length ? @"\n" : @"",preview];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.textLabel.text = [self sessionTitle:session];
-        cell.detailTextLabel.text = session[@"sessionId"];
-        cell.accessoryType = [session[@"sessionId"] isEqual:_session[@"sessionId"]] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     }
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (![_status[@"ok"] boolValue]) return;
-    if (indexPath.section == 3) {
-        _selected = _status[@"sessions"][indexPath.row][@"sessionId"];
-        [self refresh];
-        return;
-    }
-    if (indexPath.section != 1) return;
-    switch (indexPath.row) {
-        case 0:
-            [self perform:@{@"action": @"set_mode", @"enabled": @(![_status[@"modeEnabled"] boolValue])}];
-            break;
-        case 1:
-            if ([_session[@"status"] isEqualToString:@"closing"]) break;
-            if (_session && ![_session[@"status"] isEqualToString:@"ended"])
-                [self perform:@{@"action": @"end", @"sessionId": _session[@"sessionId"]}];
-            else
-                [self perform:@{@"action": @"start", @"sessionId": NSUUID.UUID.UUIDString.lowercaseString}];
-            break;
-    }
+    if (indexPath.section != 1 || indexPath.row >= _events.count) return;
+    NSData *raw = [NSJSONSerialization dataWithJSONObject:_events[indexPath.row]
+        options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
+    if (!raw) return;
+    DHHistoryEventDetail *detail = [DHHistoryEventDetail new];
+    detail.payload = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+    [self.navigationController pushViewController:detail animated:YES];
 }
 @end

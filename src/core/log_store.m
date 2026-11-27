@@ -29,7 +29,6 @@
     NSUInteger                    _categoryCounts[DHCategoryOther + 1];
     uint64_t                      _seqCounter;
     NSString                     *_filePath;
-    NSString                     *_cfgPath;     // .dh_logcfg.conf
     NSString                     *_journalPath; // 结构化事件日志 (JSONL, 供重启回载)
     NSString                     *_clearMarksPath;
     NSFileHandle                 *_logFH;       // 常开 append 句柄 (避免每条 open/close); 仅 _queue 内访问
@@ -193,7 +192,6 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         if (baseDir.length == 0) baseDir = NSTemporaryDirectory();
         [[NSFileManager defaultManager] createDirectoryAtPath:baseDir withIntermediateDirectories:YES attributes:nil error:nil];
         _filePath    = [baseDir stringByAppendingPathComponent:@"decrypt_helper.log"];
-        _cfgPath     = [baseDir stringByAppendingPathComponent:@".dh_logcfg.conf"];
         _journalPath = [baseDir stringByAppendingPathComponent:@"decrypt_helper.journal"];
         _clearMarksPath = [baseDir stringByAppendingPathComponent:@".dh_clear_marks.plist"];
         _maxPerCategory  = kDefaultMaxPerCategory;
@@ -220,30 +218,6 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 
 // 第 i(1..3) 个滚动备份段路径; 0 = 当前段。
 - (NSString *)_segPath:(int)i { return i == 0 ? _filePath : [_filePath stringByAppendingFormat:@".%d", i]; }
-
-// ===== 配置加载/存盘 (格式: "maxPerCategory maxLogFileBytes" 一行) =====
-- (void)_loadCfg {
-    int saved = dh_in_hook; dh_in_hook = 1;   // 读配置文件不应被 file hook 记录
-    NSString *txt = [NSString stringWithContentsOfFile:_cfgPath encoding:NSUTF8StringEncoding error:nil];
-    dh_in_hook = saved;
-    if (!txt) return;
-    NSArray *parts = [[txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
-                      componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSMutableArray *nums = [NSMutableArray array];
-    for (NSString *p in parts) if (p.length) [nums addObject:p];
-    if (nums.count >= 2) {
-        NSInteger mpc = [nums[0] integerValue];
-        long long  mfb = [nums[1] longLongValue];
-        if (mpc > 0)  _maxPerCategory  = (NSUInteger)mpc;
-        if (mfb >= 0) _maxLogFileBytes = (unsigned long long)mfb;   // 0=不限
-    }
-}
-- (void)_saveCfg {   // 须在 _queue 内调用
-    NSString *txt = [NSString stringWithFormat:@"%lu %llu", (unsigned long)_maxPerCategory, _maxLogFileBytes];
-    int saved = dh_in_hook; dh_in_hook = 1;
-    [txt writeToFile:_cfgPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    dh_in_hook = saved;
-}
 
 // ===== 结构化事件日志 (JSONL) 与回载 =====
 

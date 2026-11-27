@@ -18,11 +18,14 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 1.29.2
+VERSION := 1.29.3
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
+.PHONY: test-manager-history
+test-manager-history:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: Manager history fixture needs macOS Foundation"; else python3 -B tests/manager_history_test.py; fi
 .PHONY: test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime
 .PHONY: test-capture-policy
 

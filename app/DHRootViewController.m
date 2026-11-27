@@ -21,6 +21,9 @@ typedef NS_ENUM(NSInteger, DHFilter) {
 
 @interface DHRootViewController () <UISearchResultsUpdating>
 @property (nonatomic, copy) NSArray<DHAppInfo *> *allApps;
+@property (nonatomic, copy) NSArray<DHAppInfo *> *installedApps;
+@property (nonatomic, copy) NSArray<NSDictionary *> *recordedApps;
+@property (nonatomic, assign) NSUInteger catalogEpoch;
 @property (nonatomic, strong) NSMutableSet<NSString *> *enabled;
 @property (nonatomic, copy) NSArray<NSArray<DHAppInfo *> *> *sections;
 @property (nonatomic, copy) NSArray<NSString *> *sectionHeaders;
@@ -124,7 +127,8 @@ typedef NS_ENUM(NSInteger, DHFilter) {
 - (void)reload {
     // 有新版本就在齿轮上点个橙点：用户不主动翻设置也能知道
     [self refreshUpdateDot];
-    self.allApps = DHInstalledApps();
+    self.installedApps = DHInstalledApps();
+    self.allApps = [self catalogIncludingHistory];
     self.enabled = [[DHReadEnabledBundles() mutableCopy] ?: [NSMutableSet set] mutableCopy];
     [self rebuild];
     [self.tableView reloadData];
@@ -132,14 +136,37 @@ typedef NS_ENUM(NSInteger, DHFilter) {
 }
 
 - (void)refreshInjectedStatus {
+    NSUInteger epoch = ++self.catalogEpoch;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDictionary *found = IDHSessionModeEnabled() ?
             IDHSessionRequest(@{@"action": @"registrations"})[@"agents"] : DHProbeInjectedApps();
+        NSDictionary *catalog = IDHSessionRequest(@{@"action":@"read", @"tool":@"list_installed_apps", @"arguments":@{}});
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (epoch != self.catalogEpoch) return;
             self.injected = found;
+            if ([catalog[@"ok"] boolValue] && [catalog[@"recorded"] isKindOfClass:NSArray.class]) {
+                self.recordedApps = catalog[@"recorded"];
+                self.allApps = [self catalogIncludingHistory];
+                [self rebuild];
+            }
             [self.tableView reloadData];
         });
     });
+}
+
+- (NSArray<DHAppInfo *> *)catalogIncludingHistory {
+    NSMutableArray *apps = [self.installedApps mutableCopy] ?: [NSMutableArray array];
+    NSMutableSet *known = [NSMutableSet set];
+    for (DHAppInfo *app in apps) [known addObject:app.bundleID];
+    for (NSDictionary *record in self.recordedApps) {
+        NSString *bundle = record[@"bundleId"];
+        if (![bundle isKindOfClass:NSString.class] || !bundle.length ||
+            [known containsObject:bundle] || [record[@"count"] unsignedLongLongValue] == 0) continue;
+        DHAppInfo *history = [DHAppInfo new];
+        history.bundleID = bundle; history.name = bundle; history.historyOnly = YES;
+        [apps addObject:history]; [known addObject:bundle];
+    }
+    return apps;
 }
 
 - (void)updateSearchResultsForSearchController:(__unused UISearchController *)controller {
@@ -272,11 +299,17 @@ typedef NS_ENUM(NSInteger, DHFilter) {
     more.menu = [self menuForApp:app];               // 每次重建：菜单内容跟着状态走
 
     cell.textLabel.text = app.name;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    toggle.hidden = app.historyOnly;
+    CGRect accessoryFrame = accessory.frame; accessoryFrame.size.width = app.historyOnly ? 32 : 92; accessory.frame = accessoryFrame;
     BOOL on = [self.enabled containsObject:app.bundleID];
     // 副标题只留 bundleID；状态标记只在偏离预期时出现：
     // 改了开关没重启 → 需重启；已开启、进程在跑但缺少心跳 → 引擎未在线（不能据此判定dylib未加载）。
     // 注入正常这类符合预期的状态不再在列表里重复显示。
-    if ([self.pendingRestart containsObject:app.bundleID] ||
+    if (app.historyOnly) {
+        cell.detailTextLabel.attributedText = nil;
+        cell.detailTextLabel.text = @"仅历史记录";
+    } else if ([self.pendingRestart containsObject:app.bundleID] ||
         (on && DHAppProcessRunning(app) && !self.injected[app.bundleID])) {
         NSMutableAttributedString *subtitle = [[NSMutableAttributedString alloc]
             initWithString:app.bundleID
@@ -315,6 +348,12 @@ typedef NS_ENUM(NSInteger, DHFilter) {
     BOOL on = [self.enabled containsObject:app.bundleID];
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+    UIAction *history = [UIAction actionWithTitle:@"查看记录" image:[UIImage systemImageNamed:@"list.bullet.rectangle"]
+                                    identifier:nil handler:^(__unused UIAction *a) {
+        [weakSelf.navigationController pushViewController:[[DHSessionViewController alloc]
+            initWithBundleId:app.bundleID name:app.name] animated:YES];
+    }];
+    if (app.historyOnly) return [UIMenu menuWithChildren:@[history]];
     [items addObject:[UIAction actionWithTitle:@"Hook 设置" image:[UIImage systemImageNamed:@"slider.horizontal.3"]
                                     identifier:nil handler:^(__unused UIAction *a) {
         [weakSelf.navigationController pushViewController:[[DHCaptureSettingsViewController alloc]
@@ -335,12 +374,17 @@ typedef NS_ENUM(NSInteger, DHFilter) {
             [weakSelf applyEnabled:YES forApp:app revert:nil];
         }]];
     }
-    [items addObject:[UIAction actionWithTitle:@"会话" image:[UIImage systemImageNamed:@"list.bullet.rectangle"]
-                                    identifier:nil handler:^(__unused UIAction *a) {
-        DHSessionViewController *view = [[DHSessionViewController alloc] initWithBundleId:app.bundleID name:app.name];
-        [weakSelf.navigationController pushViewController:view animated:YES];
-    }]];
+    [items addObject:history];
     return [UIMenu menuWithChildren:items];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section >= self.sections.count || indexPath.row >= self.sections[indexPath.section].count) return;
+    DHAppInfo *app = self.sections[indexPath.section][indexPath.row];
+    UIViewController *detail = app.historyOnly ? [[DHSessionViewController alloc] initWithBundleId:app.bundleID name:app.name] :
+        [[DHCaptureSettingsViewController alloc] initWithBundleId:app.bundleID name:app.name];
+    [self.navigationController pushViewController:detail animated:YES];
 }
 
 - (UIContextMenuConfiguration *)tableView:(__unused UITableView *)tableView

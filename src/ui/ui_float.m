@@ -17,6 +17,18 @@
 #import "http_server.h"
 #import "dh_health.h"
 
+#if DH_DEVICE_SESSIONS
+#define DH_PAUSE_TITLE @"暂停采集"
+#define DH_RESUME_TITLE @"恢复采集"
+#define DH_CLEAR_TITLE @"清本地"
+#define DH_CLEAR_CONFIRM @"确认清本地"
+#else
+#define DH_PAUSE_TITLE @"暂停"
+#define DH_RESUME_TITLE @"恢复"
+#define DH_CLEAR_TITLE @"清空"
+#define DH_CLEAR_CONFIRM @"再点一次"
+#endif
+
 // 夜间设计系统: 黑底 + 高对比白字 + 少量冷蓝点缀
 #define DH_BG       [UIColor colorWithRed:0.035 green:0.039 blue:0.047 alpha:1.0]  // #090a0c
 #define DH_ACCENT   [UIColor colorWithRed:0.969 green:0.973 blue:0.984 alpha:1.0]  // #f7f8fb
@@ -132,6 +144,9 @@ static DHFloatingController *gFloat = nil;
 
     self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 9, 170, 22)];
     self.titleLabel.text = @"IOSDecryptHub";
+#if DH_DEVICE_SESSIONS
+    self.titleLabel.text = @"IDH · 当前进程";
+#endif
     self.titleLabel.textColor = DH_ACCENT;
     self.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [bar addSubview:self.titleLabel];
@@ -177,12 +192,15 @@ static DHFloatingController *gFloat = nil;
 
     // App 内只保留基础控制，日志查看与分析统一在 Web 控制台完成。
     CGFloat by = 142, bw = 109, bh = 40, bx = 12, gap = 10;
-    self.pauseBtn = [self makeButton:@"暂停" style:1
+    self.pauseBtn = [self makeButton:DH_PAUSE_TITLE style:1
                                frame:CGRectMake(bx, by, bw, bh) action:@selector(onTogglePause)];
-    self.clearBtn = [self makeButton:@"清空" style:2
+    self.clearBtn = [self makeButton:DH_CLEAR_TITLE style:2
                                frame:CGRectMake(bx + bw + gap, by, bw, bh) action:@selector(onClear)];
     [root addSubview:self.pauseBtn];
     [root addSubview:self.clearBtn];
+#if DH_DEVICE_SESSIONS
+    self.clearBtn.accessibilityLabel = @"清空当前进程本地缓存，不删除设备历史";
+#endif
 
     w.hidden = NO;
     [self attachToBestScene];
@@ -241,6 +259,10 @@ static DHFloatingController *gFloat = nil;
 
 - (void)refreshStats {
     DHLogStore *s = [DHLogStore shared];
+#if DH_DEVICE_SESSIONS
+    self.statsLabel.text = [NSString stringWithFormat:@"进程采集：%@\n本地缓存 %lu 条\n完整历史与设置在 IDH 管理器",
+        s.paused ? @"已暂停" : @"运行中", (unsigned long)s.totalCount];
+#else
     NSUInteger d = [s countForCategory:DHCategoryDigest];
     NSUInteger h = [s countForCategory:DHCategoryHMAC];
     NSUInteger sym = [s countForCategory:DHCategorySymmetric];
@@ -255,6 +277,7 @@ static DHFloatingController *gFloat = nil;
         state, (unsigned long)[s totalCount],
         (unsigned long)d, (unsigned long)h, (unsigned long)sym, (unsigned long)asym,
         (unsigned long)(file + sys), (unsigned long)noiseCrypto, (unsigned long)noiseSys];
+#endif
 
     // fail-loud: 把健康状态显示出来 —— 服务失败/hook未挂上/落盘失败都用红字明示,
     // 而不是恒显"启动中…"假装一切正常.
@@ -267,6 +290,9 @@ static DHFloatingController *gFloat = nil;
         self.urlLabel.text = [NSString stringWithFormat:@"服务失败\n%@", health.length ? health : @"端口被占用"];
     } else if (port > 0) {
         NSString *url = dh_http_url();
+#if DH_DEVICE_SESSIONS
+        url = [@"进程诊断 " stringByAppendingString:url ?: @""];
+#endif
         if (dh_health_local_only()) url = [url stringByAppendingString:@" (仅本地)"];
         if (health.length) {
             [self applyUrlStyle:YES];
@@ -349,23 +375,23 @@ static DHFloatingController *gFloat = nil;
 - (void)onTogglePause {
     DHLogStore *s = [DHLogStore shared];
     s.paused = !s.paused;
-    [self.pauseBtn setTitle:s.paused ? @"恢复" : @"暂停" forState:UIControlStateNormal];
+    [self.pauseBtn setTitle:s.paused ? DH_RESUME_TITLE : DH_PAUSE_TITLE forState:UIControlStateNormal];
     [self refreshStats];
 }
 
 - (void)onClear {
     // 二次确认: 文字变 "再点一次", 3 秒内再点才真正清空, 否则恢复
-    if ([self.clearBtn.titleLabel.text isEqualToString:@"再点一次"]) {
+    if ([self.clearBtn.titleLabel.text isEqualToString:DH_CLEAR_CONFIRM]) {
         [[DHLogStore shared] clearAll];
-        [self.clearBtn setTitle:@"清空" forState:UIControlStateNormal];
+        [self.clearBtn setTitle:DH_CLEAR_TITLE forState:UIControlStateNormal];
         [self refreshStats];
         return;
     }
-    [self.clearBtn setTitle:@"再点一次" forState:UIControlStateNormal];
+    [self.clearBtn setTitle:DH_CLEAR_CONFIRM forState:UIControlStateNormal];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if ([self.clearBtn.titleLabel.text isEqualToString:@"再点一次"]) {
-            [self.clearBtn setTitle:@"清空" forState:UIControlStateNormal];
+        if ([self.clearBtn.titleLabel.text isEqualToString:DH_CLEAR_CONFIRM]) {
+            [self.clearBtn setTitle:DH_CLEAR_TITLE forState:UIControlStateNormal];
         }
     });
 }
