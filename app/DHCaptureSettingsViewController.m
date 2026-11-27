@@ -92,6 +92,7 @@ static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draf
     NSUInteger _generation;
     BOOL _loading;
     BOOL _working;
+    NSURL *_pendingExportURL;
 }
 
 - (instancetype)initWithBundleId:(NSString *)bundleId name:(NSString *)name {
@@ -320,18 +321,30 @@ static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draf
     if(_working || !_draft)return;UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeJSON] asCopy:YES];picker.delegate=self;[self presentViewController:picker animated:YES completion:nil];
 }
 - (void)documentPicker:(__unused UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if(_pendingExportURL) {
+        [NSFileManager.defaultManager removeItemAtURL:_pendingExportURL error:NULL];_pendingExportURL=nil;
+        return;
+    }
     NSURL *url=urls.firstObject;if(!url || !_draft)return;NSData *data=[NSData dataWithContentsOfURL:url];id document=data.length && data.length<=128*1024?[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]:nil;
     NSDictionary *checked=DHAppSettingsValidate(document);if(!checked){_error=@"请选择当前版本的完整配置JSON；旧版本、无效字段或超限内容不会转换。";[self.tableView reloadData];return;}
     _generation++;DHImportSectionsController *selection=[[DHImportSectionsController alloc] initWithStyle:UITableViewStyleInsetGrouped];__weak typeof(self) weakSelf=self;
     selection.applySections=^(NSArray *sections){typeof(self) strongSelf=weakSelf;if(!strongSelf)return;NSDictionary *next=DHAppSettingsImportSections(strongSelf->_draft,checked,sections);if(next){strongSelf->_draft=(NSMutableDictionary *)policyCopy(next);strongSelf->_error=@"已载入草稿，检查后保存才会生效。";[strongSelf updateSave];[strongSelf.tableView reloadData];}};
     [self.navigationController pushViewController:selection animated:YES];
 }
+- (void)documentPickerWasCancelled:(__unused UIDocumentPickerViewController *)controller {
+    if(_pendingExportURL){[NSFileManager.defaultManager removeItemAtURL:_pendingExportURL error:NULL];_pendingExportURL=nil;}
+}
 - (void)exportJSON {
-    NSDictionary *settings=DHAppSettingsValidate(_snapshot[@"settings"]);if(!settings)return;NSData *data=[NSJSONSerialization dataWithJSONObject:settings options:0 error:NULL];
-    NSString *name=[NSString stringWithFormat:@"%@-idh-settings-%@.json",_bundleId,NSUUID.UUID.UUIDString];NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
-    if(![data writeToURL:url options:NSDataWritingAtomic error:NULL]){_error=@"无法写入导出文件，请重试。";[self.tableView reloadData];return;}
-    UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];share.popoverPresentationController.sourceView=self.view;share.popoverPresentationController.sourceRect=self.view.bounds;
-    share.completionWithItemsHandler=^(__unused UIActivityType type,__unused BOOL completed,__unused NSArray *items,__unused NSError *error){[NSFileManager.defaultManager removeItemAtURL:url error:NULL];};[self presentViewController:share animated:YES completion:nil];
+    if(_working || _pendingExportURL || self.presentedViewController)return;
+    NSDictionary *settings=DHAppSettingsValidate(_snapshot[@"settings"]);if(!settings)return;
+    NSData *data=[NSJSONSerialization dataWithJSONObject:settings options:NSJSONWritingPrettyPrinted error:NULL];
+    NSString *name=[NSString stringWithFormat:@"%@-idh-settings-%@.json",_bundleId,NSUUID.UUID.UUIDString];
+    NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    if(!data || ![data writeToURL:url options:NSDataWritingAtomic error:NULL]){_error=@"无法创建导出文件，请重试。";[self.tableView reloadData];return;}
+    _pendingExportURL=url;
+    // This action saves a configuration file, not a general share/AirDrop operation.
+    UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForExportingURLs:@[url] asCopy:YES];
+    picker.delegate=self;[self presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)goBack {
