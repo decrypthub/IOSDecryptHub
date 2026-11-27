@@ -79,5 +79,20 @@
       "purpose": "existing stop-App business exposed as domain operation; explicit user confirmation and optional exact processGenerations fence",
       "readOnly": false
     }
-  ]
+  ],
+  "processControlSemantics": {
+    "agentRegistry": "health.apps is a leased Agent registry, not OS process enumeration",
+    "explicitEmptyGenerations": "Fence the observed empty Agent set, then control the exact App executable by OS identity; never reinterpret as expectedPids=[]",
+    "nonEmptyGenerations": "Exact current Agent-generation and PID ownership fencing remains required",
+    "writes": "Explicit confirmation; stale state rejects without automatic write retry"
+  },
+  "processResourceReceipt": {
+    "headers": [
+      "X-IDH-Process-Generation",
+      "X-IDH-Process-Pid"
+    ],
+    "authority": "Actual receiving Agent source, never reflection of expected request metadata",
+    "validation": "daemon and CLI validate bound bundle/generation/PID before forwarding success, error, or binary body",
+    "scope": "shared Files, Symbols, Dump process HTTP resources"
+  }
 }
