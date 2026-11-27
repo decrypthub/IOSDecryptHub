@@ -495,6 +495,9 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
 #endif
 
 - (void)append:(DHLogEntry *)entry {
+#if DH_DEVICE_SESSIONS
+    if(!dh_capture_ready())return;
+#endif
     if (self.paused || entry == nil) return;
     DHStampEvent(entry);
     // tid/tsMs 必须在调用(被 hook)线程上取, 即 dispatch_async 之前 —— 否则线程号会变成串行队列的。

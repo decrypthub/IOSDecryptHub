@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 // 加载持久化配置(装 hook 前调用)。文件不存在则用内置默认(常见越狱清单 + 空设备 profile)。
 void dh_spoof_init(void);
+// Install only requested ObjC effects; repeated calls do not rewrap or overwrite foreign IMPs.
+void dh_install_spoof_objc_hooks(void);
 
 // ---- 越狱隐藏 ----
 BOOL dh_spoof_jb_on(void);

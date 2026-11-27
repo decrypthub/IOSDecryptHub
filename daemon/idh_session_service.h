@@ -5,6 +5,7 @@
 @property (nonatomic, copy) NSString *mcpStatus;
 - (void)expire;
 - (NSDictionary *)health;
+- (NSDictionary *)productContract;
 - (NSDictionary *)settingsSnapshot;
 - (NSDictionary *)updateSettings:(NSDictionary *)request;
 - (NSDictionary *)appSettingsForBundle:(NSString *)bundle;

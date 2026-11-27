@@ -41,6 +41,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/build/deb"
 VENDOR_DIR="$SCRIPT_DIR/vendor/dylib"
 VERSION=$(grep '^VERSION' "$SCRIPT_DIR/Makefile" | head -1 | sed 's/.*:= *//')
+MIN_IOS=$(sed -n 's/^PACKAGE_MIN_IOS[[:space:]]*:=[[:space:]]*//p' "$SCRIPT_DIR/Makefile")
+[ "$MIN_IOS" = "15.0" ] || { echo "invalid package minimum OS" >&2; exit 1; }
 PKG_NAME="com.iosdecrypthub"
 
 RED='\033[0;31m'
@@ -84,7 +86,7 @@ compile_loader() {
     done
     info "编译越狱加载器 (archs=$ARCHS)..."
     mkdir -p "$(dirname "$OUT")"
-    $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=14.0 \
+    $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
         -dynamiclib -install_name /usr/lib/IOSDecryptHub/IOSDecryptHubLoader.dylib \
         -ObjC -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" \
         -framework Foundation \
@@ -102,7 +104,7 @@ compile_app() {
     info "编译管理器 App (archs=$ARCHS)..."
     mkdir -p "$(dirname "$OUT")"
     # shellcheck disable=SC2086
-    $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=14.0 \
+    $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
         -ObjC -fobjc-arc -Wall -O2 \
         -I"$SCRIPT_DIR/src" -DDH_PACKAGE_ARCH=\"${3}\" \
         -framework Foundation -framework UIKit -framework UniformTypeIdentifiers -framework CoreGraphics \
@@ -119,7 +121,7 @@ compile_daemon() {
     done
     info "编译 updater daemon (archs=$ARCHS)..."
     mkdir -p "$(dirname "$OUT")"
-    $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=14.0 \
+    $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
         -ObjC -fobjc-arc -Wall -O2 \
         -I"$SCRIPT_DIR/src" -DDH_PACKAGE_ARCH=\"${3}\" \
         -framework Foundation \
@@ -137,8 +139,8 @@ compile_session_daemon() {
         "$SCRIPT_DIR/web/daemon-panel.html" \
         "$SCRIPT_DIR/daemon/panel_html.h" \
         kDHDaemonPanelHTML
-    "$CC" "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=14.0 \
-        -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" -framework Foundation -framework Security -lsqlite3 \
+    "$CC" "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
+        -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" -DDH_VERSION_STR=\"${VERSION}\" -DIDH_MIN_SUPPORTED_IOS=\"${MIN_IOS}\" -framework Foundation -framework Security -lsqlite3 \
         "$SCRIPT_DIR/daemon/idhjd.m" "$SCRIPT_DIR/daemon/idh_session_store.m" \
         "$SCRIPT_DIR/daemon/idh_session_service.m" "$SCRIPT_DIR/daemon/idh_session_http.m" \
         "$SCRIPT_DIR/daemon/idh_device_apps.m" \
@@ -153,7 +155,7 @@ compile_swift_fixture() {
     for ARCH in $ARCHS; do
         local SLICE="${OUT%.dylib}-$ARCH.dylib"
         xcrun swiftc -swift-version 5 -parse-as-library -O -emit-library \
-            -sdk "$SDK" -target "$ARCH-apple-ios15.0" \
+            -sdk "$SDK" -target "$ARCH-apple-ios$MIN_IOS" \
             -module-name IDHSwiftFixtures \
             -Xlinker -install_name -Xlinker @loader_path/IDHSwiftFixtures.dylib \
             "$SCRIPT_DIR/tests/fixtures/IDHSwiftFixtures.swift" -o "$SLICE"
@@ -168,11 +170,11 @@ compile_control_fixtures() {
     mkdir -p "$OUT"
     for ARCH in $ARCHS; do
         local NATIVE="$OUT/native-$ARCH.dylib" ROOT="$OUT/root-$ARCH.dylib"
-        xcrun --sdk iphoneos clang -arch "$ARCH" -isysroot "$SDK" -miphoneos-version-min=14.0 \
+        xcrun --sdk iphoneos clang -arch "$ARCH" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
             -dynamiclib -fobjc-arc -O1 -g -I"$SCRIPT_DIR/src/trace" \
             "$SCRIPT_DIR/tests/fixtures/IDHControlNativeFixtures.mm" -lc++ \
             -Wl,-install_name,@loader_path/IDHControlNativeFixtures.dylib -o "$NATIVE"
-        xcrun --sdk iphoneos clang -arch "$ARCH" -isysroot "$SDK" -miphoneos-version-min=14.0 \
+        xcrun --sdk iphoneos clang -arch "$ARCH" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
             -dynamiclib -fobjc-arc -O1 -g -I"$SCRIPT_DIR/src/trace" -framework Foundation \
             "$SCRIPT_DIR/tests/fixtures/IDHControlFixtures.mm" "$NATIVE" -lc++ \
             -Wl,-install_name,@loader_path/IDHControlFixtures.dylib -o "$ROOT"

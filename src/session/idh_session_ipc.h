@@ -24,6 +24,8 @@ extern NSString *const IDHSessionRemotePath;
 BOOL IDHSessionModeEnabled(void);
 NSString *IDHSessionExecutablePath(pid_t pid);
 NSDictionary *IDHSessionRequest(NSDictionary *request);
+// Strict end-to-end transport budget for startup priming; same protocol/authentication, no fallback.
+NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeoutMs);
 NSDictionary *IDHSessionReadFrame(int fd);
 BOOL IDHSessionWriteFrame(int fd, NSDictionary *response);
 BOOL IDHSessionReadBytes(int fd, void *bytes, size_t length);

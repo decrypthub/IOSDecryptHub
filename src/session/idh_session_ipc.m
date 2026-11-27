@@ -5,6 +5,9 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <math.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -39,17 +42,27 @@ void IDHSessionConfigureSocket(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
+static _Thread_local NSTimeInterval requestDeadline;
+static BOOL waitReady(int fd, short events, NSTimeInterval deadline) {
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        NSTimeInterval remaining=deadline-NSProcessInfo.processInfo.systemUptime;
+        if(remaining<=0)return NO;
+        struct pollfd item={.fd=fd,.events=events};
+        int result=poll(&item,1,(int)ceil(remaining*1000));
+        if(result<0 && errno==EINTR)continue;
+        return result>0 && (item.revents & (events|POLLHUP));
+    } return NO;
+}
 static BOOL transfer(int fd, void *bytes, size_t length, BOOL sending) {
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
-    size_t offset = 0;
-    while (offset < length && NSProcessInfo.processInfo.systemUptime < deadline) {
-        char *buffer = (char *)bytes + offset;
-        ssize_t count = sending ? send(fd, buffer, length - offset, 0) : recv(fd, buffer, length - offset, 0);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return NO;
-        offset += (size_t)count;
-    }
-    return offset == length;
+    NSTimeInterval deadline=requestDeadline>0?requestDeadline:NSProcessInfo.processInfo.systemUptime+2;
+    size_t offset=0;
+    while(offset<length) {
+        if(!waitReady(fd,sending?POLLOUT:POLLIN,deadline))return NO;
+        char *buffer=(char *)bytes+offset;
+        ssize_t count=sending?send(fd,buffer,length-offset,MSG_DONTWAIT):recv(fd,buffer,length-offset,MSG_DONTWAIT);
+        if(count<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
+        if(count<=0)return NO;offset+=(size_t)count;
+    } return YES;
 }
 
 BOOL IDHSessionReadBytes(int fd, void *bytes, size_t length) {
@@ -94,24 +107,31 @@ BOOL IDHSessionWriteFrame(int fd, NSDictionary *response) {
         IDHSessionWriteBytes(fd, json.bytes, json.length);
 }
 
-NSDictionary *IDHSessionRequest(NSDictionary *request) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return nil;
+NSDictionary *IDHSessionRequest(NSDictionary *request) { return IDHSessionRequestWithTimeout(request,2000); }
+NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeoutMs) {
+    if(!timeoutMs || timeoutMs>2000)return nil;
+    NSTimeInterval savedDeadline=requestDeadline;
+    requestDeadline=NSProcessInfo.processInfo.systemUptime+(double)timeoutMs/1000;
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);if(fd<0){requestDeadline=savedDeadline;return nil;}
 #if DH_DEVICE_SESSIONS
-    // 会话批次与确认帧属于 Agent 自身的 IPC，不进入目标的网络记录。
     dh_net_mark_internal_fd(fd);
 #endif
     IDHSessionConfigureSocket(fd);
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    strlcpy(address.sun_path, IDHSessionSocketPath.fileSystemRepresentation, sizeof(address.sun_path));
-    uid_t uid;
-    gid_t gid;
-    NSDictionary *response = nil;
-    if (connect(fd, (void *)&address, sizeof(address)) == 0 && getpeereid(fd, &uid, &gid) == 0 && uid == 0) {
-        NSMutableDictionary *message = [request mutableCopy];
-        message[@"protocol"] = @(IDH_SESSION_PROTOCOL);
-        if (IDHSessionWriteFrame(fd, message)) response = IDHSessionReadFrame(fd);
-    }
-    close(fd);
+    int flags=fcntl(fd,F_GETFL,0);BOOL nonblocking=flags>=0 && fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
+    struct sockaddr_un address={.sun_family=AF_UNIX};
+    strlcpy(address.sun_path,IDHSessionSocketPath.fileSystemRepresentation,sizeof(address.sun_path));
+    NSDictionary *response=nil;
+    @try {
+        int connected=nonblocking?connect(fd,(void *)&address,sizeof(address)):-1;
+        if(connected<0 && (errno==EINPROGRESS || errno==EWOULDBLOCK) && waitReady(fd,POLLOUT,requestDeadline)) {
+            int error=0;socklen_t size=sizeof(error);
+            if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0 && error==0)connected=0;
+        }
+        uid_t uid;gid_t gid;
+        if(connected==0 && getpeereid(fd,&uid,&gid)==0 && uid==0 && NSProcessInfo.processInfo.systemUptime<requestDeadline) {
+            NSMutableDictionary *message=[request mutableCopy];message[@"protocol"]=@(IDH_SESSION_PROTOCOL);
+            if(IDHSessionWriteFrame(fd,message))response=IDHSessionReadFrame(fd);
+        }
+    } @finally {close(fd);requestDeadline=savedDeadline;}
     return response;
 }

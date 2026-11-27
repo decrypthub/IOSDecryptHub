@@ -27,6 +27,7 @@ NSDictionary *DHAppSettingsApplyRuntime(NSDictionary *settings) {
         NSDictionary *capture=DHCaptureApplyRuntimePolicy(checked[@"capture"]);
         if (![capture[@"ok"] boolValue]) return capture;
         dh_noise_import(checked[@"noise"]); dh_spoof_import(checked[@"spoof"]);
+        dh_install_spoof_objc_hooks();
         DHLogStore *store=[DHLogStore shared];
         [store setMaxPerCategory:[checked[@"logging"][@"maxEntries"] unsignedIntegerValue]];
         [store setMaxLogFileBytes:[checked[@"logging"][@"maxFileBytes"] unsignedLongLongValue]];

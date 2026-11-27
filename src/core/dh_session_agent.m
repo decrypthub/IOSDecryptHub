@@ -7,6 +7,8 @@
 #import "mcp_server.h"
 #import "http_server.h"
 #import "dh_capture_schema.h"
+#import "dh_capture.h"
+#import "dh_spoof.h"
 #import "dh_app_settings_schema.h"
 #import "dh_app_settings_runtime.h"
 #import "../session/idh_session_ipc.h"
@@ -31,6 +33,7 @@ static NSString *clippedText(id value, NSUInteger maxChars) {
 }
 
 static void setRecordingEnabled(BOOL enabled) {
+    dh_capture_set_ready(enabled);
     os_unfair_lock_lock(&stateLock);
     if (enabled) {
         if (!pending) {
@@ -47,7 +50,18 @@ static void setRecordingEnabled(BOOL enabled) {
 }
 
 void dh_session_agent_prepare(void) {
-    if (IDHSessionModeEnabled()) setRecordingEnabled(YES);
+    // Prime the authoritative document before installing collectors, without a multi-second constructor wait.
+    setRecordingEnabled(NO);
+    if(!IDHSessionModeEnabled())return;
+    NSDictionary *reply=IDHSessionRequestWithTimeout(@{@"action":@"agent_bootstrap",@"processGeneration":DHProcessGeneration(),@"agentBuild":@DH_VERSION_STR},20);
+    NSDictionary *delivery=reply[@"appSettings"];
+    NSDictionary *settings=DHAppSettingsValidate([delivery isKindOfClass:NSDictionary.class]?delivery[@"settings"]:nil);
+    NSString *revision=[delivery isKindOfClass:NSDictionary.class]?delivery[@"revision"]:nil;
+    if([reply[@"ok"] boolValue] && settings && ([revision isEqual:@"0"] || [[NSUUID alloc] initWithUUIDString:revision])) {
+        NSDictionary *applied=DHAppSettingsApplyRuntime(settings);
+        if([applied[@"ok"] boolValue]) {appSettingsRevision=[revision copy];setRecordingEnabled(YES);return;}
+    }
+    dh_diag_append(DH_DIAG_GENERAL,"WARN","startup settings not ready within bounded bootstrap; capture stays closed until asynchronous confirmation");
 }
 
 void dh_session_record(DHLogEntry *entry, BOOL update) {
@@ -208,20 +222,22 @@ static BOOL announcePresence(void) {
         if (httpPort) presence[@"httpPort"] = @(httpPort);
         presence[@"appSettings"]=DHAppSettingsRuntimeSnapshot();
         presence[@"captureBindings"]=DHDigestRuntimeBindings();
-        if (appSettingsRevision) presence[@"appSettingsRevision"]=appSettingsRevision;
+        if (appSettingsRevision && dh_capture_ready()) presence[@"appSettingsRevision"]=appSettingsRevision;
         NSDictionary *reply=IDHSessionRequest(presence);
         NSDictionary *delivery=[reply[@"appSettings"] isKindOfClass:NSDictionary.class] ? reply[@"appSettings"] : nil;
         NSDictionary *settings=DHAppSettingsValidate(delivery[@"settings"]);
         NSString *revision=[delivery[@"revision"] isKindOfClass:NSString.class] ? delivery[@"revision"] : nil;
         if (settings && ([revision isEqual:@"0"] || [[NSUUID alloc] initWithUUIDString:revision])) {
-            if (![DHAppSettingsRuntimeSnapshot() isEqual:settings]) {
+            if (!appSettingsRevision || ![DHAppSettingsRuntimeSnapshot() isEqual:settings]) {
                 NSDictionary *applied=DHAppSettingsApplyRuntime(settings);
                 if ([applied[@"ok"] boolValue] && [applied[@"settings"] isEqual:settings]) appSettingsRevision=[revision copy];
             } else appSettingsRevision=[revision copy];
         }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
         if (call) performCall(call);
-        return [reply[@"ok"] boolValue];
+        BOOL ready=[reply[@"ok"] boolValue] && settings && [appSettingsRevision isEqual:revision] && [DHAppSettingsRuntimeSnapshot() isEqual:settings];
+        if(ready) dh_install_spoof_objc_hooks(); // Safe retry for frameworks loaded after bootstrap.
+        return ready;
     } @finally {
         dh_in_hook = saved;
     }

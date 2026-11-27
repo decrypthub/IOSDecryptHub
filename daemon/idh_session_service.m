@@ -19,6 +19,7 @@
 #import "idh_app_settings.h"
 #import "../src/core/dh_capture_schema.h"
 #import "../src/core/dh_app_settings_schema.h"
+#import "../src/session/idh_product_contract.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #import <Security/Security.h>
@@ -246,6 +247,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     if (!scopeContains(_scopePath, bundle)) return failure(@"scope_disabled");
     NSString *generation = identifier(message[@"processGeneration"]);
     NSString *build = stringValue(message[@"agentBuild"], 40);
+    if(build && ![build isEqual:@DH_VERSION_STR])return @{@"ok":@NO,@"error":@"component_mismatch",@"expectedVersion":@DH_VERSION_STR,@"observedVersion":build};
     NSNumber *httpPort = integerValue(message[@"httpPort"], 65535);
     if (!generation || !build || pid <= 1 ||
         (message[@"httpPort"] && (!httpPort || [httpPort unsignedIntegerValue] < 1024)))
@@ -392,6 +394,10 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     return result;
 }
 
+- (NSDictionary *)productContract {
+    return IDHMakeProductContract(@DH_VERSION_STR,@IDH_MIN_SUPPORTED_IOS);
+}
+
 - (NSDictionary *)health {
     [self expirePresence];
     NSArray *entries = [_presence.allValues sortedArrayUsingDescriptors:@[
@@ -405,7 +411,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         if (entry[@"httpPort"]) app[@"httpPort"] = entry[@"httpPort"];
         [apps addObject:app];
     }
-    return @{@"ok": @YES, @"service": @"idhjd", @"version": @1, @"apps": apps};
+    return @{@"ok": @YES, @"service": @"idhjd", @"version": @DH_VERSION_STR, @"productContract":[self productContract], @"apps": apps};
 }
 
 // 以 App 为单位直接接收事件批次：按 processGeneration 幂等去重后直接入库，多 App 并发互不抢锁。
@@ -413,6 +419,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     if (!IDHSessionModeEnabled() || !scopeContains(_scopePath, bundle)) return failure(@"scope_or_mode_disabled");
     NSString *generation = identifier(message[@"processGeneration"]);
     NSString *build = stringValue(message[@"agentBuild"], 40);
+    if(build && ![build isEqual:@DH_VERSION_STR])return @{@"ok":@NO,@"error":@"component_mismatch",@"expectedVersion":@DH_VERSION_STR,@"observedVersion":build};
     NSNumber *paused = integerValue(message[@"paused"], 1);
     NSArray *categories = message[@"enabledCategories"];
     if (!generation || !build || !paused || ![categories isKindOfClass:NSArray.class] || categories.count > 9)
@@ -504,6 +511,14 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSString *bundle = bundleForExecutable(executable);
         if (!bundle || [bundle isEqualToString:@"com.iosdecrypthub.manager"]) return failure(@"invalid_agent");
         return [self synchronizeAgent:message bundle:bundle pid:pid];
+    }
+    if ([action isEqualToString:@"agent_bootstrap"]) {
+        if(!IDHSessionModeEnabled())return failure(@"scope_or_mode_disabled");
+        NSString *bundle=bundleForExecutable(executable);
+        if(!bundle || [bundle isEqual:@"com.iosdecrypthub.manager"])return failure(@"invalid_agent");
+        NSDictionary *noted=[self notePresence:message bundle:bundle pid:pid];
+        if(![noted[@"ok"] boolValue])return noted;
+        return @{@"ok":@YES,@"appSettings":[_appSettings deliveryForBundle:bundle] ?: (id)NSNull.null};
     }
     if ([action isEqualToString:@"agent_presence"]) {
         NSString *bundle = bundleForExecutable(executable);

@@ -33,7 +33,10 @@ static BOOL dh_swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     if (!cls) return NO;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return NO;
-    *origOut = method_getImplementation(m);
+    IMP current=method_getImplementation(m);
+    if(current==newImp)return YES;
+    if(*origOut)return NO; // A later/foreign swizzle owns it; never stomp or recurse.
+    *origOut = current;
     method_setImplementation(m, newImp);
     return YES;
 }
@@ -158,5 +161,6 @@ void dh_install_spoof_objc_hooks(void) {
     snprintf(dbg, sizeof(dbg),
              "spoof-objc swizzle(device=%d jb=%d): UIDevice=%d NSProcessInfo=%d ASIdentifierManager=%d canOpenURL=%d",
              dh_spoof_device_on(), dh_spoof_jb_on(), a, b, c, d);
-    dh_diag_append(DH_DIAG_GENERAL, "INFO", dbg);
+    static int last=-1;int state=(a?1:0)|(b?2:0)|(c?4:0)|(d?8:0)|(dh_spoof_device_on()?16:0)|(dh_spoof_jb_on()?32:0);
+    if(last!=state){last=state;dh_diag_append(DH_DIAG_GENERAL,"INFO",dbg);}
 }

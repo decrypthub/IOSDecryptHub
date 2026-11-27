@@ -7,7 +7,8 @@
 #import "../src/core/dh_spoof.h"
 #include "../src/core/dh_capture.h"
 #include <assert.h>
-// Only logging's queue is a fixture. Capture/noise/spoof/schema/runtime are real modules.
+// Logging queue and ObjC installer are fixtures. Capture/noise/spoof configuration/schema/runtime are real modules.
+void dh_install_spoof_objc_hooks(void) {}
 static NSUInteger maxEntries=2000;static unsigned long long maxFileBytes=50ULL*1024*1024;
 @implementation DHLogStore
 + (instancetype)shared {static DHLogStore *store;static dispatch_once_t once;dispatch_once(&once,^{store=[DHLogStore new];});return store;}
@@ -34,5 +35,5 @@ int main(void) {@autoreleasepool {
  NSDictionary *before=DHAppSettingsRuntimeSnapshot();NSMutableDictionary *bad=copy(defaults);bad[@"noise"][@"sys"][@"enabled"]=@1;
  assert(![DHAppSettingsApplyRuntime(bad)[@"ok"] boolValue]);assert([DHAppSettingsRuntimeSnapshot() isEqual:before]);
  assert([DHAppSettingsApplyRuntime(defaults)[@"ok"] boolValue]);assert([DHAppSettingsRuntimeSnapshot() isEqual:defaults]);
- puts("PASS complete runtime roundtrip: real capture/noise/spoof modules, all40 operation mappings, unchanged defaults, invalid input no partial mutation; logging queue is a fixture, not device acceptance");
+ puts("PASS complete runtime roundtrip: real capture/noise/spoof modules, all40 operation mappings, unchanged defaults, invalid input no partial mutation; logging queue and ObjC installer are fixtures, not device acceptance");
  }return 0;}

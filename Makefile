@@ -18,11 +18,31 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 1.28.52
+VERSION := 1.29.0
+# Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
+PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
 .PHONY: test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime
 .PHONY: test-capture-policy
+
+.PHONY: test-startup-policy
+test-startup-policy:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: startup fixtures need macOS Foundation/runtime"; else \
+		mkdir -p build && \
+		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation tests/session_startup_budget_test.m -o build/session_startup_budget_test && \
+		./build/session_startup_budget_test && \
+		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_health.c src/core/dh_spoof.m src/hooks/behavior/hook_spoof_objc.m tests/spoof_runtime_activation_test.m -o build/spoof_runtime_activation_test && \
+		./build/spoof_runtime_activation_test; \
+	fi
+
+.PHONY: test-product-contract
+test-product-contract:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: product contract fixture needs macOS Foundation"; else \
+		mkdir -p build && \
+		xcrun clang -fobjc-arc -Wall -Wextra -Werror -DDH_VERSION_STR=\"$(VERSION)\" -DIDH_MIN_SUPPORTED_IOS=\"$(PACKAGE_MIN_IOS)\" -framework Foundation tests/product_contract_test.m -o build/product_contract_test && \
+		./build/product_contract_test; \
+	fi
 
 .PHONY: test-session-contract
 test-session-contract:
@@ -260,11 +280,11 @@ else ifeq ($(VARIANT),trollstore)
 else ifeq ($(VARIANT),rootless)
     DH_VARIANT_NUM := 2
     ARCH    := arm64
-    MIN_IOS := 14.0
+    MIN_IOS := $(PACKAGE_MIN_IOS)
 else ifeq ($(VARIANT),roothide)
     DH_VARIANT_NUM := 3
     ARCH    := arm64
-    MIN_IOS := 14.0
+    MIN_IOS := $(PACKAGE_MIN_IOS)
 else
     $(error 未知 VARIANT=$(VARIANT); 可选: dev / trollstore / rootless / roothide)
 endif

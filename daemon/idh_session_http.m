@@ -350,7 +350,8 @@ static NSDictionary *rpc(NSDictionary *request, IDHSessionService *service, disp
     if ([method isEqualToString:@"initialize"]) {
         NSString *protocol = [@[@"2024-11-05", @"2025-03-26", @"2025-06-18"] containsObject:parameters[@"protocolVersion"] ?: NSNull.null]
             ? parameters[@"protocolVersion"] : @"2025-03-26";
-        result = @{@"protocolVersion": protocol, @"serverInfo": @{@"name": @"idhjd", @"version": @"1"},
+        NSDictionary *contract=[service productContract];
+        result = @{@"protocolVersion": protocol, @"serverInfo": @{@"name": @"idhjd", @"version":contract[@"productVersion"],@"productContract":contract},
                    @"capabilities": @{@"tools": @{}}};
     } else if ([method isEqualToString:@"ping"]) {
         result = @{};

@@ -14,6 +14,7 @@ static atomic_int g_digest[DH_DIGEST_COUNT];
 static atomic_ullong g_digest_epoch[DH_DIGEST_COUNT];
 static const char *kDigestNames[DH_DIGEST_COUNT] = DH_CAPTURE_DIGEST_NAMES;
 static atomic_int g_applying;
+static atomic_int g_ready = 1;
 static atomic_int g_digest_effective[DH_DIGEST_COUNT];
 static atomic_int g_operation[DH_OPERATION_COUNT], g_operation_effective[DH_OPERATION_COUNT];
 static atomic_ullong g_operation_epoch[DH_OPERATION_COUNT], g_skipped[DH_OPERATION_COUNT][DH_SKIP_COUNT];
@@ -50,12 +51,23 @@ static void set_defaults(void) {
 
 // Process state is ephemeral; idhjd is the only durable App-settings authority.
 void dh_capture_init(void) {
-    pthread_mutex_lock(&g_lock);set_defaults();pthread_mutex_unlock(&g_lock);
+    pthread_mutex_lock(&g_lock);atomic_store(&g_ready,1);set_defaults();pthread_mutex_unlock(&g_lock);
 }
+
+void dh_capture_set_ready(int ready) {
+    ready=ready?1:0;if(atomic_load(&g_ready)==ready)return;
+    pthread_mutex_lock(&g_lock);
+    if(atomic_exchange(&g_ready,ready)!=ready) {
+        for(int i=0;i<DH_DIGEST_COUNT;i++)atomic_fetch_add(&g_digest_epoch[i],1);
+        for(int i=0;i<DH_OPERATION_COUNT;i++)atomic_fetch_add(&g_operation_epoch[i],1);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+int dh_capture_ready(void) {return atomic_load(&g_ready);}
 
 int dh_capture_sub_enabled(dh_cap_sub sub) {
     if (sub < 0 || sub >= DH_CAP_SUB_COUNT) return 1;
-    return !atomic_load(&g_applying) && atomic_load(&g_sub[sub]);
+    return atomic_load(&g_ready) && !atomic_load(&g_applying) && atomic_load(&g_sub[sub]);
 }
 
 void dh_capture_set_sub(dh_cap_sub sub, int on) {
@@ -84,7 +96,7 @@ int dh_capture_digest_configured(dh_cap_digest digest) {
 }
 
 int dh_capture_digest_enabled(dh_cap_digest digest) {
-    return digest >= 0 && digest < DH_DIGEST_COUNT ? atomic_load(&g_digest_effective[digest]) : 0;
+    return digest >= 0 && digest < DH_DIGEST_COUNT ? atomic_load(&g_ready) && atomic_load(&g_digest_effective[digest]) : 0;
 }
 
 unsigned long long dh_capture_digest_epoch(dh_cap_digest digest) {
@@ -117,7 +129,7 @@ void dh_capture_set_cat_paused(int cat, int paused) {
 const char *dh_capture_operation_name(dh_cap_operation op) { return op >= 0 && op < DH_OPERATION_COUNT ? kOperationNames[op] : ""; }
 dh_cap_sub dh_capture_operation_parent(dh_cap_operation op) { return op >= 0 && op < DH_OPERATION_COUNT ? kOperationParents[op] : DH_CAP_SUB_COUNT; }
 int dh_capture_operation_configured(dh_cap_operation op) { return op >= 0 && op < DH_OPERATION_COUNT ? atomic_load(&g_operation[op]) : 0; }
-int dh_capture_operation_enabled(dh_cap_operation op) { return op >= 0 && op < DH_OPERATION_COUNT ? atomic_load(&g_operation_effective[op]) : 0; }
+int dh_capture_operation_enabled(dh_cap_operation op) { return op >= 0 && op < DH_OPERATION_COUNT ? atomic_load(&g_ready) && atomic_load(&g_operation_effective[op]) : 0; }
 unsigned long long dh_capture_operation_epoch(dh_cap_operation op) { return op >= 0 && op < DH_OPERATION_COUNT ? atomic_load(&g_operation_epoch[op]) : 0; }
 void dh_capture_set_operation(dh_cap_operation op, int on) {
     if (op < 0 || op >= DH_OPERATION_COUNT) return;

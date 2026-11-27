@@ -121,6 +121,9 @@ void dh_capture_copy_policy_v2(int groups[DH_CAP_SUB_COUNT], int digests[DH_DIGE
 
 // 安装Hook前初始化进程内状态；不读取旧文件，持久化由idhjd唯一持有。
 void dh_capture_init(void);
+// Session builds stay closed until a validated daemon document is actually applied.
+void dh_capture_set_ready(int ready);
+int dh_capture_ready(void);
 
 // 子类型是否启用捕获(默认全开)。高频路径调用, atomic 无锁。越界返回 1(放行)。
 int  dh_capture_sub_enabled(dh_cap_sub sub);
