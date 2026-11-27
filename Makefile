@@ -35,6 +35,10 @@ test-agent-saturation:
 test-dump-source-fence:
 	@python3 -B tests/dump_source_fence_test.py
 
+.PHONY: test-process-resource-fence
+test-process-resource-fence:
+	@python3 -B tests/process_resource_fence_test.py
+
 .PHONY: test-device-api
 test-device-api:
 	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: device API contract requires macOS Foundation"; else \
