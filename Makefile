@@ -23,6 +23,12 @@ VERSION := 1.29.3
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
+.PHONY: test-capability-contract
+test-capability-contract:
+	@if ! command -v xcrun >/dev/null 2>&1; then echo "SKIP: capability contract requires macOS Foundation"; else \
+		mkdir -p build && xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/capability_result_contract_test.m -o build/capability_result_contract_test && \
+		./build/capability_result_contract_test; fi
+
 .PHONY: test-manager-history
 test-manager-history:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: Manager history fixture needs macOS Foundation"; else python3 -B tests/manager_history_test.py; fi
@@ -267,6 +273,7 @@ SRC     := src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CL
            src/hooks/behavior/hook_network.m \
            src/hooks/behavior/hook_webkit.m \
            src/server/http_server.m \
+           src/core/dh_capability_dispatch.m \
            src/server/mcp_server.m \
            src/trace/qbdi_trace.m \
            src/server/dh_log_json.m \
