@@ -495,7 +495,7 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     NSScanner *scanner = [NSScanner scannerWithString:headers[@"content-length"] ?: @""];
     unsigned long long length = 0;
     if (headers[@"transfer-encoding"] || ![scanner scanUnsignedLongLong:&length] || !scanner.isAtEnd ||
-        !length || length > (settingsRoute ? 4096 : IDH_SESSION_MAX_MESSAGE)) {
+        !length || length > (settingsRoute ? 4096 : IDH_SESSION_MAX_HTTP_REQUEST_BYTES)) {
         sendHTTP(fd, 400, @"Bad Request", nil);
         return;
     }

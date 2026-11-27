@@ -1,11 +1,20 @@
 #import <Foundation/Foundation.h>
 #include <sys/types.h>
 
-#define IDH_SESSION_PROTOCOL 1
+#define IDH_SESSION_PROTOCOL 2
 #define IDH_SESSION_PORT 8088
 #define IDH_SESSION_MAX_BATCH 64
 #define IDH_SESSION_PENDING_CAPACITY (8 * IDH_SESSION_MAX_BATCH)
-#define IDH_SESSION_MAX_MESSAGE (64 * 1024)
+// Protocol2 frame: magic, class, length (three network-order uint32 words).
+// Events remain64KiB; bounded control/results accommodate worst-case escaped diagnostic rings.
+#define IDH_SESSION_FRAME_MAGIC 0x49444832U
+#define IDH_SESSION_FRAME_EVENT 1U
+#define IDH_SESSION_FRAME_CONTROL 2U
+#define IDH_SESSION_MAX_EVENT_BYTES (64 * 1024)
+#define IDH_SESSION_MAX_CONTROL_BYTES (4 * 1024 * 1024)
+#define IDH_SESSION_MAX_TOOL_ARGUMENT_BYTES (32 * 1024)
+#define IDH_SESSION_MAX_TOOL_RESULT_BYTES (IDH_SESSION_MAX_CONTROL_BYTES - 4096)
+#define IDH_SESSION_MAX_HTTP_REQUEST_BYTES (64 * 1024)
 
 extern NSString *const IDHSessionSocketPath;
 extern NSString *const IDHSessionStateDirectory;

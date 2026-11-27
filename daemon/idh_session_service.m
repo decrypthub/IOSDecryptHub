@@ -354,7 +354,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     [forwarded removeObjectForKey:@"bundleId"];
     [forwarded removeObjectForKey:@"processGeneration"];
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:forwarded options:0 error:NULL];
-    if (!encoded || encoded.length > IDH_SESSION_MAX_MESSAGE / 2) return failure(@"too_large");
+    if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_ARGUMENT_BYTES) return failure(@"too_large");
     IDHForward *call = [IDHForward new];
     call.callID = [NSUUID UUID].UUIDString.lowercaseString;
     call.generation = generation;

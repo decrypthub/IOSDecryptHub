@@ -60,22 +60,37 @@ BOOL IDHSessionWriteBytes(int fd, const void *bytes, size_t length) {
     return transfer(fd, (void *)bytes, length, YES);
 }
 
+static uint32_t frameClass(NSDictionary *message) {
+    return [message[@"action"] isEqual:@"agent_sync"] ? IDH_SESSION_FRAME_EVENT : IDH_SESSION_FRAME_CONTROL;
+}
+
+static uint32_t frameBudget(uint32_t kind) {
+    if (kind == IDH_SESSION_FRAME_EVENT) return IDH_SESSION_MAX_EVENT_BYTES;
+    if (kind == IDH_SESSION_FRAME_CONTROL) return IDH_SESSION_MAX_CONTROL_BYTES;
+    return 0;
+}
+
 NSDictionary *IDHSessionReadFrame(int fd) {
-    uint32_t header;
-    if (!IDHSessionReadBytes(fd, &header, sizeof(header))) return nil;
-    uint32_t length = ntohl(header);
-    if (length == 0 || length > IDH_SESSION_MAX_MESSAGE) return nil;
+    uint32_t header[3];
+    if (!IDHSessionReadBytes(fd, header, sizeof(header))) return nil;
+    uint32_t magic = ntohl(header[0]), kind = ntohl(header[1]), length = ntohl(header[2]);
+    uint32_t budget = frameBudget(kind);
+    // Validate before allocating; protocol1 and unknown classes are not accepted.
+    if (magic != IDH_SESSION_FRAME_MAGIC || !budget || !length || length > budget) return nil;
     NSMutableData *json = [NSMutableData dataWithLength:length];
     if (!IDHSessionReadBytes(fd, json.mutableBytes, length)) return nil;
     id value = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
-    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+    if (![value isKindOfClass:NSDictionary.class] || frameClass(value) != kind) return nil;
+    return value;
 }
 
 BOOL IDHSessionWriteFrame(int fd, NSDictionary *response) {
+    if (![response isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:response]) return NO;
     NSData *json = [NSJSONSerialization dataWithJSONObject:response options:0 error:NULL];
-    if (!json.length || json.length > IDH_SESSION_MAX_MESSAGE) return NO;
-    uint32_t header = htonl((uint32_t)json.length);
-    return IDHSessionWriteBytes(fd, &header, sizeof(header)) &&
+    uint32_t kind = frameClass(response);
+    if (!json.length || json.length > frameBudget(kind)) return NO;
+    uint32_t header[3] = {htonl(IDH_SESSION_FRAME_MAGIC), htonl(kind), htonl((uint32_t)json.length)};
+    return IDHSessionWriteBytes(fd, header, sizeof(header)) &&
         IDHSessionWriteBytes(fd, json.bytes, json.length);
 }
 

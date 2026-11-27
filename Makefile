@@ -24,6 +24,17 @@ TARGET  := decrypt_helper.dylib
 .PHONY: test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime
 .PHONY: test-capture-policy
 
+.PHONY: test-session-contract
+test-session-contract:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: session contract fixtures need macOS Foundation"; else \
+		mkdir -p build && \
+		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/mcp_result_contract_test.m -o build/mcp_result_contract_test && \
+		./build/mcp_result_contract_test && \
+		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation src/session/idh_session_ipc.m tests/session_frame_contract_test.m -o build/session_frame_contract_test && \
+		./build/session_frame_contract_test; \
+	fi
+
+
 # Self-owned digest vectors; no devices or running App processes are touched.
 test-capture-policy:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture runtime fixture needs macOS CommonCrypto"; else \

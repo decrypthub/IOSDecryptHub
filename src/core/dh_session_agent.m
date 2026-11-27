@@ -135,7 +135,7 @@ static BOOL syncAgent(void) {
 
         while (length > 1) {
             NSData *probe = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
-            if (probe.length && probe.length <= IDH_SESSION_MAX_MESSAGE - 4096) break;
+            if (probe.length && probe.length <= IDH_SESSION_MAX_EVENT_BYTES - 4096) break;
             length /= 2;
             request[@"events"] = [batch subarrayWithRange:NSMakeRange(0, length)];
         }
@@ -190,8 +190,8 @@ static void performCall(NSDictionary *call) {
     else if (!IDHMCPToolResultIsValid(result))
         result = IDHMCPToolError(@"invalid_tool_result", nil);
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
-    if (!encoded || encoded.length > IDH_SESSION_MAX_MESSAGE / 2)
-        result = IDHMCPToolError(@"too_large", nil);
+    if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_RESULT_BYTES)
+        result = IDHMCPToolError(@"too_large", @{@"limitBytes":@(IDH_SESSION_MAX_TOOL_RESULT_BYTES), @"actualBytes":@(encoded.length)});
     IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
                         @"id": call[@"id"] ?: @"", @"result": result});
 }
