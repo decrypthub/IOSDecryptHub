@@ -76,6 +76,11 @@ int main(void){@autoreleasepool{
  NSDictionary *denied=[service localDeviceRequest:request(@"get_session_settings",@{}) executable:@"/other/App" queue:queue];CHECK([denied[@"error"][@"code"] isEqual:@"manager_required"]);
  CHECK([http(service,queue,@"GET",@"/api/mcp",nil)[@"status"] intValue]==404);CHECK([http(service,queue,@"GET",@"/",nil)[@"status"] intValue]==404);
  CHECK([http(service,queue,@"POST",@"/api/device",@{@"jsonrpc":@"2.0",@"id":@1,@"method":@"tools/list"})[@"status"] intValue]==400);
+ for(NSDictionary *op in IDHDeviceOperations()){
+  NSDictionary *bad=http(service,queue,@"POST",@"/api/device",request(op[@"name"],@{@"__unknown":@1}));
+  CHECK([bad[@"status"] intValue]==200 && [bad[@"body"][@"error"][@"code"] isEqual:@"invalid_arguments"]);
+ }
+ CHECK(controlCalls==0);
  NSDictionary *settings=local[@"data"];NSDictionary *write=request(@"set_session_settings",@{@"revision":settings[@"revision"],@"deviceSession":@{@"maxRecords":@1999}});
  CHECK([[service localDeviceRequest:write executable:manager queue:queue][@"ok"] boolValue]);remote=http(service,queue,@"POST",@"/api/device",request(@"get_session_settings",@{}));CHECK([remote[@"body"][@"data"][@"deviceSession"][@"maxRecords"] isEqual:@1999]);
  CHECK([http(service,queue,@"POST",@"/api/device",write)[@"body"][@"error"][@"code"] isEqual:@"revision_conflict"]);

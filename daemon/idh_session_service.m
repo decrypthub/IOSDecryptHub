@@ -423,10 +423,18 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSMutableDictionary *source=[identity mutableCopy];[source removeObjectForKey:@"ok"];source[@"scope"]=@"process";source[@"available"]=@YES;
         return IDHDeviceResponse(requestId,IDHCapabilitySuccess(@{@"operations":operations,@"source":source}));
     }
-    __block NSDictionary *value;dispatch_sync(queue, ^{value=[self read:operation arguments:arguments];});
-    NSDictionary *result=[value[@"error"] isEqual:@"unknown_tool"]?
-        [self forwardTool:operation arguments:arguments queue:queue]:IDHDomainFromBusinessResult(value);
-    return IDHDeviceResponse(requestId,result);
+    NSDictionary *definition=nil;
+    for(NSDictionary *candidate in IDHDeviceOperations())if([candidate[@"name"] isEqual:operation]){definition=candidate;break;}
+    if(definition){
+        NSDictionary *error=IDHCapabilityArgumentError(arguments,definition[@"inputSchema"]);
+        if(error)return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_arguments",error));
+        __block NSDictionary *result;
+        dispatch_sync(queue, ^{result=IDHCapabilityExecuteSafely(operation, ^{
+            return IDHDomainFromBusinessResult([self read:operation arguments:arguments]);
+        });});
+        return IDHDeviceResponse(requestId,result);
+    }
+    return IDHDeviceResponse(requestId,[self forwardTool:operation arguments:arguments queue:queue]);
 }
 - (NSDictionary *)localDeviceRequest:(id)request executable:(NSString *)executable queue:(dispatch_queue_t)queue {
     if(![_managerExecutable isEqualToString:executable])
