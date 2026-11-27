@@ -119,6 +119,8 @@ static inline BOOL DHCategoryIsCryptoGroup(NSInteger category) {
 // 事件管线健康指标: pending(已派发未处理条数)、dropped(因积压丢弃条数)、
 // droppedByCategory(按分类丢弃明细)、rss(宿主进程常驻内存字节)、soft/hardLimit、
 // journalBytes(结构化日志大小)、restoredEvents(本次启动回载的事件数)。
+// persistence: 实际/首选目录、fallback 原因、三种文件各自的当前失败与历史
+// NSError/直接捕获的 POSIX 错误；成功重试不清除进程级 sticky 健康告警。
 // 用于验证「长时间运行不积累」并让上层看到背压发生在什么时候。
 - (NSDictionary<NSString *, id> *)pipelineStats;
 

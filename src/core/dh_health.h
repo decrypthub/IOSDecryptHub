@@ -49,6 +49,9 @@ extern __thread int dh_in_hook;
 // ---- 上报失效 ----
 void dh_health_hook_fail(int board, const char *sym);  // 某符号没挂上, 归到 board 板块诊断
 void dh_health_persist_fail(int err);           // 日志落盘失败 (errno)
+// Sticky, like the original entry point; identifies the failed persistence
+// surface/phase without guessing errno after unrelated Foundation calls.
+void dh_health_persist_fail_at(const char *surface, const char *stage, int err);
 void dh_health_http_fail(const char *reason);   // HTTP 服务起不来
 void dh_health_http_ok(void);                   // HTTP 服务成功启动, 清除失败态
 void dh_health_note_localonly(void);            // 只拿到 127.0.0.1, 仅本地可访问 (info, 非错误)

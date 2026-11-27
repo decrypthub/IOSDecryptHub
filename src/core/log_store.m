@@ -17,6 +17,10 @@
 #import <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#import <CommonCrypto/CommonDigest.h>
 
 @implementation DHLogEntry
 @end
@@ -46,6 +50,10 @@
     NSMutableData                *_journalBuf;
     NSMutableDictionary<NSNumber *, NSNumber *> *_clearMarks;  // 分类清除标记: 回载时丢弃旧于标记的事件
     BOOL                          _flushScheduled;   // 仅 _queue 内访问
+    NSString                     *_persistenceDirectory, *_preferredDirectory, *_pathSource, *_selectionReason;
+    NSDictionary                 *_preferredFailures, *_fallbackFailures;
+    NSMutableDictionary          *_persistenceSurfaces; // mutations confined to _queue after init
+    BOOL                          _historyPresent;
 }
 @end
 
@@ -69,6 +77,116 @@ static const NSUInteger   kJournalRestoreMaxEvents = 1000;
 static const NSUInteger   kJournalMaxDetailBytes  = 8 * 1024;
 static const NSUInteger   kJournalMaxStackBytes   = 16 * 1024;
 static char               kLogQueueKey;
+
+static NSArray<NSString *> *dh_persist_names(void) {
+    return @[@"log", @"journal", @"clearMarks"];
+}
+
+static NSString *dh_persist_path(NSString *directory, NSString *surface) {
+    if (!directory.length || !directory.isAbsolutePath) return @""; // Never turn failed discovery into a cwd-relative write.
+    NSString *name = [surface isEqual:@"log"] ? @"decrypt_helper.log"
+                   : [surface isEqual:@"journal"] ? @"decrypt_helper.journal" : @".dh_clear_marks.plist";
+    return [directory stringByAppendingPathComponent:name];
+}
+
+static NSError *dh_persist_posix(int code, NSString *path) {
+    return [NSError errorWithDomain:NSPOSIXErrorDomain code:code
+                          userInfo:@{NSFilePathErrorKey:path ?: @""}];
+}
+
+static NSDictionary *dh_persist_error(NSString *stage, NSString *path, NSError *error) {
+    if (!error) error = [NSError errorWithDomain:@"DHLogStoreError" code:-1
+                                      userInfo:@{NSLocalizedDescriptionKey:@"I/O failed without an NSError"}];
+    NSError *underlying = error;
+    int posix = 0;
+    for (int i = 0; underlying && i < 8; i++) {
+        if ([underlying.domain isEqual:NSPOSIXErrorDomain]) { posix = (int)underlying.code; break; }
+        id next = underlying.userInfo[NSUnderlyingErrorKey];
+        underlying = [next isKindOfClass:NSError.class] ? next : nil;
+    }
+    return @{@"stage":stage, @"path":path ?: @"", @"domain":error.domain,
+             @"code":@(error.code), @"posixCode":@(posix), @"description":error.localizedDescription ?: @""};
+}
+
+// Invalid identifiers use a deterministic, collision-resistant single component.
+// Valid bundle identifiers keep their familiar spelling; no path separators escape IDH/.
+static NSString *dh_persist_bundle_component(void) {
+    NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+    if (!bundle.length) bundle = [@"process-" stringByAppendingString:NSProcessInfo.processInfo.processName ?: @"unknown"];
+    NSCharacterSet *safe = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"];
+    if (bundle.length <= 180 && ![bundle isEqual:@"."] && ![bundle isEqual:@".."] &&
+        [bundle rangeOfCharacterFromSet:safe.invertedSet].location == NSNotFound) return bundle;
+    NSData *data = [bundle dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *name = [NSMutableString stringWithString:@"bundle-"];
+    for (NSUInteger i = 0; i < sizeof(digest); i++) [name appendFormat:@"%02x", digest[i]];
+    return name;
+}
+
+// Even unreadable/unknown historical objects block fallback. Do not substitute an
+// empty directory for records we cannot safely inspect; include rotated segments.
+static BOOL dh_persist_has_history(NSString *directory) {
+    if (!directory.length) return NO;
+    for (NSString *surface in dh_persist_names()) {
+        int segments = [surface isEqual:@"log"] ? kMaxRotatedBackups : [surface isEqual:@"journal"] ? kJournalRotatedBackups : 0;
+        NSString *base = dh_persist_path(directory, surface);
+        for (int i = 0; i <= segments; i++) {
+            NSString *path = i ? [base stringByAppendingFormat:@".%d", i] : base;
+            struct stat st;
+            if (lstat(path.fileSystemRepresentation, &st) == 0) {
+                if (!S_ISREG(st.st_mode) || st.st_size > 0) return YES;
+            } else {
+                int code = errno; // capture before any Foundation operation
+                if (code != ENOENT && code != ENOTDIR) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+// Probe using this process, not access()/ownership guesses or root test-w.
+// Open the real three names without truncation, and test atomic directory writes
+// (clear marks and rotation require a writable directory, not just existing fds).
+static NSDictionary *dh_persist_probe(NSString *directory) {
+    NSMutableDictionary *failures = [NSMutableDictionary dictionary];
+    NSError *error = nil;
+    if (!directory.length || ![directory isAbsolutePath] ||
+        ![NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&error]) {
+        if (!error) error = dh_persist_posix(EINVAL, directory);
+        for (NSString *surface in dh_persist_names())
+            failures[surface] = dh_persist_error(@"directory.create", dh_persist_path(directory, surface), error);
+        return failures;
+    }
+    for (NSString *surface in dh_persist_names()) {
+        NSString *path = dh_persist_path(directory, surface);
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600);
+        if (fd < 0) {
+            int code = errno;
+            failures[surface] = dh_persist_error(@"file.open", path, dh_persist_posix(code, path));
+            continue;
+        }
+        struct stat st;
+        int result = fstat(fd, &st), code = result ? errno : 0;
+        if (result || !S_ISREG(st.st_mode))
+            failures[surface] = dh_persist_error(@"file.type", path, dh_persist_posix(result ? code : EINVAL, path));
+        if (close(fd) != 0 && !failures[surface]) {
+            code = errno;
+            failures[surface] = dh_persist_error(@"file.close", path, dh_persist_posix(code, path));
+        }
+    }
+    NSString *probe = [directory stringByAppendingPathComponent:[@".idh-write-probe-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    error = nil;
+    BOOL wrote = [[NSData dataWithBytes:"IDH" length:3] writeToFile:probe options:NSDataWritingAtomic error:&error];
+    if (!wrote) {
+        for (NSString *surface in dh_persist_names()) if (!failures[surface])
+            failures[surface] = dh_persist_error(@"directory.atomic-write", probe, error);
+    } else if (![NSFileManager.defaultManager removeItemAtPath:probe error:&error]) {
+        for (NSString *surface in dh_persist_names()) if (!failures[surface])
+            failures[surface] = dh_persist_error(@"directory.probe-remove", probe, error);
+    }
+    return failures;
+}
 
 // ---- 结构化事件日志 (JSONL) 的序列化/反序列化 ----
 // 只记录非噪点事件; blob 与长文本有上限, 保证单行有界、回载快。完整文本仍在 decrypt_helper.log。
@@ -185,15 +303,13 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         dispatch_queue_set_specific(_queue, &kLogQueueKey, &kLogQueueKey, NULL);
         _seqCounter = 0;
         memset(_categoryCounts, 0, sizeof(_categoryCounts));
-        // 测试/调试可用 DH_LOG_DIR 覆盖沙箱 Documents; 生产默认 Documents。
-        const char *envDir = getenv("DH_LOG_DIR");
-        NSString *baseDir = (envDir && envDir[0]) ? [NSString stringWithUTF8String:envDir]
-                                                  : [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        if (baseDir.length == 0) baseDir = NSTemporaryDirectory();
-        [[NSFileManager defaultManager] createDirectoryAtPath:baseDir withIntermediateDirectories:YES attributes:nil error:nil];
-        _filePath    = [baseDir stringByAppendingPathComponent:@"decrypt_helper.log"];
-        _journalPath = [baseDir stringByAppendingPathComponent:@"decrypt_helper.journal"];
-        _clearMarksPath = [baseDir stringByAppendingPathComponent:@".dh_clear_marks.plist"];
+        _persistenceSurfaces = [NSMutableDictionary dictionary];
+        for (NSString *surface in dh_persist_names())
+            _persistenceSurfaces[surface] = [@{@"currentFailed":@NO, @"everFailed":@NO, @"failureCount":@0,
+                                              @"failedBatches":@0, @"discardedBufferBytes":@0} mutableCopy];
+        // Suppress self-observation during actual path probes, as during flush.
+        int saved = dh_in_hook; dh_in_hook = 1;
+        @try { [self _selectPersistenceDirectory]; } @finally { dh_in_hook = saved; }
         _maxPerCategory  = kDefaultMaxPerCategory;
         _maxLogFileBytes = kDefaultMaxLogFileBytes;
         _journalMaxBytes = kDefaultJournalMaxBytes;
@@ -216,30 +332,144 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 
 - (NSString *)logFilePath { return _filePath; }
 
+- (void)_recordPersistenceFailure:(NSString *)surface detail:(NSDictionary *)detail {
+    NSMutableDictionary *state = _persistenceSurfaces[surface];
+    NSDictionary *previous = state[@"lastFailure"];
+    BOOL changed = ![state[@"currentFailed"] boolValue] ||
+        ![previous[@"stage"] isEqual:detail[@"stage"]] || ![previous[@"domain"] isEqual:detail[@"domain"]] ||
+        ![previous[@"code"] isEqual:detail[@"code"]] || ![previous[@"path"] isEqual:detail[@"path"]];
+    state[@"currentFailed"] = @YES; state[@"everFailed"] = @YES;
+    state[@"failureCount"] = @([state[@"failureCount"] unsignedLongLongValue] + 1);
+    state[@"lastFailure"] = detail;
+    if (changed) {
+        dh_health_persist_fail_at(surface.UTF8String, [detail[@"stage"] UTF8String], [detail[@"posixCode"] intValue]);
+        dh_diag_append(DH_DIAG_GENERAL, "ERR", [[NSString stringWithFormat:@"persistence %@: %@", surface, detail] UTF8String]);
+    }
+}
+
+- (void)_persistenceSucceeded:(NSString *)surface {
+    // Current state may recover. Historical health and lastFailure remain sticky.
+    _persistenceSurfaces[surface][@"currentFailed"] = @NO;
+}
+
+- (void)_discardPersistenceBuffer:(NSMutableData *)buffer surface:(NSString *)surface {
+    // A failed/partial write is not a complete retained batch. Bound memory,
+    // count the discarded buffer honestly, and never call it persisted bytes.
+    NSMutableDictionary *state = _persistenceSurfaces[surface];
+    state[@"failedBatches"] = @([state[@"failedBatches"] unsignedLongLongValue] + 1);
+    state[@"discardedBufferBytes"] = @([state[@"discardedBufferBytes"] unsignedLongLongValue] + buffer.length);
+    [buffer setLength:0];
+}
+
+- (void)_selectPersistenceDirectory {
+    const char *envDir = getenv("DH_LOG_DIR");
+    BOOL explicit = envDir && envDir[0];
+    _preferredDirectory = (explicit ? [NSString stringWithUTF8String:envDir]
+        : [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]) ?: @"";
+    NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *fallback = support.length ? [[support stringByAppendingPathComponent:@"IDH"] stringByAppendingPathComponent:dh_persist_bundle_component()] : @"";
+    _historyPresent = dh_persist_has_history(_preferredDirectory);
+    _persistenceDirectory = _preferredDirectory;
+    _pathSource = explicit ? @"environment" : @"documents";
+    _selectionReason = explicit ? @"explicit-DH_LOG_DIR" : @"preferred-directory";
+    _preferredFailures = @{}; _fallbackFailures = @{};
+    NSDictionary *selectedFailures;
+    // Do not abandon fallback history on a later launch merely because an empty
+    // Documents became writable. No history migration or merging is attempted.
+    if (!explicit && !_historyPresent && dh_persist_has_history(fallback)) {
+        _persistenceDirectory = fallback; _pathSource = @"application-support";
+        _selectionReason = @"existing-fallback-history";
+        selectedFailures = _fallbackFailures = dh_persist_probe(fallback);
+    } else {
+        selectedFailures = _preferredFailures = dh_persist_probe(_preferredDirectory);
+        if (!explicit && selectedFailures.count && !_historyPresent) {
+            _fallbackFailures = dh_persist_probe(fallback);
+            if (!_fallbackFailures.count) {
+                _persistenceDirectory = fallback; _pathSource = @"application-support";
+                _selectionReason = @"preferred-unwritable-without-history";
+                selectedFailures = @{};
+            }
+        }
+    }
+    _filePath = dh_persist_path(_persistenceDirectory, @"log");
+    _journalPath = dh_persist_path(_persistenceDirectory, @"journal");
+    _clearMarksPath = dh_persist_path(_persistenceDirectory, @"clearMarks");
+    if (_preferredFailures.count) {
+        NSString *message = [NSString stringWithFormat:@"persistence preferred directory rejected: %@; selected=%@ reason=%@; %@",
+                             _preferredDirectory, _persistenceDirectory, _selectionReason, _preferredFailures];
+        dh_diag_append(DH_DIAG_GENERAL, "WARN", message.UTF8String);
+    }
+    for (NSString *surface in selectedFailures)
+        [self _recordPersistenceFailure:surface detail:selectedFailures[surface]];
+}
+
+- (NSDictionary *)_persistenceStatsLocked {
+    NSMutableDictionary *surfaces = [NSMutableDictionary dictionary];
+    BOOL failed = NO;
+    for (NSString *surface in dh_persist_names()) {
+        NSMutableDictionary *state = [_persistenceSurfaces[surface] mutableCopy];
+        state[@"path"] = dh_persist_path(_persistenceDirectory, surface);
+        surfaces[surface] = state;
+        failed |= [state[@"currentFailed"] boolValue];
+    }
+    return @{@"directory":_persistenceDirectory, @"preferredDirectory":_preferredDirectory,
+             @"source":_pathSource, @"selectionReason":_selectionReason,
+             @"fallbackUsed":@([_pathSource isEqual:@"application-support"]), @"historyPresent":@(_historyPresent),
+             @"preferredFailures":_preferredFailures, @"fallbackFailures":_fallbackFailures,
+             @"currentFailed":@(failed), @"surfaces":surfaces,
+             @"bufferedLogBytes":@(_writeBuf.length), @"bufferedJournalBytes":@(_journalBuf.length)};
+}
+
 // 第 i(1..3) 个滚动备份段路径; 0 = 当前段。
-- (NSString *)_segPath:(int)i { return i == 0 ? _filePath : [_filePath stringByAppendingFormat:@".%d", i]; }
+- (NSString *)_segPath:(int)i { return i == 0 || !_filePath.length ? _filePath : [_filePath stringByAppendingFormat:@".%d", i]; }
 
 // ===== 结构化事件日志 (JSONL) 与回载 =====
 
 - (NSString *)journalFilePath { return _journalPath; }
 
 - (NSString *)_journalSegPath:(int)i {
-    return i == 0 ? _journalPath : [_journalPath stringByAppendingFormat:@".%d", i];
+    return i == 0 || !_journalPath.length ? _journalPath : [_journalPath stringByAppendingFormat:@".%d", i];
 }
 
 - (void)_loadClearMarks {
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:_clearMarksPath];
+    NSError *error = nil;
+    NSData *data = [NSData dataWithContentsOfFile:_clearMarksPath options:0 error:&error];
+    if (!data) {
+        if (error.code != NSFileReadNoSuchFileError || ![error.domain isEqual:NSCocoaErrorDomain])
+            [self _recordPersistenceFailure:@"clearMarks" detail:dh_persist_error(@"marks.read", _clearMarksPath, error)];
+        return;
+    }
+    if (!data.length) return; // Newly created neutral probe file.
+    NSDictionary *d = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:&error];
+    if (!d) {
+        [self _recordPersistenceFailure:@"clearMarks" detail:dh_persist_error(@"marks.decode", _clearMarksPath, error)];
+        return;
+    }
     if (![d isKindOfClass:[NSDictionary class]]) return;
     for (id k in d) {
-        if ([k isKindOfClass:[NSNumber class]] && [d[k] isKindOfClass:[NSNumber class]])
-            _clearMarks[k] = d[k];
+        if (![d[k] isKindOfClass:NSNumber.class]) continue;
+        NSNumber *category = [k isKindOfClass:NSNumber.class] ? k : nil;
+        if ([k isKindOfClass:NSString.class] && [k length] &&
+            [k rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound)
+            category = @([k integerValue]);
+        if (category && category.integerValue >= 0 && category.integerValue <= DHCategoryOther)
+            _clearMarks[category] = d[k];
     }
 }
 
 - (void)_saveClearMarksLocked {
     int saved = dh_in_hook; dh_in_hook = 1;
-    [_clearMarks writeToFile:_clearMarksPath atomically:YES];
-    dh_in_hook = saved;
+    @try {
+        // Property-list dictionaries require string keys; in-memory category keys
+        // remain NSNumber so filtering/clear logic is unchanged.
+        NSMutableDictionary *disk = [NSMutableDictionary dictionary];
+        for (NSNumber *category in _clearMarks) disk[category.stringValue] = _clearMarks[category];
+        NSError *error = nil;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:disk format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
+        if (!data || ![data writeToFile:_clearMarksPath options:NSDataWritingAtomic error:&error])
+            [self _recordPersistenceFailure:@"clearMarks" detail:dh_persist_error(data ? @"marks.write" : @"marks.encode", _clearMarksPath, error)];
+        else [self _persistenceSucceeded:@"clearMarks"];
+    } @finally { dh_in_hook = saved; }
 }
 
 - (uint64_t)_clearMarkForCategory:(NSInteger)c {
@@ -249,13 +479,18 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 
 // 只读文件尾部, 且丢弃可能被截断的第一行; 回载成本与文件大小无关。
 - (NSData *)_readTailOfFile:(NSString *)path maxBytes:(NSUInteger)maxBytes {
-    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
-    if (!fh) return nil;
+    NSError *error = nil;
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingFromURL:[NSURL fileURLWithPath:path] error:&error];
+    if (!fh) {
+        [self _recordPersistenceFailure:@"journal" detail:dh_persist_error(@"journal.read-open", path, error)];
+        return nil;
+    }
     unsigned long long size = [fh seekToEndOfFile];
     unsigned long long start = size > maxBytes ? size - maxBytes : 0;
     [fh seekToFileOffset:start];
-    NSData *data = [fh readDataToEndOfFile];
-    [fh closeFile];
+    NSData *data = [fh readDataToEndOfFileAndReturnError:&error];
+    if (!data) [self _recordPersistenceFailure:@"journal" detail:dh_persist_error(@"journal.read", path, error)];
+    [self _closePersistenceHandle:fh surface:@"journal" path:path];
     if (start > 0 && data.length) {
         const uint8_t *b = data.bytes;
         NSUInteger n = data.length, i = 0;
@@ -347,27 +582,17 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 }
 
 - (void)_journalOpenLocked {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:_journalPath]) {
-        [fm createFileAtPath:_journalPath contents:nil attributes:nil];
-        atomic_store_explicit(&_journalBytes, 0, memory_order_relaxed);
-    } else {
-        NSDictionary *a = [fm attributesOfItemAtPath:_journalPath error:nil];
-        atomic_store_explicit(&_journalBytes,
-                              a ? [(NSNumber *)a[NSFileSize] unsignedLongLongValue] : 0,
-                              memory_order_relaxed);
-    }
-    _journalFH = [NSFileHandle fileHandleForWritingAtPath:_journalPath];
-    [_journalFH seekToEndOfFile];
+    unsigned long long bytes = 0;
+    _journalFH = [self _openAppendPath:_journalPath surface:@"journal" bytes:&bytes];
+    if (_journalFH) atomic_store_explicit(&_journalBytes, bytes, memory_order_relaxed);
 }
 
 - (void)_journalRotateLocked {
-    [_journalFH closeFile]; _journalFH = nil;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtPath:[self _journalSegPath:kJournalRotatedBackups] error:nil];
+    [self _closePersistenceHandle:_journalFH surface:@"journal" path:_journalPath]; _journalFH = nil;
+    if (![self _removePersistencePath:[self _journalSegPath:kJournalRotatedBackups] surface:@"journal" stage:@"rotate.remove"]) return;
     for (int i = kJournalRotatedBackups - 1; i >= 0; i--) {
         NSString *from = [self _journalSegPath:i], *to = [self _journalSegPath:i + 1];
-        if ([fm fileExistsAtPath:from]) [fm moveItemAtPath:from toPath:to error:nil];
+        if (![self _movePersistencePath:from to:to surface:@"journal"]) return;
     }
     atomic_store_explicit(&_journalBytes, 0, memory_order_relaxed);
 }
@@ -376,13 +601,13 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 - (void)_journalFlushLocked {
     if (_journalBuf.length == 0) return;
     if (!_journalFH) [self _journalOpenLocked];
-    if (!_journalFH) { [_journalBuf setLength:0]; return; }
-    @try {
-        NSUInteger n = _journalBuf.length;
-        [_journalFH writeData:_journalBuf];
+    if (!_journalFH) { [self _discardPersistenceBuffer:_journalBuf surface:@"journal"]; return; }
+    NSUInteger n = _journalBuf.length;
+    if ([self _writePersistenceBuffer:_journalBuf handle:_journalFH surface:@"journal" path:_journalPath]) {
         atomic_fetch_add_explicit(&_journalBytes, n, memory_order_relaxed);
-    } @catch (__unused NSException *ex) {
-        [_journalFH closeFile]; _journalFH = nil;
+    } else {
+        [self _closePersistenceHandle:_journalFH surface:@"journal" path:_journalPath]; _journalFH = nil;
+        [self _discardPersistenceBuffer:_journalBuf surface:@"journal"];
     }
     [_journalBuf setLength:0];
     if (atomic_load_explicit(&_journalBytes, memory_order_relaxed) >= _journalMaxBytes)
@@ -428,6 +653,9 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 }
 
 - (NSDictionary<NSString *, id> *)pipelineStats {
+    __block NSDictionary *persistence;
+    if (dispatch_get_specific(&kLogQueueKey) == &kLogQueueKey) persistence = [self _persistenceStatsLocked];
+    else dispatch_sync(_queue, ^{ persistence = [self _persistenceStatsLocked]; });
     NSMutableDictionary *byCat = [NSMutableDictionary dictionary];
     for (NSInteger c = 0; c <= DHCategoryOther; c++) {
         uint64_t n = atomic_load_explicit(&_droppedByCategory[c], memory_order_relaxed);
@@ -448,6 +676,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         @"restoredEvents":    @(atomic_load_explicit(&_restoredEvents, memory_order_relaxed)),
         @"softLimit":         @(kSoftPendingLimit),
         @"hardLimit":         @(kHardPendingLimit),
+        @"persistence":       persistence,
     };
 }
 
@@ -672,27 +901,89 @@ static NSMutableString *dh_entry_block(DHLogEntry *e) {
 }
 
 // 建立/恢复常开 append 句柄 (须在 _queue 内 + dh_in_hook 已置位)。文件不存在则创建。
-- (void)_openLogHandleLocked {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:_filePath]) {
-        [fm createFileAtPath:_filePath contents:nil attributes:nil];
-        _logBytes = 0;
-    } else {
-        NSDictionary *a = [fm attributesOfItemAtPath:_filePath error:nil];
-        _logBytes = a ? [(NSNumber *)a[NSFileSize] unsignedLongLongValue] : 0;
+- (NSFileHandle *)_openAppendPath:(NSString *)path surface:(NSString *)surface bytes:(unsigned long long *)bytes {
+    int fd = path.length ? open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK, 0600) : -1;
+    if (fd < 0) {
+        int code = path.length ? errno : EINVAL;
+        [self _recordPersistenceFailure:surface detail:dh_persist_error(@"file.open", path, dh_persist_posix(code, path))];
+        return nil;
     }
-    _logFH = [NSFileHandle fileHandleForWritingAtPath:_filePath];
-    [_logFH seekToEndOfFile];
+    struct stat st;
+    int result = fstat(fd, &st), code = result ? errno : 0;
+    if (result || !S_ISREG(st.st_mode)) {
+        close(fd);
+        [self _recordPersistenceFailure:surface detail:dh_persist_error(@"file.type", path, dh_persist_posix(result ? code : EINVAL, path))];
+        return nil;
+    }
+    *bytes = (unsigned long long)st.st_size;
+    return [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+}
+
+static NSError *dh_persist_exception(NSException *exception) {
+    id error = exception.userInfo[NSUnderlyingErrorKey];
+    if ([error isKindOfClass:NSError.class]) return error;
+    return [NSError errorWithDomain:@"DHLogStoreException" code:-1
+                          userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: exception.name}];
+}
+
+- (BOOL)_writePersistenceBuffer:(NSData *)buffer handle:(NSFileHandle *)handle surface:(NSString *)surface path:(NSString *)path {
+    NSError *error = nil;
+    @try {
+        if ([handle writeData:buffer error:&error]) { [self _persistenceSucceeded:surface]; return YES; }
+    } @catch (NSException *exception) { error = dh_persist_exception(exception); }
+    [self _recordPersistenceFailure:surface detail:dh_persist_error(@"file.write", path, error)];
+    return NO;
+}
+
+- (void)_closePersistenceHandle:(NSFileHandle *)handle surface:(NSString *)surface path:(NSString *)path {
+    if (!handle) return;
+    NSError *error = nil;
+    @try { if ([handle closeAndReturnError:&error]) return; }
+    @catch (NSException *exception) { error = dh_persist_exception(exception); }
+    // Preserve the originating write error; close is only the cleanup phase then.
+    if (![_persistenceSurfaces[surface][@"currentFailed"] boolValue])
+        [self _recordPersistenceFailure:surface detail:dh_persist_error(@"file.close", path, error)];
+}
+
+- (BOOL)_removePersistencePath:(NSString *)path surface:(NSString *)surface stage:(NSString *)stage {
+    if (!path.length) {
+        [self _recordPersistenceFailure:surface detail:dh_persist_error(stage, path, dh_persist_posix(EINVAL, path))];
+        return NO;
+    }
+    NSError *error = nil;
+    if ([NSFileManager.defaultManager removeItemAtPath:path error:&error]) return YES;
+    NSDictionary *detail = dh_persist_error(stage, path, error);
+    if ([detail[@"posixCode"] intValue] == ENOENT ||
+        ([error.domain isEqual:NSCocoaErrorDomain] && error.code == NSFileNoSuchFileError)) return YES;
+    [self _recordPersistenceFailure:surface detail:detail];
+    return NO;
+}
+
+- (BOOL)_movePersistencePath:(NSString *)from to:(NSString *)to surface:(NSString *)surface {
+    struct stat st;
+    if (lstat(from.fileSystemRepresentation, &st) != 0) {
+        int code = errno;
+        if (code == ENOENT) return YES;
+        [self _recordPersistenceFailure:surface detail:dh_persist_error(@"rotate.stat", from, dh_persist_posix(code, from))];
+        return NO;
+    }
+    NSError *error = nil;
+    if ([NSFileManager.defaultManager moveItemAtPath:from toPath:to error:&error]) return YES;
+    [self _recordPersistenceFailure:surface detail:dh_persist_error(@"rotate.move", from, error)];
+    return NO;
+}
+
+- (void)_openLogHandleLocked {
+    _logFH = [self _openAppendPath:_filePath surface:@"log" bytes:&_logBytes];
 }
 
 // 滚动归档 (须在 _queue 内 + dh_in_hook 已置位): 删最旧 .3, 依次 .2→.3 / .1→.2 / 当前→.1, 下次写入重建当前段。
 - (void)_rotateLocked {
-    [_logFH closeFile]; _logFH = nil;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtPath:[self _segPath:kMaxRotatedBackups] error:nil];
+    [self _closePersistenceHandle:_logFH surface:@"log" path:_filePath]; _logFH = nil;
+    if (![self _removePersistencePath:[self _segPath:kMaxRotatedBackups] surface:@"log" stage:@"rotate.remove"]) return;
     for (int i = kMaxRotatedBackups - 1; i >= 0; i--) {
         NSString *from = [self _segPath:i], *to = [self _segPath:i + 1];
-        if ([fm fileExistsAtPath:from]) [fm moveItemAtPath:from toPath:to error:nil];
+        if (![self _movePersistencePath:from to:to surface:@"log"]) return;
     }
     _logBytes = 0;
 }
@@ -706,18 +997,14 @@ static NSMutableString *dh_entry_block(DHLogEntry *e) {
         if (_writeBuf.length > 0) {
             if (!_logFH) [self _openLogHandleLocked];
             if (!_logFH) {
-                dh_health_persist_fail(errno);
-                DH_ERR(@"日志落盘失败: 无法打开 %@ (errno=%d)", _filePath, errno);
-                [_writeBuf setLength:0];   // 打不开就丢弃本批, 绝不让缓冲无限涨
+                [self _discardPersistenceBuffer:_writeBuf surface:@"log"];
             } else {
-                @try {
-                    NSUInteger n = _writeBuf.length;
-                    [_logFH writeData:_writeBuf];
+                NSUInteger n = _writeBuf.length;
+                if ([self _writePersistenceBuffer:_writeBuf handle:_logFH surface:@"log" path:_filePath]) {
                     _logBytes += n;
-                } @catch (NSException *ex) {
-                    dh_health_persist_fail(errno);
-                    DH_ERR(@"日志落盘失败(批量): %@", ex.reason);
-                    [_logFH closeFile]; _logFH = nil;   // 句柄可能已坏, 下批重开
+                } else {
+                    [self _closePersistenceHandle:_logFH surface:@"log" path:_filePath]; _logFH = nil;
+                    [self _discardPersistenceBuffer:_writeBuf surface:@"log"];
                 }
                 [_writeBuf setLength:0];
                 if (_maxLogFileBytes > 0 && _logBytes >= _maxLogFileBytes) [self _rotateLocked];
@@ -834,16 +1121,15 @@ static NSMutableString *dh_entry_block(DHLogEntry *e) {
         int saved = dh_in_hook; dh_in_hook = 1;
         [self->_writeBuf setLength:0];    // 清空时丢弃尚未落盘的旧数据
         [self->_journalBuf setLength:0];
-        [self->_logFH closeFile]; self->_logFH = nil; self->_logBytes = 0;
-        [self->_journalFH closeFile]; self->_journalFH = nil;
+        [self _closePersistenceHandle:self->_logFH surface:@"log" path:self->_filePath]; self->_logFH = nil; self->_logBytes = 0;
+        [self _closePersistenceHandle:self->_journalFH surface:@"journal" path:self->_journalPath]; self->_journalFH = nil;
         atomic_store_explicit(&self->_journalBytes, 0, memory_order_relaxed);
         atomic_store_explicit(&self->_restoredEvents, 0, memory_order_relaxed);
-        NSFileManager *fm = [NSFileManager defaultManager];
         for (int i = 0; i <= kMaxRotatedBackups; i++)   // 当前段 + 所有滚动备份段
-            [fm removeItemAtPath:[self _segPath:i] error:nil];
+            [self _removePersistencePath:[self _segPath:i] surface:@"log" stage:@"clear.remove"];
         for (int i = 0; i <= kJournalRotatedBackups; i++)
-            [fm removeItemAtPath:[self _journalSegPath:i] error:nil];
-        [fm removeItemAtPath:self->_clearMarksPath error:nil];
+            [self _removePersistencePath:[self _journalSegPath:i] surface:@"journal" stage:@"clear.remove"];
+        [self _removePersistencePath:self->_clearMarksPath surface:@"clearMarks" stage:@"clear.remove"];
         [self->_clearMarks removeAllObjects];
         dh_in_hook = saved;
     });
