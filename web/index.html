@@ -525,6 +525,34 @@
     .set-nav button.active { border-bottom-color:var(--blue); }
     .set-main { padding:24px 18px; }
   }
+
+  .set-shell { display:flex; flex-direction:column; max-height:90dvh; }
+  .set-layout { min-height:0; flex:1; overflow:hidden; }
+  .set-main { overflow:auto; }
+  .settings-context { display:grid; gap:7px; padding:0 0 16px; margin-bottom:18px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+  .settings-context span,.settings-context summary { color:var(--muted); font-size:12px; }
+  .settings-context pre { white-space:pre-wrap; font-size:11px; }
+  .hook-group { border-bottom:1px solid var(--line); padding:10px 0; }
+  .hook-group summary { cursor:pointer; font-weight:650; padding:8px 0; }
+  .draft-toggle { display:flex; align-items:center; gap:9px; min-height:36px; cursor:pointer; }
+  .draft-toggle input { width:17px;height:17px; accent-color:var(--blue); }
+  .hook-leaf { padding:8px 12px; border-left:2px solid var(--line); margin:8px 0; }
+  .hook-leaf ul { padding-left:16px; margin:5px 0; }
+  .hook-leaf li { padding:4px 0; overflow-wrap:anywhere; }
+  .hook-leaf li span { display:block; color:var(--muted); font-size:11px; }
+  .settings-footer { flex:none; border-top:1px solid var(--line); padding:12px 16px; display:grid; gap:9px; background:var(--bg); }
+  .settings-footer>div { display:flex; gap:8px; justify-content:flex-end; align-items:center; flex-wrap:wrap; }
+  #settingsNotice { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  #settingsDraftState { margin-right:auto; color:var(--amber); font-size:12px; }
+  .settings-footer button { min-height:34px; padding:6px 11px; border-radius:4px; border:1px solid var(--line); background:var(--surface);color:var(--ink);cursor:pointer; }
+  .settings-footer button.primary { background:var(--blue);color:#07101f; }
+  .settings-footer button:disabled { opacity:.45;cursor:not-allowed; }
+  .device-field { display:grid; grid-template-columns:140px minmax(0,1fr); gap:10px; align-items:center; }
+  .device-field input { min-width:0; padding:8px; color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:4px; }
+  .import-sections { display:flex; gap:10px;flex-wrap:wrap;margin:10px 0 14px; }
+  .cap-chip button { background:transparent;color:var(--muted);border:0;cursor:pointer; }
+  @media(max-width:600px) { .device-field {grid-template-columns:1fr;} .set-main {padding:16px 12px;} .set-nav {flex:none;overflow-x:auto;} .set-layout {flex-direction:column;} .settings-footer {padding:10px;} }
+
 </style>
 </head>
 <body>
@@ -734,7 +762,7 @@
   </div>
 </div>
 <div class='modal-mask' id='setMask'>
-  <div class='modal set-shell'>
+  <div class='modal set-shell' role='dialog' aria-modal='true' aria-label='当前应用设置'>
     <button type='button' class='set-close-x' id='setClose' title='关闭'>×</button>
     <div class='set-layout'>
       <nav class='set-nav' id='setNav'>
@@ -746,14 +774,15 @@
         <button type='button' data-setpage='data'>数据</button>
       </nav>
       <div class='set-main'>
+        <div class='settings-context'><strong id='settingsTarget'>当前应用</strong><span id='settingsRuntime'>尚未载入</span><details><summary>进程确认详情</summary><pre id='settingsProcessList'></pre></details></div>
         <div id='setPageCapture' class='set-page active'>
           <h4>捕获</h4>
-          <p class='set-lead'>按 hook 函数粒度启停。关闭后对应 API 不再记录(源头早退, 零额外开销)。</p>
+          <p class='set-lead'>展开功能组，查看二级开关与声明的方法。绑定状态来自在线进程，修改只进入草稿；保存后确认实际应用。关闭采集不代表卸载 Hook。</p>
           <div id='setCapBody'></div>
         </div>
         <div id='setPageLog' class='set-page'>
           <h4>日志</h4>
-          <p class='set-lead'>控制列表展示、内存保留与落盘文件上限。</p>
+          <p class='set-lead'>列表展示只属于本浏览器；下面两项保存为应用策略，不改变 idhjd 历史的 20000 条保留上限。</p>
           <div class='set-row'>
             <div class='lab'><b>列表展示条数</b><span>左侧列表最多渲染多少行(仅影响显示, 不影响存储)。调小更流畅; 翻更早用列表底部「加载更早」。</span></div>
             <select id='setDisplayCap'>
@@ -762,7 +791,7 @@
             </select>
           </div>
           <div class='set-row'>
-            <div class='lab'><b>每类内存保留</b><span>每个分类在内存里最多保留多少条(超出丢最旧)。越大越占内存。改小立即生效并裁剪。</span></div>
+            <div class='lab'><b>进程本地缓存保留</b><span>每类在进程本地缓存保留的条数；不等于 daemon 历史数量。保存并应用后才调整。</span></div>
             <select id='setMaxEntries'>
               <option value='1000'>1000 条</option><option value='2000'>2000 条</option>
               <option value='5000'>5000 条</option><option value='10000'>10000 条</option>
@@ -777,8 +806,8 @@
             </select>
           </div>
           <div class='set-row'>
-            <div class='lab'><b>当前落盘大小</b><span>含已滚动的备份段。</span></div>
-            <span class='val' id='setLogBytes'>—</span>
+            <div class='lab'><b>当前进程落盘大小</b><span>含已滚动的备份段。</span></div>
+            <span class='val' id='setLogBytes'>见本页「下载全部日志」大小</span>
           </div>
         </div>
         <div id='setPageNoise' class='set-page'>
@@ -846,14 +875,15 @@
             <label class='set-switch'><input type='checkbox' id='spoofDeviceOn'><span class='slider'></span></label>
           </div>
           <div style='margin:10px 0 4px;'>
-            <button id='spoofDeviceRandom' style='background:#f7f8fb; color:#0b0d12; border:1px solid #f7f8fb; padding:8px 16px; border-radius:6px; font-size:12px; cursor:pointer;'>一键随机设备</button>
-            <span style='color:#b0b8c4; font-size:11px; margin-left:8px;'>随机选一台真实机型 + 生成随机 IDFV/IDFA,并自动开启改机</span>
+            <button id='spoofDeviceRandom' style='background:#f7f8fb; color:#0b0d12; border:1px solid #f7f8fb; padding:8px 16px; border-radius:6px; font-size:12px; cursor:pointer;'>生成设备草稿</button>
+            <span style='color:#b0b8c4; font-size:11px; margin-left:8px;'>生成一致机型与随机 UUID；不自动启用、不自动保存</span>
           </div>
           <div id='spoofDeviceFields' style='display:flex; flex-direction:column; gap:8px; margin-top:10px;'></div>
         </div>
         <div id='setPageRawcfg' class='set-page'>
           <h4>配置 JSON</h4>
-          <p class='set-lead'>直接编辑全部配置(捕获开关 / 噪声规则 / 伪装绕过规则)。保存时<b>按板块合并</b> —— JSON 里有哪段就应用哪段,删掉某段则该段保持不变。所以只想导入某块时,只留那一段即可(如只留 <code>{"noise":{…}}</code>)。</p>
+          <p class='set-lead'>完整 schema 2 配置，包含 capture、noise、spoof、logging。JSON 与表单共用一份草稿；下载包含全部板块。导入必须提供完整文档，按下方选择替换板块，不自动保存。</p>
+          <div class='import-sections'>导入板块：<label><input type='checkbox' data-import-section='capture' checked>捕获</label><label><input type='checkbox' data-import-section='noise' checked>噪声</label><label><input type='checkbox' data-import-section='spoof' checked>伪装</label><label><input type='checkbox' data-import-section='logging' checked>日志</label></div>
           <div class='set-actions' style='gap:8px; flex-wrap:wrap;'>
             <button id='rawReload' style='background:#0b0d12; color:#f7f8fb; border:1px solid #414a59; padding:7px 14px; border-radius:6px; font-size:12px; cursor:pointer;'>重新载入</button>
             <button id='rawCopy' style='background:#0b0d12; color:#f7f8fb; border:1px solid #414a59; padding:7px 14px; border-radius:6px; font-size:12px; cursor:pointer;'>复制</button>
@@ -862,22 +892,100 @@
           </div>
           <textarea id='rawCfgText' spellcheck='false' style='width:100%; box-sizing:border-box; height:340px; margin-top:10px; background:#0b0d12; color:#f7f8fb; border:1px solid #414a59; padding:12px; border-radius:6px; font-size:12px; line-height:1.5; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; resize:vertical; white-space:pre; overflow-wrap:normal;'></textarea>
           <div class='set-actions' style='padding-top:8px;'>
-            <button id='rawSave' style='background:#f7f8fb; color:#0b0d12; border:1px solid #f7f8fb; padding:8px 18px; border-radius:6px; font-size:12px; cursor:pointer;'>保存并应用</button>
+            <button id='rawSave' style='background:#f7f8fb; color:#0b0d12; border:1px solid #f7f8fb; padding:8px 18px; border-radius:6px; font-size:12px; cursor:pointer;'>校验 JSON 草稿</button>
             <span id='rawHint' style='color:#b0b8c4; font-size:11px; margin-left:10px;'></span>
           </div>
         </div>
         <div id='setPageData' class='set-page'>
           <h4>数据</h4>
-          <p class='set-lead'>危险操作 — 清空后不可恢复, 但可随时从「下载全部日志」取走落盘副本后再清。</p>
+          <p class='set-lead'>只管理当前进程的本地缓存与文件，不清除 idhjd 历史。清空本地数据不可恢复，操作前先下载副本。</p>
           <div class='set-actions' style='padding-top:8px;'>
-            <button id='setClearAll' class='danger'>清空全部日志</button>
+            <button id='setClearAll' class='danger'>清除此进程本地日志</button>
           </div>
         </div>
       </div>
     </div>
+    <div class='settings-footer'><span id='settingsNotice' role='status' aria-live='polite'>尚未载入配置</span><div><span id='settingsDraftState'></span><button type='button' id='settingsReload'>重新载入</button><button type='button' id='settingsDiscard'>丢弃草稿</button><button type='button' id='settingsSave' class='primary'>保存到设备</button></div></div>
   </div>
 </div>
 <div class='toast' id='toast'></div>
+<script id="app-settings-model">
+// Canonical app-settings client. No legacy endpoint or schema conversion.
+class DHAppSettingsDraft {
+  constructor(transport) { this.transport=transport; this.base=null; this.observed=null; this.text=''; this.busy=false; this.epoch=0; }
+  static sections=['capture','noise','spoof','logging'];
+  static exact(v, keys) { return !!v && typeof v==='object' && !Array.isArray(v) && Object.keys(v).sort().join('|')===keys.slice().sort().join('|'); }
+  static bytes(s) { return new TextEncoder().encode(s).length; }
+  static validate(v, catalogue, maxBytes=24576) {
+    const exact=this.exact, fail=msg=>{ throw new Error(msg); };
+    const flag=v=>typeof v==='boolean';
+    const str=(v,n,empty=false)=>typeof v==='string' && (empty || v.length>0) && !v.includes('\0') && this.bytes(v)<=n;
+    const strings=v=>Array.isArray(v) && v.length<=128 && new Set(v).size===v.length && v.every(x=>str(x,1024));
+    if(!exact(v,['schemaVersion',...this.sections]) || v.schemaVersion!==2) fail('需要完整 schemaVersion 2 配置，包含 capture/noise/spoof/logging');
+    if(!Array.isArray(catalogue) || !catalogue.length || !exact(v.capture,['groups']) || !exact(v.capture.groups,catalogue.map(g=>g.id))) fail('Hook 目录与当前版本不匹配');
+    for(const group of catalogue) {
+      const p=v.capture.groups[group.id];
+      if(!exact(p,['enabled','leaves']) || !flag(p.enabled) || !exact(p.leaves,group.leaves.map(l=>l.id)) || !Object.values(p.leaves).every(flag)) fail('Hook 开关必须是布尔值，且包含当前目录的全部二级项');
+    }
+    if(!exact(v.noise,['crypto','sys']) || !Object.values(v.noise).every(n=>exact(n,['enabled','patterns']) && flag(n.enabled) && strings(n.patterns))) fail('噪声规则需为不重复的字符串数组，每项最多 1024 字节、每组最多 128 项');
+    const s=v.spoof, fields=['hw_machine','hw_model','os_version','device_name','idfv','idfa'];
+    if(!exact(s,['jb','anti_debug','device']) || !exact(s.jb,['on','paths','schemes','images']) || !flag(s.jb.on) || !['paths','schemes','images'].every(k=>strings(s.jb[k])) || !exact(s.anti_debug,['on']) || !flag(s.anti_debug.on) || !exact(s.device,['on',...fields]) || !flag(s.device.on) || !fields.every(k=>str(s.device[k],256,true))) fail('伪装配置字段或类型无效');
+    if(!['idfv','idfa'].every(k=>s.device[k]==='' || /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(s.device[k]))) fail('IDFV/IDFA 必须留空或使用完整 UUID');
+    if(!exact(v.logging,['maxEntries','maxFileBytes']) || !Number.isInteger(v.logging.maxEntries) || v.logging.maxEntries<1 || v.logging.maxEntries>20000 || !Number.isInteger(v.logging.maxFileBytes) || v.logging.maxFileBytes<0 || v.logging.maxFileBytes>2147483648 || (v.logging.maxFileBytes>0 && v.logging.maxFileBytes<4096)) fail('本地日志保留需为 1–20000 条；文件上限为 0 或 4096–2147483648 字节');
+    if(this.bytes(JSON.stringify(v))>maxBytes) fail('配置超过 '+maxBytes+' 字节');
+    return v;
+  }
+  snapshot(value) {
+    if(!value || value.ok!==true || typeof value.bundleId!=='string' || typeof value.revision!=='string' || !Array.isArray(value.processGenerations) || !value.processGenerations.every(x=>typeof x==='string') || !Array.isArray(value.processes)) throw new Error('设置响应不完整');
+    if(this.base && value.bundleId!==this.base.bundleId) throw new Error('目标应用已改变，请重新打开正确应用的页面');
+    DHAppSettingsDraft.validate(value.settings,value.catalogue,value.maxDocumentBytes);
+    return value;
+  }
+  async request(opts) {
+    const r=await this.transport('/api/app-settings',opts || {cache:'no-store'});
+    let v; try { v=await r.json(); } catch { throw new Error('设置服务返回非 JSON，HTTP '+r.status); }
+    if(!r.ok || v.ok!==true) {
+      const messages={revision_conflict:'配置已被其他面板修改。草稿保留；先导出草稿，再重新载入并处理冲突。',stale_generation:'目标进程已变化。草稿保留；重新载入后核对再保存。',app_settings_storage_error:'设备配置存储失败，未确认保存。',invalid_app_settings:'配置未通过设备校验，未保存。'};
+      const e=new Error(messages[v.error] || ('设置请求失败：'+(v.error || r.status))); e.code=v.error; throw e;
+    }
+    return this.snapshot(v);
+  }
+  get dirty() { return !!this.base && this.text!==JSON.stringify(this.base.settings,null,2); }
+  document() {
+    if(!this.base) throw new Error('设置尚未载入');
+    let v; try { v=JSON.parse(this.text); } catch { throw new Error('JSON 格式错误；草稿未保存'); }
+    return DHAppSettingsDraft.validate(v,this.base.catalogue,this.base.maxDocumentBytes);
+  }
+  edit(text) { this.text=text; this.epoch++; }
+  set(path,value) { const doc=this.document(); let p=doc; for(const k of path.slice(0,-1)) p=p[k]; p[path.at(-1)]=value; DHAppSettingsDraft.validate(doc,this.base.catalogue,this.base.maxDocumentBytes); this.edit(JSON.stringify(doc,null,2)); }
+  import(text,sections) {
+    const incoming=JSON.parse(text); DHAppSettingsDraft.validate(incoming,this.base.catalogue,this.base.maxDocumentBytes);
+    if(!sections.length || new Set(sections).size!==sections.length || !sections.every(s=>DHAppSettingsDraft.sections.includes(s))) throw new Error('至少选择一个导入板块');
+    const doc=this.document(); for(const s of sections) doc[s]=incoming[s];
+    DHAppSettingsDraft.validate(doc,this.base.catalogue,this.base.maxDocumentBytes); this.edit(JSON.stringify(doc,null,2));
+  }
+  async load() {
+    const epoch=this.epoch;
+    const next=await this.request();
+    if(epoch!==this.epoch) throw new Error('载入期间草稿发生变化，已保留草稿');
+    this.base=next; this.observed=next; this.text=JSON.stringify(next.settings,null,2); this.epoch++;
+  }
+  async inspect() { this.observed=await this.request(); return this.observed; }
+  async save() {
+    if(this.busy) throw new Error('保存正在进行');
+    const settings=this.document(), epoch=this.epoch;
+    const request={revision:this.base.revision,processGenerations:this.base.processGenerations.slice(),settings};
+    this.busy=true;
+    try {
+      const next=await this.request({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request)});
+      this.base=next; this.observed=next;
+      if(this.epoch===epoch) { this.text=JSON.stringify(next.settings,null,2); this.epoch++; }
+      return next;
+    } finally { this.busy=false; }
+  }
+}
+globalThis.DHAppSettingsDraft=DHAppSettingsDraft;
+</script>
 <script>
   const GITHUB_REPO = 'decrypthub/IOSDecryptHub';
   const CAT_NAMES = ['摘要','HMAC','对称','非对称','文件','系统','其它'];
@@ -887,29 +995,6 @@
   const LOG_TABS  = ['crypto','sys','net','keychain'];
   const NOISE_BOARD = { crypto:'crypto', sys:'sys' };
   const NOISE_LABEL = { crypto:'加解密', sys:'系统' };
-  // 捕获子开关 — 按 hook 函数粒度, 映射后端 /api/capture?sub=
-  const CAP_PAGES = [
-    { section: '加解密', rows: [
-      { sub:'DIGEST', title:'CC_MD5 / CC_SHA1 / CC_SHA256 / CC_SHA512', funcs:'CC_MD2·MD4·MD5, SHA1/224/256/384/512, 流式 CC_*_Init / Update / Final' },
-      { sub:'HMAC', title:'CCHmac', funcs:'CCHmac, CCHmacInit / Update / Final' },
-      { sub:'SYMMETRIC', title:'CCCrypt / CCCryptor', funcs:'CCCrypt, CCCryptorCreate / CreateWithMode / Update / Final (AES·DES·3DES·RC4·RC2·CAST·Blowfish)' },
-      { sub:'ASYMMETRIC', title:'SecKey 非对称', funcs:'SecKeyCreateSignature, VerifySignature, CreateEncryptedData, CreateDecryptedData' },
-      { sub:'KDF', title:'CCKeyDerivationPBKDF', funcs:'PBKDF2 密钥派生' },
-      { sub:'EVP', title:'OpenSSL EVP Cipher', funcs:'EVP_*Init* / *Update / *Final* / CIPHER_CTX_ctrl — AES·DES·ChaCha20·SM4·GCM/CCM 等对称算法' },
-    ]},
-    { section: '系统', rows: [
-      { sub:'FILE_OPEN', title:'open', funcs:'open(), openat() — 打开/创建沙盒文件' },
-      { sub:'FILE_WRITE', title:'write', funcs:'write(), writev() — 写入文件' },
-      { sub:'FILE_READ', title:'read', funcs:'read(), pread() — 读取沙盒文件并 dump 读出内容 (命中已跟踪 fd)' },
-      { sub:'FILE_MMAP', title:'mmap', funcs:'mmap() — 映射沙盒文件 (记路径/长度/offset; db·证书常走 mmap)' },
-      { sub:'FILE_UNLINK', title:'unlink', funcs:'unlink(), remove() — 删除文件' },
-      { sub:'FILE_RENAME', title:'rename', funcs:'rename() — 重命名/移动' },
-      { sub:'SYS_DLOPEN', title:'dlopen', funcs:'dlopen() — 运行时载入动态库' },
-      { sub:'SYS_DLSYM', title:'dlsym', funcs:'dlsym() — 动态符号解析; 对已 hook 符号返回 wrapper(注入前已缓存的指针除外)' },
-      { sub:'KEYCHAIN', title:'SecItem Keychain', funcs:'SecItemCopyMatching / Add / Update / Delete — token·密码·设备ID 存取; dump 读回/写入的 data' },
-      { sub:'ENV_PROBE', title:'环境探测观测', funcs:'sysctl / sysctlbyname / uname / getenv / ptrace / csops / stat / access — 记录 App 在探测什么环境(改写规则见「伪装/绕过」页)' },
-    ]},
-  ];
   const tabState = { crypto:{q:'', sizeMin:'', sizeMax:''}, sys:{q:''}, noise_crypto:{q:''}, noise_sys:{q:''} };
   function parseSizeInput(el) {
     const v = parseInt(el.value, 10);
@@ -1056,23 +1141,13 @@
     }
     updateFilterSummary();
   }
-  function capToggleRow(sub, title, funcs) {
-    return '<div class="set-toggle-row"><div class="lab"><b>'+escapeHTML(title)+'</b><span class="fn">'+escapeHTML(funcs)+'</span></div>'
-      + '<label class="set-switch"><input type="checkbox" data-sub="'+sub+'" checked><span class="slider"></span></label></div>';
-  }
-  function buildCapturePage() {
-    $('setCapBody').innerHTML = CAP_PAGES.map(sec =>
-      '<div class="set-section-title">'+escapeHTML(sec.section)+'</div>'
-      + sec.rows.map(r => capToggleRow(r.sub, r.title, r.funcs)).join('')
-    ).join('');
-  }
-  function syncCapCheckboxes() {
-    const cap=(stats&&stats.capture)||{};
-    document.querySelectorAll('#setCapBody input[data-sub]').forEach(cb => { if(cap[cb.dataset.sub]!==undefined) cb.checked = cap[cb.dataset.sub]!==0; });
-  }
+  function buildCapturePage() { $('setCapBody').textContent='打开设置后载入当前应用的 Hook 目录。'; }
+  function syncCapCheckboxes() {} // stats polling must never overwrite a settings draft.
   let setPage = 'capture';
   function setSettingsPage(name) {
+    if(name!=='rawcfg' && settingsEditor.base) { try { settingsEditor.document(); } catch(e) { settingsNotice(e.message); return; } }
     setPage = name;
+    if(settingsEditor.base && name!=='rawcfg') renderSettingsDraft();
     document.querySelectorAll('#setNav button').forEach(b => b.classList.toggle('active', b.dataset.setpage===name));
     document.querySelectorAll('.set-page').forEach(p => p.classList.remove('active'));
     const page = $('setPage'+name.charAt(0).toUpperCase()+name.slice(1));
@@ -1087,7 +1162,7 @@
       : activeTab==='net' ? !!pbc[6]
       : activeTab==='keychain' ? !!pbc[7]
       : (!!pbc[4] && !!pbc[5]);   // 系统组: 文件+模块都暂停才算暂停
-    const pb=$('tabPauseBtn'); if(pb){ pb.textContent = paused?'继续采集':'暂停'; pb.classList.toggle('is-paused', paused); pb.setAttribute('aria-pressed', paused?'true':'false'); }
+    const pb=$('tabPauseBtn'); if(pb){ pb.textContent = paused?'恢复进程采集':'暂停进程采集';pb.title='只作用于当前进程的本分类；重启后恢复，不改变已保存 Hook 策略'; pb.classList.toggle('is-paused', paused); pb.setAttribute('aria-pressed', paused?'true':'false'); }
     updateNoiseToolbar();
   }
   const DIAG_BOARDS = [[-1,'全部'],[0,'通用'],[1,'加解密'],[2,'文件'],[3,'系统'],[4,'砸壳']];
@@ -1625,95 +1700,106 @@
     } catch(e){ $('symDetailBody').innerHTML = '<div class="detail-empty">'+escapeHTML(e.message)+'</div>'; }
   }
 
-  // ---- 设置 (日志保留条数 / 落盘上限 / 下载 / 清空) ----
-  async function loadConfig(){
+  // All device settings share one draft and one revision/process-set transaction.
+  const settingsEditor=new DHAppSettingsDraft((...args)=>fetch(...args));
+  let settingsBusy=false, settingsInspectBusy=false;
+  const SPOOF_DEVICE_FIELDS=[['hw_machine','机型 hw.machine'],['hw_model','内部型号 hw.model'],['os_version','系统版本'],['device_name','设备名称'],['idfv','IDFV'],['idfa','IDFA']];
+  function settingsNotice(text) { $('settingsNotice').textContent=text; }
+  function settingsButtons() {
+    let valid=false; try { settingsEditor.document(); valid=true; } catch {}
+    $('settingsSave').disabled=settingsBusy || !settingsEditor.dirty || !valid;
+    $('settingsDiscard').disabled=settingsBusy || !settingsEditor.base;
+    $('settingsReload').disabled=settingsBusy;
+    $('settingsDraftState').textContent=settingsEditor.dirty?'有未保存草稿':'无未保存修改';
+    document.querySelectorAll('.set-main input,.set-main select,.set-main textarea,.set-main button').forEach(el=>el.disabled=settingsBusy || !settingsEditor.base);
+  }
+  function settingsRuntime() {
+    const s=settingsEditor.observed || settingsEditor.base; if(!s) return;
+    const names={applied:'在线进程已确认应用',pending:'已保存，等待进程确认',offline:'已保存，应用未在线',diverged:'进程配置不一致'};
+    $('settingsTarget').textContent=s.bundleId;
+    $('settingsRuntime').textContent=(names[s.status] || s.status || '状态未知')+' · '+s.processes.length+' 个在线进程';
+    document.querySelectorAll('[data-binding-method]').forEach(el=>el.textContent=bindingLabel(el.dataset.bindingMethod));
+    $('settingsProcessList').textContent=s.processes.map(p=>'PID '+p.pid+' · '+p.processGeneration+' · '+(p.applied?'已应用':'未确认应用')).join('\n') || '没有在线进程确认；保存策略不代表 Hook 已加载。';
+  }
+  function bindingLabel(method) {
+    const processes=(settingsEditor.observed || settingsEditor.base).processes;
+    if(!processes.length) return '无在线绑定证据';
+    return processes.map(p=>'PID '+p.pid+': '+(p.bindings && p.bindings[method]===true?'已绑定':p.bindings && p.bindings[method]===false?'未绑定':'未报告')).join(' / ');
+  }
+  function renderCaptureTree(doc) {
+    const open=new Set([...document.querySelectorAll('#setCapBody details[open]')].map(x=>x.dataset.group));
+    $('setCapBody').innerHTML=settingsEditor.base.catalogue.map(g=>{
+      const p=doc.capture.groups[g.id];
+      return '<details class="hook-group" data-group="'+escapeHTML(g.id)+'"'+(open.has(g.id)?' open':'')+'><summary>'+escapeHTML(g.title)+' · '+g.leaves.length+' 个二级项</summary>'
+        +'<label class="draft-toggle"><input type="checkbox" data-hook-group="'+escapeHTML(g.id)+'"'+(p.enabled?' checked':'')+'> 启用本组采集</label>'
+        +'<p class="set-lead">'+(p.enabled?'组开关开启；二级项也开启时允许采集。':'本组关闭时，二级选择保留但不采集。')+'</p>'
+        +(g.dependencies?'<p class="set-lead">内部依赖：'+escapeHTML(g.dependencies.join(' / '))+'（不作为独立采集项）</p>':'')
+        +g.leaves.map(l=>'<div class="hook-leaf"><label class="draft-toggle"><input type="checkbox" data-hook-group="'+escapeHTML(g.id)+'" data-hook-leaf="'+escapeHTML(l.id)+'"'+(p.leaves[l.id]?' checked':'')+'> '+escapeHTML(l.title)+'</label><ul>'
+          +l.methods.map(m=>'<li><code>'+escapeHTML(m)+'</code><span data-binding-method="'+escapeHTML(m)+'">'+escapeHTML(bindingLabel(m))+'</span></li>').join('')+'</ul></div>').join('')+'</details>';
+    }).join('');
+  }
+  function optionValue(id,value) { const el=$(id); if(![...el.options].some(x=>x.value===String(value))) { const o=document.createElement('option');o.value=String(value);o.textContent=String(value)+'（当前值）';el.appendChild(o); }el.value=String(value); }
+  function renderNoisePatterns(board,list) {
+    const id=board==='sys'?'noisePatternsSys':'noisePatternsCrypto';
+    $(id).innerHTML=list.map(p=>'<span class="cap-chip">'+escapeHTML(p)+' <button type="button" data-remove-pattern="'+escapeHTML(p)+'" data-board="'+board+'" aria-label="移除此规则">×</button></span>').join('') || '<span class="set-lead">暂无规则</span>';
+  }
+  function renderSpoofChips(elId,list,kind) {
+    $(elId).innerHTML=list.map(p=>'<span class="cap-chip">'+escapeHTML(p)+' <button type="button" data-spoof-remove="'+escapeHTML(p)+'" data-kind="'+kind+'" aria-label="移除此规则">×</button></span>').join('') || '<span class="set-lead">暂无规则</span>';
+  }
+  function renderSettingsDraft() {
+    let d;try { d=settingsEditor.document(); } catch(e) { settingsNotice(e.message);settingsButtons();return; }
+    renderCaptureTree(d);
+    optionValue('setMaxEntries',d.logging.maxEntries);optionValue('setMaxFile',d.logging.maxFileBytes);
+    for(const b of ['crypto','sys']) { $('setNoiseEnabled'+(b==='sys'?'Sys':'Crypto')).checked=d.noise[b].enabled;renderNoisePatterns(b,d.noise[b].patterns); }
+    const s=d.spoof; $('spoofJbOn').checked=s.jb.on;$('spoofAntiOn').checked=s.anti_debug.on;$('spoofDeviceOn').checked=s.device.on;
+    for(const [key,id] of [['paths','spoofJbPaths'],['schemes','spoofJbSchemes'],['images','spoofJbImages']])renderSpoofChips(id,s.jb[key],key);
+    $('spoofDeviceFields').innerHTML=SPOOF_DEVICE_FIELDS.map(([key,label])=>'<label class="device-field"><span>'+label+'</span><input type="text" data-devkey="'+key+'" value="'+escapeHTML(s.device[key])+'" maxlength="256"></label>').join('');
+    $('rawCfgText').value=settingsEditor.text;settingsRuntime();settingsButtons();
+  }
+  function draftSet(path,value) {
+    try {settingsEditor.set(path,value);$('rawCfgText').value=settingsEditor.text;settingsNotice('仅更新草稿，尚未保存到设备。');renderSettingsDraft();}
+    catch(e) {settingsNotice(e.message);renderSettingsDraft();}
+  }
+  async function reloadSettings() {
+    if(settingsEditor.dirty && !confirm('重新载入会丢弃未保存草稿。继续？'))return;
+    settingsBusy=true;settingsButtons();settingsNotice('正在读取当前应用设置…');
+    try {await settingsEditor.load();renderSettingsDraft();settingsNotice('已载入设备配置。修改后需要明确保存。');}
+    catch(e){settingsNotice('读取失败：'+e.message+'；原草稿保留。');}
+    finally {settingsBusy=false;settingsButtons();}
+  }
+  function loadConfig() { if(settingsEditor.base)renderSettingsDraft(); }
+  function openSettings() {
+    $('setDisplayCap').value=String(displayCap());$('setMask').classList.add('show');
+    if(settingsEditor.base) {renderSettingsDraft();setSettingsPage(setPage);}
+    else {setSettingsPage('capture');reloadSettings();}
+  }
+  function closeSettings() {
+    if(settingsBusy) {settingsNotice('请求尚未结束，请稍候。');return;}
+    // Closing keeps the draft; only explicit discard/reload throws it away.
+    $('setMask').classList.remove('show');$('settingsBtn').focus();
+  }
+  async function saveSettings() {
+    settingsBusy=true;settingsButtons();settingsNotice('正在保存…');
+    try {await settingsEditor.save();renderSettingsDraft();settingsNotice('配置已保存。下方状态按在线进程的实际确认显示。');await refreshStats();}
+    catch(e){settingsNotice(e.message+'；草稿未丢弃。');}
+    finally {settingsBusy=false;settingsButtons();}
+  }
+  async function inspectSettings() {
+    if(settingsBusy || settingsInspectBusy || !$('setMask').classList.contains('show') || !settingsEditor.base)return;
+    settingsInspectBusy=true;
+    try {await settingsEditor.inspect();settingsRuntime();}
+    catch(e){$('settingsRuntime').textContent='状态读取失败：'+e.message+'（草稿保留）';}
+    finally {settingsInspectBusy=false;}
+  }
+  function loadRawCfg() {if(settingsEditor.base)$('rawCfgText').value=settingsEditor.text;}
+  function downloadSettings() {
     try {
-      const c = await fetchJSON('/api/config');
-      if (c.maxEntries!=null)   $('setMaxEntries').value = String(c.maxEntries);
-      if (c.maxFileBytes!=null) $('setMaxFile').value    = String(c.maxFileBytes);
-      $('setLogBytes').textContent = fmtSize(c.logBytes||0);
-    } catch(e){ $('setLogBytes').textContent = '获取失败: '+e.message; }
+      const text=JSON.stringify(settingsEditor.document(),null,2),blob=new Blob([text],{type:'application/json'}),a=document.createElement('a');
+      const url=URL.createObjectURL(blob);a.href=url;a.download='idh-'+settingsEditor.base.bundleId+(settingsEditor.dirty?'-draft':'')+'-settings.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      settingsNotice(settingsEditor.dirty?'已下载完整草稿；未保存到设备。':'已下载完整四板块配置。');
+    } catch(e) {settingsNotice(e.message);}
   }
-  function openSettings(){
-    $('setDisplayCap').value = String(displayCap());
-    setSettingsPage('capture');
-    $('setMask').classList.add('show');
-    syncCapCheckboxes();
-    loadConfig();
-    loadNoisePatterns();
-    loadSpoof();
-  }
-  async function postConfig(params){
-    try { const c = await fetchJSON('/api/config?'+params, {method:'POST'}); $('setLogBytes').textContent = fmtSize(c.logBytes||0); toast('已保存'); }
-    catch(e){ toast('保存失败: '+e.message); }
-    refreshStats();
-  }
-
-  // ---- 噪点特征串管理 (按板块独立) ----
-  function renderNoisePatterns(board, list){
-    const el = board==='sys' ? $('noisePatternsSys') : $('noisePatternsCrypto');
-    el.innerHTML = (list && list.length) ? list.map(p =>
-      '<span class="cap-chip" data-pattern="'+escapeHTML(p)+'">'+escapeHTML(p)
-      + ' <span style="color:#b0b8c4;cursor:pointer;" data-remove-pattern="'+escapeHTML(p)+'" data-board="'+board+'">✕</span></span>'
-    ).join('') : '<span style="color:#b0b8c4;font-size:12px;">(空 — 添加与 input/detail 完全相等的字符串)</span>';
-  }
-  async function loadNoisePatterns(){
-    try {
-      const [dc, ds] = await Promise.all([
-        fetchJSON('/api/noise/patterns?board=crypto'),
-        fetchJSON('/api/noise/patterns?board=sys'),
-      ]);
-      $('setNoiseEnabledCrypto').checked = !!dc.enabled;
-      $('setNoiseEnabledSys').checked = !!ds.enabled;
-      renderNoisePatterns('crypto', dc.patterns||[]);
-      renderNoisePatterns('sys', ds.patterns||[]);
-    } catch(e){
-      $('noisePatternsCrypto').innerHTML = '<span style="color:#f7f8fb;font-weight:700;font-size:12px;">获取失败: '+escapeHTML(e.message)+'</span>';
-      $('noisePatternsSys').innerHTML = '';
-    }
-  }
-
-  // ===== 伪装/绕过 (/api/spoof) =====
-  const SPOOF_DEVICE_FIELDS = [
-    { key:'hw_machine',  label:'机型 hw.machine', ph:'如 iPhone15,3' },
-    { key:'hw_model',    label:'内部型号 hw.model', ph:'如 D74AP' },
-    { key:'os_version',  label:'系统版本', ph:'如 17.5.1' },
-    { key:'device_name', label:'设备名称', ph:'如 iPhone' },
-    { key:'idfv',        label:'IDFV', ph:'UUID, 如 12345678-90AB-...' },
-    { key:'idfa',        label:'IDFA', ph:'UUID, 如 12345678-90AB-...' },
-  ];
-  function renderSpoofChips(elId, list, kind){
-    $(elId).innerHTML = (list && list.length) ? list.map(p =>
-      '<span class="cap-chip" data-val="'+escapeHTML(p)+'">'+escapeHTML(p)
-      + ' <span style="color:#b0b8c4;cursor:pointer;" data-spoof-remove="'+escapeHTML(p)+'" data-kind="'+kind+'">✕</span></span>'
-    ).join('') : '<span style="color:#b0b8c4;font-size:12px;">(空)</span>';
-  }
-  function renderSpoofDeviceFields(dev){
-    $('spoofDeviceFields').innerHTML = SPOOF_DEVICE_FIELDS.map(f =>
-      '<div style="display:flex; align-items:center; gap:10px;">'
-      + '<span style="width:150px; color:#b0b8c4; font-size:12px;">'+escapeHTML(f.label)+'</span>'
-      + '<input type="text" data-devkey="'+f.key+'" value="'+escapeHTML(dev[f.key]||'')+'" placeholder="'+escapeHTML(f.ph)
-      + '" style="flex:1; background:#0b0d12; color:#f7f8fb; border:1px solid #414a59; padding:7px 9px; border-radius:6px; font-size:12px;"></div>'
-    ).join('');
-  }
-  function applySpoofSnapshot(s){
-    const jb=(s&&s.jb)||{}, anti=(s&&s.anti_debug)||{}, dev=(s&&s.device)||{};
-    $('spoofJbOn').checked = !!jb.on;
-    $('spoofAntiOn').checked = !!anti.on;
-    $('spoofDeviceOn').checked = !!dev.on;
-    renderSpoofChips('spoofJbPaths', jb.paths||[], 'path');
-    renderSpoofChips('spoofJbSchemes', jb.schemes||[], 'scheme');
-    renderSpoofChips('spoofJbImages', jb.images||[], 'image');
-    renderSpoofDeviceFields(dev);
-  }
-  async function loadSpoof(){
-    try { applySpoofSnapshot(await fetchJSON('/api/spoof')); }
-    catch(e){ $('spoofJbPaths').innerHTML = '<span style="color:#f7f8fb;font-weight:700;font-size:12px;">获取失败: '+escapeHTML(e.message)+'</span>'; }
-  }
-  async function postSpoof(params){
-    try { applySpoofSnapshot(await fetchJSON('/api/spoof?'+params, {method:'POST'})); toast('已保存'); }
-    catch(e){ toast('保存失败: '+e.message); }
-  }
+  setInterval(inspectSettings,2000);
 
   document.addEventListener('click', async (ev) => {
     const tab = ev.target.closest('.tab');
@@ -1823,16 +1909,9 @@
     }
     detailCache={}; selectedSeq=null; $('detail').innerHTML=EMPTY; listLive=false; refreshStats(); refreshList({loading:true});
   });
-  $('setCapBody').addEventListener('change', async (ev) => {
-    const cb=ev.target; if(!cb.dataset||!cb.dataset.sub) return;
-    const on=cb.checked; cb.disabled=true;
-    try {
-      const response=await fetch('/api/capture?sub='+encodeURIComponent(cb.dataset.sub)+'&on='+(on?'1':'0'),{method:'POST'});
-      const result=await response.json();
-      if(!response.ok || result.error) throw new Error(result.error || '保存失败');
-      toast('配置已保存');
-    } catch(error) { cb.checked=!on; toast('保存失败，未改变配置：'+error.message, 3500); }
-    finally { cb.disabled=false; refreshStats(); }
+  $('setCapBody').addEventListener('change',ev=>{
+    const cb=ev.target,g=cb.dataset.hookGroup;if(!g)return;
+    draftSet(cb.dataset.hookLeaf?['capture','groups',g,'leaves',cb.dataset.hookLeaf]:['capture','groups',g,'enabled'],cb.checked);
   });
   $('setNav').addEventListener('click', (e) => { const p=e.target.dataset && e.target.dataset.setpage; if(p) setSettingsPage(p); });
   $('diagBtn').addEventListener('click', () => { closePopovers(); openDiag(); });
@@ -1852,119 +1931,61 @@
   $('diagBoards').addEventListener('click', (e) => { const b=e.target.dataset && e.target.dataset.board; if(b===undefined||b==='') return; diagBoard=parseInt(b,10); buildDiagBoards(); loadDiag(); });
   $('diagMask').addEventListener('click', (e) => { if(e.target===$('diagMask')) $('diagMask').classList.remove('show'); });
   $('settingsBtn').addEventListener('click', () => { closePopovers(); openSettings(); });
-  $('setClose').addEventListener('click', () => $('setMask').classList.remove('show'));
-  $('setMask').addEventListener('click', (e) => { if(e.target===$('setMask')) $('setMask').classList.remove('show'); });
-  $('setDisplayCap').addEventListener('change', () => { localStorage.setItem('dh_displayCap', $('setDisplayCap').value); if(LOG_TABS.includes(activeTab) || noiseView) refreshList({loading:true}); toast('展示条数已更新'); });
-  $('setMaxEntries').addEventListener('change', () => postConfig('maxEntries='+$('setMaxEntries').value));
-  $('setMaxFile').addEventListener('change', () => postConfig('maxFileBytes='+$('setMaxFile').value));
-  $('setNoiseEnabledCrypto').addEventListener('change', async () => {
-    await fetch('/api/noise/patterns?board=crypto&op=enable&on='+($('setNoiseEnabledCrypto').checked?'1':'0'),{method:'POST'});
-    toast('已保存'); refreshStats();
+  $('setClose').addEventListener('click',closeSettings);
+  $('setMask').addEventListener('click', (e) => { if(e.target===$('setMask')) closeSettings(); });
+  $('setDisplayCap').addEventListener('change', () => { localStorage.setItem('dh_displayCap', $('setDisplayCap').value); if(LOG_TABS.includes(activeTab) || noiseView) refreshList({loading:true}); toast('本浏览器展示条数已更新，未改设备配置'); });
+  $('setMaxEntries').addEventListener('change',()=>draftSet(['logging','maxEntries'],Number($('setMaxEntries').value)));
+  $('setMaxFile').addEventListener('change',()=>draftSet(['logging','maxFileBytes'],Number($('setMaxFile').value)));
+  for(const [id,board] of [['setNoiseEnabledCrypto','crypto'],['setNoiseEnabledSys','sys']])$(id).addEventListener('change',()=>draftSet(['noise',board,'enabled'],$(id).checked));
+  function addNoisePattern(board) {
+    const input=$(board==='sys'?'noisePatternInputSys':'noisePatternInputCrypto'),v=input.value;if(!v)return;
+    try {draftSet(['noise',board,'patterns'],[...settingsEditor.document().noise[board].patterns,v]);input.value='';}catch(e){settingsNotice(e.message);}
+  }
+  for(const [board,suffix] of [['crypto','Crypto'],['sys','Sys']]) {
+    $('noisePatternAdd'+suffix).addEventListener('click',()=>addNoisePattern(board));
+    $('noisePatternInput'+suffix).addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addNoisePattern(board);}});
+    $('noisePatterns'+suffix).addEventListener('click',e=>{const b=e.target.closest('[data-remove-pattern]');if(b)draftSet(['noise',board,'patterns'],settingsEditor.document().noise[board].patterns.filter(p=>p!==b.dataset.removePattern));});
+  }
+  for(const [id,path] of [['spoofJbOn',['spoof','jb','on']],['spoofAntiOn',['spoof','anti_debug','on']],['spoofDeviceOn',['spoof','device','on']]])$(id).addEventListener('change',()=>draftSet(path,$(id).checked));
+  for(const [kind,suffix] of [['paths','Path'],['schemes','Scheme'],['images','Image']]) {
+    const input=$('spoofJb'+suffix+'Input');const add=()=>{if(!input.value)return;draftSet(['spoof','jb',kind],[...settingsEditor.document().spoof.jb[kind],input.value]);input.value='';};
+    $('spoofJb'+suffix+'Add').addEventListener('click',add);input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();add();}});
+    $('spoofJb'+suffix+'s').addEventListener('click',e=>{const b=e.target.closest('[data-spoof-remove]');if(b)draftSet(['spoof','jb',kind],settingsEditor.document().spoof.jb[kind].filter(v=>v!==b.dataset.spoofRemove));});
+  }
+  $('spoofDeviceFields').addEventListener('change',e=>{if(e.target.dataset.devkey)draftSet(['spoof','device',e.target.dataset.devkey],e.target.value);});
+  $('spoofDeviceRandom').addEventListener('click',async()=>{
+    settingsBusy=true;settingsButtons();
+    try {
+      const r=await fetch('/api/app-settings/profile',{cache:'no-store'}),p=await r.json();if(!r.ok || p.ok!==true)throw new Error(p.error || '生成失败');
+      const d=settingsEditor.document();d.spoof.device={...d.spoof.device,...p.profile};
+      DHAppSettingsDraft.validate(d,settingsEditor.base.catalogue,settingsEditor.base.maxDocumentBytes);settingsEditor.edit(JSON.stringify(d,null,2));renderSettingsDraft();settingsNotice('已生成 '+p.label+' 草稿；未自动启用、未保存。');
+    }catch(e){settingsNotice(e.message);}finally{settingsBusy=false;settingsButtons();}
   });
-  $('setNoiseEnabledSys').addEventListener('change', async () => {
-    await fetch('/api/noise/patterns?board=sys&op=enable&on='+($('setNoiseEnabledSys').checked?'1':'0'),{method:'POST'});
-    toast('已保存'); refreshStats();
-  });
-  async function addNoisePattern(board){
-    const input = board==='sys' ? $('noisePatternInputSys') : $('noisePatternInputCrypto');
-    const v = input.value.trim(); if(!v) return;
-    const d = await fetchJSON('/api/noise/patterns?board='+board+'&op=add&text='+encodeURIComponent(v),{method:'POST'});
-    input.value=''; renderNoisePatterns(board, d.patterns||[]); refreshStats();
-  }
-  $('noisePatternAddCrypto').addEventListener('click', () => addNoisePattern('crypto'));
-  $('noisePatternAddSys').addEventListener('click', () => addNoisePattern('sys'));
-  $('noisePatternInputCrypto').addEventListener('keydown', (e) => { if(e.key==='Enter'){ e.preventDefault(); addNoisePattern('crypto'); } });
-  $('noisePatternInputSys').addEventListener('keydown', (e) => { if(e.key==='Enter'){ e.preventDefault(); addNoisePattern('sys'); } });
-  function onNoisePatternRemove(e) {
-    const rm = e.target.dataset && e.target.dataset.removePattern;
-    if (!rm) return;
-    const board = e.target.dataset.board || 'crypto';
-    fetchJSON('/api/noise/patterns?board='+board+'&op=remove&text='+encodeURIComponent(rm),{method:'POST'})
-      .then(d => { renderNoisePatterns(board, d.patterns||[]); refreshStats(); });
-  }
-  $('noisePatternsCrypto').addEventListener('click', onNoisePatternRemove);
-  $('noisePatternsSys').addEventListener('click', onNoisePatternRemove);
-
-  // 伪装/绕过 事件
-  $('spoofJbOn').addEventListener('change', () => postSpoof('group=jb&op=enable&on='+($('spoofJbOn').checked?'1':'0')));
-  $('spoofAntiOn').addEventListener('change', () => postSpoof('group=anti&op=enable&on='+($('spoofAntiOn').checked?'1':'0')));
-  $('spoofDeviceOn').addEventListener('change', () => postSpoof('group=device&op=enable&on='+($('spoofDeviceOn').checked?'1':'0')));
-  function addSpoofJb(kind){
-    const map = { scheme:'spoofJbSchemeInput', image:'spoofJbImageInput', path:'spoofJbPathInput' };
-    const input = $(map[kind] || map.path);
-    const v = input.value.trim(); if(!v) return;
-    input.value='';
-    postSpoof('group=jb&op=add_'+kind+'&text='+encodeURIComponent(v));
-  }
-  $('spoofJbPathAdd').addEventListener('click', () => addSpoofJb('path'));
-  $('spoofJbSchemeAdd').addEventListener('click', () => addSpoofJb('scheme'));
-  $('spoofJbImageAdd').addEventListener('click', () => addSpoofJb('image'));
-  $('spoofJbPathInput').addEventListener('keydown', (e) => { if(e.key==='Enter'){ e.preventDefault(); addSpoofJb('path'); } });
-  $('spoofJbSchemeInput').addEventListener('keydown', (e) => { if(e.key==='Enter'){ e.preventDefault(); addSpoofJb('scheme'); } });
-  $('spoofJbImageInput').addEventListener('keydown', (e) => { if(e.key==='Enter'){ e.preventDefault(); addSpoofJb('image'); } });
-  function onSpoofRemove(e){
-    const v = e.target.dataset && e.target.dataset.spoofRemove;
-    if (!v) return;
-    postSpoof('group=jb&op=remove_'+(e.target.dataset.kind||'path')+'&text='+encodeURIComponent(v));
-  }
-  $('spoofJbPaths').addEventListener('click', onSpoofRemove);
-  $('spoofJbSchemes').addEventListener('click', onSpoofRemove);
-  $('spoofJbImages').addEventListener('click', onSpoofRemove);
-  $('spoofDeviceRandom').addEventListener('click', () => postSpoof('group=device&op=randomize'));
-  $('spoofDeviceFields').addEventListener('change', (e) => {
-    const key = e.target.dataset && e.target.dataset.devkey;
-    if (!key) return;
-    postSpoof('group=device&op=set&key='+encodeURIComponent(key)+'&value='+encodeURIComponent(e.target.value.trim()));
-  });
+  $('settingsSave').addEventListener('click',saveSettings);
+  $('settingsReload').addEventListener('click',reloadSettings);
+  $('settingsDiscard').addEventListener('click',()=>{if(confirm('丢弃未保存草稿？')){settingsEditor.edit(JSON.stringify(settingsEditor.base.settings,null,2));renderSettingsDraft();settingsNotice('已丢弃草稿，未发送设备写入请求。');}});
   $('setClearAll').addEventListener('click', async () => {
-    if(!confirm('确定清空全部日志(内存 + 所有落盘段)? 不可恢复。')) return;
+    if(!confirm('仅清除此进程的本地缓存与落盘段，不删除 idhjd 已存历史。继续？')) return;
     await fetch('/api/clear',{method:'POST'});
     detailCache={}; selectedSeq=null; $('detail').innerHTML=EMPTY;
     listEntries=[]; listMaxSeq=0; listMinSeq=0; listHasMore=false; listLive=false;
     refreshStats(); refreshList({loading:true}); loadConfig();
   });
 
-  // 配置 JSON 编辑器(像 VSCode settings.json: 直接改 JSON 保存即应用; 按板块合并)
-  async function fetchSettingsText(){
-    const r = await fetch('/api/settings/export');
-    return JSON.stringify(await r.json(), null, 2);
-  }
-  async function loadRawCfg(force){
-    if(!force && $('rawCfgText').value.trim()) return;   // 有编辑内容则不覆盖, 除非显式重新载入
-    try { $('rawCfgText').value = await fetchSettingsText(); $('rawHint').textContent=''; }
-    catch(e){ $('rawHint').textContent = '载入失败: '+e.message; }
-  }
-  $('rawReload').addEventListener('click', () => loadRawCfg(true));
-  $('rawCopy').addEventListener('click', () => copyText($('rawCfgText').value));
-  $('rawDownload').addEventListener('click', () => {
-    const blob = new Blob([$('rawCfgText').value], {type:'application/json'});
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-    a.download = 'dh-settings.json'; document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(a.href); toast('已下载 dh-settings.json');
-  });
-  $('rawFile').addEventListener('change', (ev) => {
-    const f = ev.target.files && ev.target.files[0]; if(!f) return;
-    const rd = new FileReader();
-    rd.onload = () => { $('rawCfgText').value = rd.result; $('rawHint').textContent='已载入文件,检查后点保存并应用'; };
-    rd.readAsText(f); ev.target.value='';
-  });
-  $('rawSave').addEventListener('click', async () => {
-    const raw = $('rawCfgText').value.trim();
-    if(!raw){ toast('配置为空'); return; }
-    let obj; try { obj = JSON.parse(raw); } catch(e){ $('rawHint').textContent='JSON 错误: '+e.message; toast('JSON 格式错误'); return; }
-    if(typeof obj!=='object'||Array.isArray(obj)){ toast('顶层必须是对象'); return; }
-    const segs = ['capture','noise','spoof'].filter(k => obj[k]!==undefined);
-    if(!segs.length){ toast('没有可应用的板块(capture/noise/spoof)'); return; }
+  // Raw JSON is the SAME draft; all four sections are required and retained.
+  $('rawReload').addEventListener('click',reloadSettings);
+  $('rawCfgText').addEventListener('input',()=>{settingsEditor.edit($('rawCfgText').value);try{settingsEditor.document();settingsNotice('JSON 草稿有效，尚未保存。');}catch(e){settingsNotice(e.message);}settingsButtons();});
+  $('rawCopy').addEventListener('click',()=>copyText(settingsEditor.text));
+  $('rawDownload').addEventListener('click',downloadSettings);
+  $('rawFile').addEventListener('change',async ev=>{
+    const f=ev.target.files && ev.target.files[0];ev.target.value='';if(!f)return;
     try {
-      const r = await fetch('/api/settings/import',{method:'POST', body: JSON.stringify(obj)});
-      const j = await r.json();
-      if(j.error){ $('rawHint').textContent='应用失败: '+j.error; toast('应用失败'); return; }
-      $('rawHint').textContent = '已应用: '+((j.applied||[]).join(' / ')||'无');
-      toast('已保存并应用: '+((j.applied||[]).join(' / ')||'无'));
-      syncCapCheckboxes(); loadNoisePatterns(); loadSpoof(); refreshStats();
-      loadRawCfg(true);   // 回填服务端规范化后的完整配置
-    } catch(e){ $('rawHint').textContent='应用失败: '+e.message; toast('应用失败: '+e.message); }
+      if(f.size>settingsEditor.base.maxDocumentBytes)throw new Error('文件超过配置大小限制');
+      const sections=[...document.querySelectorAll('[data-import-section]:checked')].map(e=>e.dataset.importSection);
+      settingsEditor.import(await f.text(),sections);renderSettingsDraft();settingsNotice('已导入 '+sections.join(' / ')+' 到草稿；其他板块保持原样，未保存。');
+    }catch(e){settingsNotice('导入失败：'+e.message+'；原草稿保留。');}
   });
+  $('rawSave').addEventListener('click',()=>{try{settingsEditor.document();renderSettingsDraft();settingsNotice('JSON 校验通过；点击底部「保存到设备」才会写入。');}catch(e){settingsNotice(e.message);}});
   $('dumpRefresh').addEventListener('click', loadDumpImages);
   $('filesRefresh').addEventListener('click', () => loadFilesBrowser());
   $('filesUp').addEventListener('click', () => navigateFiles(filesParent));
@@ -1982,6 +2003,16 @@
   initSplitter($('symSplitter'), document.querySelector('#symPane .sym-img-pane'), $('symPane'));
   initSplitter($('filesSplitter'), document.querySelector('#filesPane .files-list-pane'), $('filesPane'));
   document.addEventListener('keydown', (e) => {
+    if($('setMask').classList.contains('show')) {
+      if(e.key==='Escape') {e.preventDefault();closeSettings();return;}
+      if(e.key==='Tab') {
+        const controls=[...$('setMask').querySelectorAll('button,input,select,textarea,summary')].filter(el=>!el.disabled && el.getClientRects().length);
+        const first=controls[0],last=controls.at(-1);
+        if(e.shiftKey && document.activeElement===first) {e.preventDefault();last.focus();}
+        else if(!e.shiftKey && document.activeElement===last) {e.preventDefault();first.focus();}
+      }
+      return;
+    }
     if (e.key==='Escape' && document.querySelector('.popover.show')) { closePopovers(); return; }
     const tag = (e.target && e.target.tagName) || '';
     if (tag==='INPUT' || tag==='TEXTAREA' || tag==='SELECT' || e.target.isContentEditable) {

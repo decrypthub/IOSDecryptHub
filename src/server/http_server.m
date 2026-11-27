@@ -29,6 +29,7 @@
 #import "dh_health.h"
 #import "dh_capture.h"
 #import "dh_capture_schema.h"
+#import "dh_app_settings_schema.h"
 #import "dh_event.h"
 #import "../session/idh_session_ipc.h"
 #import "dh_noise.h"
@@ -792,6 +793,8 @@ static void handle_connection(int fd) {
         if ([method isEqualToString:@"GET"]) {
             if ([path isEqualToString:@"/api/app-settings"]) {
                 handle_app_settings(fd, nil);
+            } else if ([path isEqualToString:@"/api/app-settings/profile"]) {
+                send_json(fd, 200, DHDeviceProfileGenerate());
             } else if ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"]) {
                 handle_index(fd);
             } else if ([path isEqualToString:@"/wechat-follow.png"]) {
