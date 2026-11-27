@@ -1,6 +1,7 @@
 // Per-App history; the internal controller name is not a session protocol.
 #import "DHSessionViewController.h"
 #import "DHAppHistoryModel.h"
+#import "DHCaptureSettingsViewController.h"
 #import "../src/session/idh_session_ipc.h"
 
 static NSString *historyText(id value) { return [value isKindOfClass:NSString.class] ? value : @""; }
@@ -40,6 +41,9 @@ static NSString *categoryText(NSUInteger category) {
     NSDictionary *_status;
     NSDictionary *_page;
     NSArray<NSDictionary *> *_events;
+    NSArray<NSDictionary *> *_visibleEvents;
+    BOOL _showToolProbes;
+    NSUInteger _toolProbeCount;
     NSNumber *_before;
     NSMutableArray<NSNumber *> *_newerCursors;
     NSTimer *_timer;
@@ -50,6 +54,7 @@ static NSString *categoryText(NSUInteger category) {
     UIBarButtonItem *_newerButton;
     UIBarButtonItem *_latestButton;
     UIBarButtonItem *_olderButton;
+    UIBarButtonItem *_pauseButton;
 }
 
 - (instancetype)initWithBundleId:(NSString *)bundleId name:(NSString *)name {
@@ -59,6 +64,7 @@ static NSString *categoryText(NSUInteger category) {
         self.title = name.length ? name : bundleId;
         _requests = dispatch_queue_create("com.iosdecrypthub.manager.app-history", DISPATCH_QUEUE_SERIAL);
         _events = @[];
+        _visibleEvents = @[];
         _newerCursors = [NSMutableArray array];
     }
     return self;
@@ -71,6 +77,14 @@ static NSString *categoryText(NSUInteger category) {
     _newerButton = [[UIBarButtonItem alloc] initWithTitle:@"较新" style:UIBarButtonItemStylePlain target:self action:@selector(newerPage)];
     _latestButton = [[UIBarButtonItem alloc] initWithTitle:@"最新" style:UIBarButtonItemStylePlain target:self action:@selector(latestPage)];
     _olderButton = [[UIBarButtonItem alloc] initWithTitle:@"更早" style:UIBarButtonItemStylePlain target:self action:@selector(olderPage)];
+    _pauseButton = [[UIBarButtonItem alloc] initWithTitle:@"暂停刷新" style:UIBarButtonItemStylePlain target:self action:@selector(toggleRefresh)];
+    self.navigationItem.rightBarButtonItem = _pauseButton;
+    if (!self.historyOnly) {
+        UIBarButtonItem *settings = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"slider.horizontal.3"]
+            style:UIBarButtonItemStylePlain target:self action:@selector(openHookSettings)];
+        settings.accessibilityLabel = @"Hook 设置";
+        self.navigationItem.rightBarButtonItems = @[_pauseButton, settings];
+    }
     self.toolbarItems = @[_newerButton,
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil], _latestButton,
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil], _olderButton];
@@ -106,7 +120,12 @@ static NSString *categoryText(NSUInteger category) {
         NSDictionary *page = IDHSessionRequest(request);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_loading = NO;
+            BOOL redraw = NO;
             if (DHHistoryPageIsValid(page, bundle)) {
+                NSDictionary *newStatus = [status[@"ok"] boolValue] ? status : nil;
+                redraw = ![self->_page isEqual:page] ||
+                    (self->_status != newStatus && ![self->_status isEqual:newStatus]) ||
+                    self->_errorText.length > 0 || navigation != 0;
                 // Commit page/cursor together only after successful readback.
                 // A failed older/newer request keeps the visible page intact.
                 if (navigation == 1) [self->_newerCursors addObject:self->_before ?: @0];
@@ -115,23 +134,43 @@ static NSString *categoryText(NSUInteger category) {
                 self->_before = cursor;
                 self->_page = page;
                 self->_events = [[page[@"events"] reverseObjectEnumerator] allObjects];
-                self->_status = [status[@"ok"] boolValue] ? status : nil;
+                [self rebuildVisibleEvents];
+                self->_status = newStatus;
                 self->_errorText = nil;
             } else {
+                redraw = !self->_errorText.length;
                 self->_errorText = @"读取失败，保留上次记录。请检查设备服务后重试。";
             }
             [self updateControls];
-            [self.tableView reloadData];
+            if (redraw) [self.tableView reloadData];
         });
     });
+}
+
+- (void)rebuildVisibleEvents {
+    NSMutableArray *visible = [NSMutableArray array];
+    _toolProbeCount = 0;
+    for (NSDictionary *event in _events) {
+        BOOL probe = DHHistoryIsToolProbe(event);
+        if (probe) _toolProbeCount++;
+        if (!probe || _showToolProbes) [visible addObject:event];
+    }
+    _visibleEvents = visible;
+}
+
+- (void)openHookSettings {
+    if (self.historyOnly) return;
+    [self.navigationController pushViewController:[[DHCaptureSettingsViewController alloc]
+        initWithBundleId:_bundleId name:self.title] animated:YES];
 }
 
 - (void)updateControls {
     _newerButton.enabled = !_loading && _newerCursors.count > 0;
     _latestButton.enabled = !_loading;
     _olderButton.enabled = !_loading && DHHistoryOlderCursor(_page) != nil;
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:(_paused ? @"继续刷新" : @"暂停刷新")
-        style:UIBarButtonItemStylePlain target:self action:@selector(toggleRefresh)];
+    // Stable control identity: polling must not replace a button mid-touch.
+    NSString *title = _paused ? @"继续刷新" : @"暂停刷新";
+    if (![_pauseButton.title isEqual:title]) _pauseButton.title = title;
 }
 - (void)toggleRefresh {
     _paused = !_paused;
@@ -156,7 +195,7 @@ static NSString *categoryText(NSUInteger category) {
 
 - (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 2 : _events.count;
+    return section == 0 ? (_toolProbeCount ? 3 : 2) : _visibleEvents.count;
 }
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     return section == 0 ? @"应用状态" : @"已保存记录";
@@ -166,6 +205,7 @@ static NSString *categoryText(NSUInteger category) {
     if (_errorText.length) return _errorText;
     if (!_page) return @"正在读取记录…";
     if (!_events.count) return @"暂无已保存记录。";
+    if (!_visibleEvents.count && _toolProbeCount) return @"本页工具相关探测已折叠，可在上方展开；记录未删除。更早记录仍可翻页查看。";
     NSString *mode = _before ? @"历史页" : (_paused ? @"刷新已暂停" : @"实时刷新");
     return [NSString stringWithFormat:@"共 %@ 条 · 当前 %lu 条 · %@。暂停刷新仅影响此页，不停止采集。",
         _page[@"summary"][@"count"], (unsigned long)_events.count, mode];
@@ -186,12 +226,16 @@ static NSString *categoryText(NSUInteger category) {
             if (_errorText.length) cell.detailTextLabel.text = @"连接未确认；保留上次记录";
             else if (agent) cell.detailTextLabel.text = [NSString stringWithFormat:@"Agent 已响应 · PID %@ · %@",agent[@"pid"],agent[@"agentBuild"]];
             else cell.detailTextLabel.text = @"当前无在线 Agent，已存记录仍可查看";
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = _bundleId;
             cell.detailTextLabel.text = _page ? [NSString stringWithFormat:@"%@ 条已保存记录",_page[@"summary"][@"count"]] : @"正在读取…";
+        } else {
+            cell.textLabel.text = [NSString stringWithFormat:@"工具相关探测 · %lu 条",(unsigned long)_toolProbeCount];
+            cell.detailTextLabel.text = _showToolProbes ? @"已展开，点按收起。按地址/路径归类，不认定来源。" : @"已折叠，点按展开。仅改变显示，不删除原始记录。";
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
     } else {
-        NSDictionary *event = _events[indexPath.row];
+        NSDictionary *event = _visibleEvents[indexPath.row];
         NSString *algorithm = historyText(event[@"algorithm"]);
         cell.textLabel.text = [NSString stringWithFormat:@"#%@ · %@", event[@"seq"], algorithm.length ? algorithm : categoryText([event[@"category"] unsignedIntegerValue])];
         NSString *operation = historyText(event[@"operation"]);
@@ -207,8 +251,11 @@ static NSString *categoryText(NSUInteger category) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 1 || indexPath.row >= _events.count) return;
-    NSData *raw = [NSJSONSerialization dataWithJSONObject:_events[indexPath.row]
+    if (indexPath.section == 0 && indexPath.row == 2 && _toolProbeCount) {
+        _showToolProbes = !_showToolProbes; [self rebuildVisibleEvents]; [self.tableView reloadData]; return;
+    }
+    if (indexPath.section != 1 || indexPath.row >= _visibleEvents.count) return;
+    NSData *raw = [NSJSONSerialization dataWithJSONObject:_visibleEvents[indexPath.row]
         options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
     if (!raw) return;
     DHHistoryEventDetail *detail = [DHHistoryEventDetail new];

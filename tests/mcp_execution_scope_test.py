@@ -15,6 +15,15 @@ root=Path(__file__).resolve().parent.parent
 text=(root/'src/server/mcp_server.m').read_text(encoding='utf-8')
 start=text.index('static BOOL tool_is_heavy')
 production=text[start:text.index('// MCP 协议分发',start)]
+agent=(root/'src/core/dh_session_agent.m').read_text(encoding='utf-8')
+tick=agent[agent.index('static void tick(void) {'):agent.index('BOOL dh_session_agent_start(void)')]
+maintenance=r'''
+static BOOL maintenanceQuiet=YES,maintenanceMode=YES,maintenanceThrows=NO;
+static BOOL announcePresence(void){if(maintenanceThrows)[NSException raise:@"OWN_MAINTENANCE" format:@"controlled"];return YES;}
+static BOOL IDHSessionModeEnabled(void){maintenanceQuiet &= dh_in_hook==1;return maintenanceMode;}
+static void setRecordingEnabled(__unused BOOL enabled){maintenanceQuiet &= dh_in_hook==1;}
+static void drain(void){maintenanceQuiet &= dh_in_hook==1;}
+'''+tick
 prefix=r'''
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
@@ -58,16 +67,21 @@ int main(void){@autoreleasepool{
   }
  });
  BOOL concurrent=atomic_load(&failures)==0;
+ BOOL maintenanceRestored=YES;
+ for(NSNumber *flag in @[@0,@1,@7]){
+  for(NSNumber *mode in @[@YES,@NO]){dh_in_hook=flag.intValue;maintenanceMode=mode.boolValue;tick();maintenanceRestored &= dh_in_hook==flag.intValue;}
+  dh_in_hook=flag.intValue;maintenanceThrows=YES;@try{tick();maintenanceRestored=NO;}@catch(NSException *e){maintenanceRestored &= [e.name isEqual:@"OWN_MAINTENANCE"] && dh_in_hook==flag.intValue;}maintenanceThrows=NO;
+ }
  NSDictionary *facts=@{@"targetExecutesOutsideTransportGuard":@(target),
   @"readAndSettingsStayQuiet":@(quiet),@"exactPriorTLSRestored":@(restored),
   @"nestedScopeRestored":@(nested),@"exceptionScopeRestored":@(exceptions),
-  @"concurrent200Scopes":@(concurrent)};
+  @"concurrent200Scopes":@(concurrent),@"maintenanceQuietAndRestored":@((BOOL)(maintenanceQuiet&&maintenanceRestored))};
  NSData *data=[NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys error:NULL];fwrite(data.bytes,1,data.length,stdout);putchar(10);
- return target&&quiet&&restored&&nested&&exceptions&&concurrent?0:1;
+ return target&&quiet&&restored&&nested&&exceptions&&concurrent&&maintenanceQuiet&&maintenanceRestored?0:1;
 }}
 '''
 build=root/'build';build.mkdir(exist_ok=True)
-p=build/'mcp_execution_scope_test.m';p.write_text(prefix+production+main,encoding='utf-8')
+p=build/'mcp_execution_scope_test.m';p.write_text(prefix+production+maintenance+main,encoding='utf-8')
 binary=build/'mcp_execution_scope_test'
 subprocess.run(['xcrun','clang','-fobjc-arc','-fblocks','-Wall','-Wextra','-Werror',
                 '-framework','Foundation',str(p),'-o',str(binary)],check=True)

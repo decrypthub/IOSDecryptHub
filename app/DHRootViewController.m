@@ -350,8 +350,7 @@ typedef NS_ENUM(NSInteger, DHFilter) {
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
     UIAction *history = [UIAction actionWithTitle:@"查看记录" image:[UIImage systemImageNamed:@"list.bullet.rectangle"]
                                     identifier:nil handler:^(__unused UIAction *a) {
-        [weakSelf.navigationController pushViewController:[[DHSessionViewController alloc]
-            initWithBundleId:app.bundleID name:app.name] animated:YES];
+        [weakSelf showHistoryForApp:app];
     }];
     if (app.historyOnly) return [UIMenu menuWithChildren:@[history]];
     [items addObject:[UIAction actionWithTitle:@"Hook 设置" image:[UIImage systemImageNamed:@"slider.horizontal.3"]
@@ -382,8 +381,12 @@ typedef NS_ENUM(NSInteger, DHFilter) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section >= self.sections.count || indexPath.row >= self.sections[indexPath.section].count) return;
     DHAppInfo *app = self.sections[indexPath.section][indexPath.row];
-    UIViewController *detail = app.historyOnly ? [[DHSessionViewController alloc] initWithBundleId:app.bundleID name:app.name] :
-        [[DHCaptureSettingsViewController alloc] initWithBundleId:app.bundleID name:app.name];
+    [self showHistoryForApp:app];
+}
+
+- (void)showHistoryForApp:(DHAppInfo *)app {
+    DHSessionViewController *detail = [[DHSessionViewController alloc] initWithBundleId:app.bundleID name:app.name];
+    detail.historyOnly = app.historyOnly;
     [self.navigationController pushViewController:detail animated:YES];
 }
 

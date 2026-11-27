@@ -2,6 +2,19 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include <math.h>
 
+// Classification by metadata, not proof of the caller's identity. Display only.
+static inline BOOL DHHistoryIsToolProbe(NSDictionary *event) {
+    NSString *algorithm = [event[@"algorithm"] isKindOfClass:NSString.class] ? [event[@"algorithm"] lowercaseString] : @"";
+    NSString *detail = [event[@"detail"] isKindOfClass:NSString.class] ? event[@"detail"] : @"";
+    NSInteger category = [event[@"category"] integerValue];
+    if (category == 6 && [algorithm isEqual:@"socket"] && [event[@"operation"] isEqual:@"connect"])
+        return [detail rangeOfString:@"^fd=[0-9]+ (127\\.0\\.0\\.1|\\[::1\\]):8088([[:space:]]|$)" options:NSRegularExpressionSearch].location != NSNotFound;
+    if ((category != 4 && category != 5) || ![@[@"access",@"stat",@"lstat",@"open",@"openat"] containsObject:algorithm]) return NO;
+    for (NSString *path in @[@"/var/jb/usr/lib/IOSDecryptHub/config",@"/private/var/db/idhjd-v1",@"/var/db/idhjd-v1",@"/rootfs/private/var/db/idhjd-v1"])
+        if ([detail isEqual:path] || [detail hasPrefix:[path stringByAppendingString:@"/"]]) return YES;
+    return NO;
+}
+
 // Read-only, bounded App history. No session lifecycle or target-side mutation.
 static inline NSDictionary *DHHistoryReadRequest(NSString *bundle, NSNumber *before) {
     NSMutableDictionary *arguments = [@{@"bundle_id":bundle, @"limit":@100} mutableCopy];

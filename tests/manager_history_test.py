@@ -18,7 +18,9 @@ def method(source, signature):
     return source[start:start+1+following.start()] if following else source[start:source.rindex('@end')]
 
 modern = '- (void)loadPageBefore:' in history
+grouping = '- (void)rebuildVisibleEvents {' in history
 loader = method(history, '- (void)loadPageBefore:' if modern else '- (void)refresh {')
+loader += method(history, '- (void)rebuildVisibleEvents {') if grouping else '\n- (void)rebuildVisibleEvents {}\n'
 catalog_methods = method(catalog, '- (void)reload {')
 if '- (NSArray<DHAppInfo *> *)catalogIncludingHistory' in catalog:
     catalog_methods += method(catalog, '- (NSArray<DHAppInfo *> *)catalogIncludingHistory')
@@ -35,10 +37,11 @@ prefix = r'''
 @end
 @implementation DHAppInfo @end
 @interface FixtureTable : NSObject
+@property NSUInteger reloadCount;
 - (void)reloadData;
 @end
 @implementation FixtureTable
-- (void)reloadData {}
+- (void)reloadData { self.reloadCount++; }
 @end
 static NSArray *DHInstalledApps(void) {
  DHAppInfo *live=[DHAppInfo new];live.bundleID=@"live";live.name=@"Real name";
@@ -76,10 +79,12 @@ static NSDictionary *IDHSessionRequest(NSDictionary *request) {
 @public
  NSString *_bundleId;NSDictionary *_status;NSDictionary *_session;NSDictionary *_page;
  NSArray *_events;NSString *_selected;NSNumber *_before;NSMutableArray *_newerCursors;
+ NSArray *_visibleEvents;BOOL _showToolProbes;NSUInteger _toolProbeCount;
  dispatch_queue_t _requests;BOOL _loading;BOOL _working;BOOL _paused;NSString *_errorText;
 }
 @property(strong) FixtureTable *tableView;
 - (void)updateControls;
+- (void)rebuildVisibleEvents;
 @end
 @implementation HistoryFixture
 - (instancetype)init { if((self=[super init])){_bundleId=@"gone";_events=@[];_newerCursors=[NSMutableArray array];_requests=dispatch_queue_create("owned.history.fixture",0);self.tableView=[FixtureTable new];}return self; }
@@ -98,7 +103,7 @@ int main(void){@autoreleasepool{
  [catalog reload];
  BOOL selectable=catalog.allApps.count==2 && [catalog.allApps[1] historyOnly] && [[catalog.allApps[1] bundleID] isEqual:@"gone"] && [[catalog.allApps[0] name] isEqual:@"Real name"];
  HistoryFixture *c=[HistoryFixture new];
- BOOL history=NO,requestBounded=NO,failureAtomic=NO,paging=NO,pageGuards=NO;
+ BOOL history=NO,requestBounded=NO,failureAtomic=NO,paging=NO,pageGuards=NO,stablePoll=NO,probeGrouping=NO;
 #if MODERN
  [c loadPageBefore:nil navigation:0];
 #else
@@ -106,6 +111,13 @@ int main(void){@autoreleasepool{
 #endif
  BOOL finished=settle(c);
  history=finished && c->_events.count==2 && [c->_events[0][@"inputHex"] isEqual:@"0102"];
+ NSUInteger renders=c.tableView.reloadCount;
+#if MODERN
+ [c loadPageBefore:nil navigation:0];
+#else
+ [c refresh];
+#endif
+ settle(c);stablePoll=c.tableView.reloadCount==renders;
 #if MODERN
  history=finished && c->_events.count==2 && [c->_events[1][@"inputHex"] isEqual:@"0102"];
  NSDictionary *request=requests.firstObject;
@@ -124,15 +136,24 @@ int main(void){@autoreleasepool{
  bad=[c->_page mutableCopy];bad[@"ok"]=@1;pageGuards &= !DHHistoryPageIsValid(bad,@"gone");
  bad=[c->_page mutableCopy];bad[@"oldestSeq"]=@20;pageGuards &= !DHHistoryPageIsValid(bad,@"gone");
 #endif
- NSDictionary *facts=@{@"recordedOnlyAppSelectable":@(selectable),@"readsEventsWithoutSessionOrAgent":@(history),@"requestIsReadOnlyAndBounded":@(requestBounded),@"failedNavigationKeepsPageAndCursor":@(failureAtomic),@"olderNewerLatestNavigation":@(paging),@"wrongBundleAndInvalidSequenceRejected":@(pageGuards)};
+ #if GROUPING
+ NSDictionary *probe=@{@"seq":@99,@"category":@6,@"algorithm":@"SOCKET",@"operation":@"connect",@"detail":@"fd=9 127.0.0.1:8088 result=ok"};
+ NSDictionary *business=@{@"seq":@100,@"category":@6,@"algorithm":@"SOCKET",@"operation":@"connect",@"detail":@"fd=9 127.0.0.1:18080 result=ok"};
+ NSArray *raw=@[probe,business];c->_events=raw;c->_showToolProbes=NO;[c rebuildVisibleEvents];
+ probeGrouping=c->_events==raw && c->_visibleEvents.count==1 && c->_toolProbeCount==1 && [c->_visibleEvents[0] isEqual:business];
+ c->_showToolProbes=YES;[c rebuildVisibleEvents];probeGrouping &= c->_visibleEvents.count==2 && [c->_events isEqual:raw];
+ probeGrouping &= DHHistoryIsToolProbe(@{@"category":@5,@"algorithm":@"stat",@"detail":@"/var/jb/usr/lib/IOSDecryptHub/config/enabledBundles.plist"});
+ probeGrouping &= !DHHistoryIsToolProbe(@{@"category":@5,@"algorithm":@"stat",@"detail":@"/var/jb/usr/lib/IOSDecryptHub/config-other"});
+ #endif
+ NSDictionary *facts=@{@"recordedOnlyAppSelectable":@(selectable),@"readsEventsWithoutSessionOrAgent":@(history),@"requestIsReadOnlyAndBounded":@(requestBounded),@"failedNavigationKeepsPageAndCursor":@(failureAtomic),@"olderNewerLatestNavigation":@(paging),@"wrongBundleAndInvalidSequenceRejected":@(pageGuards),@"unchangedPollDoesNotRedraw":@(stablePoll),@"probeGroupingPreservesRawRecords":@(probeGrouping)};
  NSData *data=[NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys error:NULL];fwrite(data.bytes,1,data.length,stdout);putchar(10);
- return selectable&&history&&requestBounded&&failureAtomic&&paging&&pageGuards?0:1;
+ return selectable&&history&&requestBounded&&failureAtomic&&paging&&pageGuards&&stablePoll&&probeGrouping?0:1;
 }}
 '''
 with tempfile.TemporaryDirectory(prefix='idh-manager-history-') as temp:
     folder=Path(temp);source=folder/'probe.m';binary=folder/'probe'
     source.write_text(prefix+catalog_methods+transport+model+loader+main,encoding='utf-8')
     subprocess.run(['xcrun','clang','-fobjc-arc','-fblocks','-Wall','-Wextra','-Werror',
-                    '-DMODERN='+str(int(modern)),'-framework','Foundation','-framework','CoreFoundation',
+                    '-DMODERN='+str(int(modern)),'-DGROUPING='+str(int(grouping)),'-framework','Foundation','-framework','CoreFoundation',
                     str(source),'-o',str(binary)],check=True)
     raise SystemExit(subprocess.run([str(binary)]).returncode)

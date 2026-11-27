@@ -248,13 +248,22 @@ static BOOL announcePresence(void) {
 }
 
 static void tick(void) {
-    BOOL inScope = announcePresence();
-    if (!inScope || !IDHSessionModeEnabled()) {
-        setRecordingEnabled(NO);
-        return;
+    // Cover the entire maintenance transaction, including the mode-file read
+    // after announcePresence restores its own scope. Explicit target tools
+    // still enter their separate dispatch_tool_scoped execution scope.
+    int saved = dh_in_hook;
+    dh_in_hook = 1;
+    @try {
+        BOOL inScope = announcePresence();
+        if (!inScope || !IDHSessionModeEnabled()) {
+            setRecordingEnabled(NO);
+            return;
+        }
+        setRecordingEnabled(YES);
+        drain();
+    } @finally {
+        dh_in_hook = saved;
     }
-    setRecordingEnabled(YES);
-    drain();
 }
 
 BOOL dh_session_agent_start(void) {
