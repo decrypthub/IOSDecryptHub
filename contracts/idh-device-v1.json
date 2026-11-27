@@ -1,0 +1,66 @@
+{
+  "protocol": "idh.device/1",
+  "endpoint": "POST /api/device",
+  "request": {
+    "protocol": "idh.device/1",
+    "requestId": "nonempty string <=128 UTF-8 bytes",
+    "operation": "existing domain operation ID or capabilities.list",
+    "arguments": "object; existing operation schema, no CLI/UI/MCP fields"
+  },
+  "success": {
+    "protocol": "idh.device/1",
+    "requestId": "exact request ID",
+    "ok": true,
+    "data": "domain result object"
+  },
+  "failure": {
+    "protocol": "idh.device/1",
+    "requestId": "request ID or null for malformed input",
+    "ok": false,
+    "error": {
+      "code": "stable domain code",
+      "message": "human readable message",
+      "details": "optional object"
+    }
+  },
+  "catalogue": {
+    "operation": "capabilities.list",
+    "arguments": {
+      "bundleId": "optional; select actual registered Agent",
+      "processGeneration": "optional exact generation"
+    },
+    "data": {
+      "operations": [
+        {
+          "name": "existing operation ID",
+          "description": "domain description",
+          "inputSchema": "JSON schema object",
+          "readOnly": "actual boolean",
+          "requiresProcess": "actual boolean"
+        }
+      ],
+      "source": "device / selected process identity, explicit unavailable state"
+    }
+  },
+  "bounds": {
+    "requestBytes": 65536,
+    "responseBytes": 4194304
+  },
+  "transport": {
+    "malformed_http": 400,
+    "valid_operation_response_http": 200,
+    "missing_route_http": 404,
+    "no_jsonrpc_mcp_fields": true
+  },
+  "contract": {
+    "contractVersion": 3,
+    "settingsSchemaVersion": 2,
+    "ipcProtocol": 3,
+    "deviceApiVersion": 1,
+    "minimumOSVersion": "15.0",
+    "productVersion": "2.0.0"
+  },
+  "cliVersion": "1.0.0",
+  "compatibility": "none; jailbreak /api/mcp and in-process MCP/page are removed, not retained as fallback; independent TrollStore remains outside this task",
+  "authority": "native contracts/idh-device-v1.json; copied byte-identically to CLI, never cross-repo runtime imports"
+}
