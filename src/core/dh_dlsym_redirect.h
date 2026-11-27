@@ -16,11 +16,12 @@
 extern "C" {
 #endif
 
-// 将 rebind 表里的 {name, replacement} 登记为 dlsym 重定向候选(安装 hook 时调用)。
+// 登记 built-in rebinding；名称和 original slot 必须具有 Agent 静态生命周期。
 void dh_dlsym_register_rebindings(const struct rebinding *r, size_t n);
 
-// dlsym hook 内: 若 symbol 已登记则返回 wrapper, 否则 NULL(调用方继续用 orig 结果)。
-void *dh_dlsym_redirect_lookup(const char *symbol);
+// 只对真实解析成功且与 original 同提供者的入口返回 wrapper。
+// original 尚未就绪时由 resolved 初始化；未注册/缺失/递归/不同提供者返回 NULL。
+void *dh_dlsym_redirect_lookup(const char *symbol, void *resolved);
 
 #ifdef __cplusplus
 }

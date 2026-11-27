@@ -12,9 +12,9 @@ extern "C" {
 void dh_install_webkit_hooks(void);
 
 // P1 可选 JS 网络探针配置 (默认关闭)。confPath = Documents/.dh_webkit_probe.conf。
-void dh_webkit_probe_load(NSString *confPath);
+void dh_webkit_probe_reset(void);
 NSDictionary *dh_webkit_probe_snapshot(void);
-void dh_webkit_probe_set_config(NSDictionary *changes);
+BOOL dh_webkit_probe_set_config(NSDictionary *changes);
 BOOL dh_webkit_probe_enabled(void);
 
 #ifdef __cplusplus

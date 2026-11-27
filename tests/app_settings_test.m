@@ -10,6 +10,15 @@ int main(int argc,char **argv) {assert(argc==2);@autoreleasepool {
  NSString *path=@(argv[1]),*bundle=@"com.idh.fixture",*g1=@"00000000-0000-4000-8000-000000000001",*g2=@"00000000-0000-4000-8000-000000000002";
  [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
  NSDictionary *defaults=DHAppSettingsDefault();assert(DHAppSettingsValidate(defaults));assert(DHCaptureGroupKeys().count==17 && DH_OPERATION_COUNT==40);
+ NSMutableSet *identifiers=[NSMutableSet new];
+ for(NSUInteger i=0;i<100;i++) {
+  NSDictionary *generated=DHDeviceProfileGenerate(),*profile=generated[@"profile"];assert([generated[@"ok"] boolValue] && profile.count==6 && !profile[@"on"]);
+  NSMutableDictionary *next=copy(defaults);[next[@"spoof"][@"device"] addEntriesFromDictionary:profile];assert(DHAppSettingsValidate(next));assert(![next[@"spoof"][@"device"][@"on"] boolValue]);
+  assert(![identifiers containsObject:profile[@"idfv"]] && ![profile[@"idfv"] isEqual:profile[@"idfa"]]);[identifiers addObject:profile[@"idfv"]];
+  NSDictionary *pairs=@{@"iPhone16,1":@"D83AP",@"iPhone14,7":@"D27AP",@"iPhone14,5":@"D17AP"};assert([pairs[profile[@"hw_machine"]] isEqual:profile[@"hw_model"]]);assert([profile[@"os_version"] isEqual:@"18.2.1"]);
+  assert([next[@"capture"] isEqual:defaults[@"capture"]] && [next[@"noise"] isEqual:defaults[@"noise"]] && [next[@"logging"] isEqual:defaults[@"logging"]]);
+ }
+ puts("PASS100 generated device drafts: coherent pairs/UUIDs/current-schema; never enables or changes other sections");
  NSUInteger leaves=0;for(NSDictionary *group in DHCaptureCatalogue()) {assert([group[@"leaves"] count]>0);leaves+=[group[@"leaves"] count];}assert(leaves==48);
  NSMutableDictionary *draft=copy(defaults);draft[@"capture"][@"groups"][@"HMAC"][@"leaves"][@"HMAC_STREAM"]=@NO;
  draft[@"capture"][@"groups"][@"HMAC"][@"enabled"]=@NO;assert(DHAppSettingsValidate(draft));

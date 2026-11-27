@@ -3223,19 +3223,20 @@ static NSArray *tool_definitions(void) {
         },
         @{
             @"name": @"get_webkit_probe",
-            @"description": @"Get the optional WKWebView JS network probe config. Default disabled. When enabled, newly created WKWebViews get a document-start script that reports fetch/XHR/WebSocket/sendBeacon to the host event feed as algorithm WEBKIT-PROBE.",
+            @"description": @"Read the explicit process-lifetime WKWebView JS task. Default disabled, never persisted or restored from local preferences. When enabled, newly created WKWebViews get a document-start script that reports fetch/XHR/WebSocket/sendBeacon to the host event feed as algorithm WEBKIT-PROBE.",
             @"inputSchema": @{@"type": @"object", @"properties": @{}},
         },
         @{
             @"name": @"set_webkit_probe",
-            @"description": @"Configure the optional WKWebView JS network probe. Changes affect newly created WKWebViews; reload the page or recreate the WebView. Domain allow/deny entries match hostname or subdomains. redact=true replaces Cookie/Authorization/token-like header values.",
+            @"description": @"Configure the explicit process-lifetime WKWebView JS task; never saves App settings. Requires exact process_generation and all four config fields. Only newly created WKWebViews get scripts; disable stops host reports; recreate WebViews to remove scripts. Domain allow/deny entries match hostname or subdomains. redact=true replaces Cookie/Authorization/token-like header values.",
             @"inputSchema": @{
-                @"type": @"object",
+                @"type": @"object",@"additionalProperties":@NO,@"required":@[@"process_generation",@"enabled",@"redact",@"allow",@"deny"],
                 @"properties": @{
+                    @"process_generation":@{@"type":@"string"},
                     @"enabled": @{@"type": @"boolean", @"description": @"Enable document-start JS probe"},
                     @"redact":  @{@"type": @"boolean", @"description": @"Redact sensitive header values (default true)"},
-                    @"allow":   @{@"type": @"array", @"items": @{@"type": @"string"}, @"description": @"Optional allowlist of hostnames; empty means all"},
-                    @"deny":    @{@"type": @"array", @"items": @{@"type": @"string"}, @"description": @"Optional denylist of hostnames"},
+                    @"allow":   @{@"type": @"array", @"maxItems":@16,@"uniqueItems":@YES, @"items": @{@"type": @"string",@"minLength":@1,@"maxLength":@253}, @"description": @"Optional allowlist of hostnames; empty means all"},
+                    @"deny":    @{@"type": @"array", @"maxItems":@16,@"uniqueItems":@YES, @"items": @{@"type": @"string",@"minLength":@1,@"maxLength":@253}, @"description": @"Optional denylist of hostnames"},
                 },
             },
         },
@@ -3548,21 +3549,9 @@ static NSDictionary *tool_get_webkit_probe(NSDictionary *args) {
 }
 
 static NSDictionary *tool_set_webkit_probe(NSDictionary *args) {
-    if (![args isKindOfClass:[NSDictionary class]]) return tool_err(@"missing arguments");
-    NSMutableDictionary *changes = [NSMutableDictionary dictionary];
-    if (args[@"enabled"] != nil) changes[@"enabled"] = [args[@"enabled"] boolValue] ? @YES : @NO;
-    if (args[@"redact"] != nil)  changes[@"redact"]  = [args[@"redact"] boolValue] ? @YES : @NO;
-    for (NSString *field in @[@"allow", @"deny"]) {
-        id value = args[field];
-        if (![value isKindOfClass:[NSArray class]]) continue;
-        NSMutableArray<NSString *> *items = [NSMutableArray array];
-        for (id item in value)
-            if ([item isKindOfClass:[NSString class]] && [item length])
-                [items addObject:item];
-        changes[field] = items;
-    }
-    if (!changes.count) return tool_err(@"missing one of: enabled, redact, allow, deny");
-    dh_webkit_probe_set_config(changes);
+    if(![args isKindOfClass:NSDictionary.class] || args.count!=5 || ![args[@"process_generation"] isEqual:DHProcessGeneration()])return tool_err(@"missing or stale process_generation or invalid probe fields");
+    NSMutableDictionary *changes=[args mutableCopy];[changes removeObjectForKey:@"process_generation"];
+    if(!dh_webkit_probe_set_config(changes))return tool_err(@"invalid probe config: enabled/redact booleans and allow/deny unique hostname arrays (max16 entries,253 characters each) required");
     return tool_ok(dh_webkit_probe_snapshot());
 }
 

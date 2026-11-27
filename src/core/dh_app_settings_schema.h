@@ -9,3 +9,6 @@ NSDictionary *DHAppSettingsDefault(void);
 NSDictionary *DHAppSettingsValidate(id value);
 NSDictionary *DHAppSettingsImportSections(NSDictionary *current, id document, NSArray *sections);
 NSDictionary *DHAppSpoofDefault(void);
+
+// Pure draft generator. Never enables, persists, or applies App settings.
+NSDictionary *DHDeviceProfileGenerate(void);

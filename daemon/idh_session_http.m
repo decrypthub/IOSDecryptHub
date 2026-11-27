@@ -1,3 +1,4 @@
+#import "../src/core/dh_app_settings_schema.h"
 #import "idh_session_http.h"
 #import "idh_session_service.h"
 #import "../src/session/idh_mcp_result.h"
@@ -13,6 +14,7 @@
 
 static NSArray *tools(void) {
     return @[
+        @{@"name":@"generate_device_profile",@"description":@"Generate six device-profile draft fields without enabling, saving or applying any setting.",@"inputSchema":@{@"type":@"object",@"additionalProperties":@NO,@"properties":@{}}},
         @{@"name":@"get_app_settings",@"description":@"Read complete schema2 App settings, revision, active process generations, actual acknowledgements and Hook methods.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId"],@"additionalProperties":@NO,@"properties":@{@"bundleId":@{@"type":@"string"}}}},
         @{@"name":@"set_app_settings",@"description":@"Atomically save one complete schema2 settings document using revision and the exact observed process-generation set. Does not restart Apps. No old-schema conversion.",
@@ -421,6 +423,7 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
         sendHTTP(fd, 200, @"OK", health);
         return;
     }
+    BOOL profileRead=[method isEqualToString:@"GET"] && [path isEqualToString:@"/api/device-profile"];
     BOOL sessionRead = [method isEqualToString:@"GET"] && [path isEqualToString:@"/api/sessions"];
     BOOL settingsRoute = [target isEqualToString:@"/api/session-settings"];
     BOOL settingsRead = settingsRoute && [method isEqualToString:@"GET"];
@@ -433,12 +436,12 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     BOOL scopeRead = scopeRoute && [method isEqualToString:@"GET"];
     BOOL relaunchRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/relaunch"];
     BOOL clearRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/clear"];
-    if (!sessionRead && !settingsRoute && !appsRead && !scopeRoute && !relaunchRoute && !clearRoute &&
+    if (!profileRead && !sessionRead && !settingsRoute && !appsRead && !scopeRoute && !relaunchRoute && !clearRoute &&
         !toolsRoute && !captureRoute && ![path isEqualToString:@"/api/mcp"]) {
         sendHTTP(fd, 404, @"Not Found", nil);
         return;
     }
-    if (!sessionRead && !settingsRead && !appsRead && !scopeRead && !toolsRoute && ![method isEqualToString:@"POST"]) {
+    if (!profileRead && !sessionRead && !settingsRead && !appsRead && !scopeRead && !toolsRoute && ![method isEqualToString:@"POST"]) {
         sendHTTP(fd, 405, @"Method Not Allowed", nil);
         return;
     }
@@ -466,6 +469,7 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
         serveToolProxy(fd, method, target, path, headers, incoming, NSMaxRange(end), service, stateQueue);
         return;
     }
+    if (profileRead) { sendHTTP(fd,200,@"OK",DHDeviceProfileGenerate());return; }
     if (captureRead) {
         __block NSDictionary *snapshot;
         dispatch_sync(stateQueue, ^{ snapshot = [service appSettingsForBundle:captureBundle]; });

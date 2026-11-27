@@ -64,14 +64,14 @@ static void dh_bootstrap(void) {
     dh_capture_init();
     dh_noise_init();
     dh_spoof_init();
-    dh_webkit_probe_load([docsDir stringByAppendingPathComponent:@".dh_webkit_probe.conf"]);
+    dh_webkit_probe_reset();
 #if DH_DEVICE_SESSIONS
     dh_session_agent_prepare();
 #endif
     // 安装 hook —— 尽早完成, 否则早期发生的加解密会漏抓.
     dh_install_all_hooks();
-    dh_diag_append(DH_DIAG_GENERAL, "INFO", "hook 安装完成 (Digest/HMAC/对称/非对称/KDF/EVP/文件/系统)");
-    NSLog(@"[IOSDecryptHub] hook 已全部安装 (Digest / HMAC / 对称 / 非对称 / KDF / EVP / 文件 / 系统 / dlsym)");
+    dh_diag_append(DH_DIAG_GENERAL, "INFO", "Hook初始化流程结束；原入口就绪状态见实时回执，不代表所有路径已覆盖");
+    NSLog(@"[IOSDecryptHub] Hook初始化流程结束；原入口可用性见实时回执");
 
     // 本地 HTTP 服务放到后台起: constructor 处在宿主 launch 的看门狗预算里
     // (实测 B站 launch 阶段被 0x8badf00d 杀掉), 起 socket/线程不该抢这段时间。

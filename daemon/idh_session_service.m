@@ -641,6 +641,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return @{@"ok": @YES, @"sessions": items};
     }
     if ([tool isEqualToString:@"get_process_identity"]) return [self processIdentity:arguments];
+    if ([tool isEqual:@"generate_device_profile"]) return DHDeviceProfileGenerate();
     if ([tool isEqual:@"get_app_settings"])
         return [self appSettingsForBundle:arguments[@"bundleId"]];
     if ([tool isEqual:@"set_app_settings"])

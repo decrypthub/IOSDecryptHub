@@ -302,6 +302,18 @@ static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draf
     } else {record=_draft[@"logging"];title=@"日志保留";fields=@[@{@"key":@"maxEntries",@"title":@"每类内存条数（1至20000）",@"type":@"number"},@{@"key":@"maxFileBytes",@"title":@"单文件字节上限（0不限；另留3个备份）",@"type":@"number"}];}
     DHSettingFieldsController *editor=[[DHSettingFieldsController alloc] initWithStyle:UITableViewStyleInsetGrouped];editor.title=title;editor.record=record;editor.fields=fields;__weak typeof(self) weakSelf=self;
     editor.updateField=^BOOL(NSString *key,id value){typeof(self) strongSelf=weakSelf;if(!strongSelf)return NO;id old=record[key];record[key]=value;if(!DHAppSettingsValidate(strongSelf->_draft)){record[key]=old;return NO;}[strongSelf updateSave];return YES;};
+    if (extra==1 && path.row==2) {
+        __weak DHSettingFieldsController *weakEditor=editor;
+        editor.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"随机草稿" style:UIBarButtonItemStylePlain target:nil action:nil];
+        editor.navigationItem.rightBarButtonItem.primaryAction=[UIAction actionWithHandler:^(__unused UIAction *action) {
+            typeof(self) strongSelf=weakSelf;DHSettingFieldsController *visible=weakEditor;
+            if(!strongSelf || !visible || strongSelf->_working)return;
+            NSDictionary *saved=policyCopy(record);[record addEntriesFromDictionary:DHDeviceProfileGenerate()[@"profile"]];
+            if(!DHAppSettingsValidate(strongSelf->_draft)){[record removeAllObjects];[record addEntriesFromDictionary:saved];return;}
+            [strongSelf updateSave];[visible.tableView reloadData];
+        }];
+        UILabel *note=[UILabel new];note.text=@"随机生成六个草稿字段；不会自动启用或保存。检查后返回上一页保存配置。";note.numberOfLines=0;note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];note.textColor=UIColor.secondaryLabelColor;note.frame=CGRectMake(0,0,self.view.bounds.size.width,85);editor.tableView.tableFooterView=note;
+    }
     [self.navigationController pushViewController:editor animated:YES];
 }
 - (void)importJSON {

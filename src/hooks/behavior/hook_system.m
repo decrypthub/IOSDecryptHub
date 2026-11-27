@@ -58,9 +58,9 @@ static NSString *dh_dlsym_handle_desc(void *handle) {
 }
 
 // OpenSSL 3 初始化/provider load 会 dlsym 自身符号; 若重定向到 wrapper 会崩.
-static int dh_dlsym_skip_redirect(void) {
+static int dh_dlsym_skip_redirect(void *caller) {
     Dl_info info;
-    void *ra = __builtin_return_address(0);
+    void *ra = caller;
     if (!ra || dladdr(ra, &info) == 0 || !info.dli_fname) return 0;
     const char *f = info.dli_fname;
     return (strstr(f, "libcrypto") || strstr(f, "libssl")) ? 1 : 0;
@@ -69,8 +69,15 @@ static int dh_dlsym_skip_redirect(void) {
 static void *(*orig_dlsym)(void *, const char *);
 static void *hooked_dlsym(void *handle, const char *symbol) {
     void *real = orig_dlsym(handle, symbol);
-    void *redirect = (!dh_in_hook && !dh_dlsym_skip_redirect() && symbol)
-        ? dh_dlsym_redirect_lookup(symbol) : NULL;
+    // Preserve dlsym failure/dlerror: do not run Foundation or resolver helpers on failure.
+    if (!real) return NULL;
+    void *redirect = NULL;
+    if (!dh_in_hook && symbol) {
+        void *caller = __builtin_return_address(0);
+        dh_in_hook = 1;
+        if (!dh_dlsym_skip_redirect(caller)) redirect = dh_dlsym_redirect_lookup(symbol, real);
+        dh_in_hook = 0;
+    }
     void *out = redirect ? redirect : real;
 
     if (!dh_in_hook && symbol && *symbol && dh_capture_operation_enabled(DH_OP_SYS_DLSYM)) {

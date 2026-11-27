@@ -2,6 +2,7 @@
 #import "dh_capture_schema.h"
 #import <CoreFoundation/CoreFoundation.h>
 #include <math.h>
+#include <stdlib.h>
 
 static BOOL exact(id value, NSArray *keys) {
     return [value isKindOfClass:NSDictionary.class] && [value count] == keys.count &&
@@ -117,4 +118,19 @@ NSDictionary *DHAppSettingsImportSections(NSDictionary *current, id document, NS
         [selected addObject:section]; result[section]=incoming[section];
     }
     return DHAppSettingsValidate(result);
+}
+
+NSDictionary *DHDeviceProfileGenerate(void) {
+    // Reuse the existing model/hardware pairs; choose one coherent iOS18 profile.
+    // This changes reported values only, not physical hardware or the installed OS.
+    static const char *models[][3] = {
+        {"iPhone 15 Pro", "iPhone16,1", "D83AP"},
+        {"iPhone 14", "iPhone14,7", "D27AP"},
+        {"iPhone 13", "iPhone14,5", "D17AP"}
+    };
+    uint32_t i=arc4random_uniform((uint32_t)(sizeof(models)/sizeof(models[0])));
+    return @{@"ok":@YES,@"label":@(models[i][0]),@"profile":@{
+        @"hw_machine":@(models[i][1]),@"hw_model":@(models[i][2]),
+        @"os_version":@"18.2.1",@"device_name":@"iPhone",
+        @"idfv":NSUUID.UUID.UUIDString,@"idfa":NSUUID.UUID.UUIDString}};
 }

@@ -18,13 +18,25 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 1.29.1
+VERSION := 1.29.2
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
 .PHONY: test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime
 .PHONY: test-capture-policy
+
+.PHONY: test-webkit-probe
+test-webkit-probe:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: WebKit task state fixture needs macOS Foundation"; else python3 -B tests/webkit_probe_state_test.py; fi
+
+.PHONY: test-dlsym-redirect
+test-dlsym-redirect:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: dlsym fixtures need Darwin toolchain"; else \
+		mkdir -p build && \
+		xcrun clang -std=c11 -Wall -Wextra -Werror -Isrc/core src/core/dh_dlsym_redirect.c src/core/dh_capture_bindings.c tests/dlsym_redirect_test.c -o build/dlsym_redirect_test && \
+		./build/dlsym_redirect_test; \
+	fi
 
 .PHONY: test-capture-bindings
 test-capture-bindings:

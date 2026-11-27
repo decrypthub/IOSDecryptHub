@@ -32,7 +32,6 @@ static _Atomic int g_dh_wk_probe_enabled = 0;
 static _Atomic int g_dh_wk_probe_redact = 1;
 static NSArray<NSString *> *g_dh_wk_probe_allow = nil;
 static NSArray<NSString *> *g_dh_wk_probe_deny = nil;
-static NSString *g_dh_wk_probe_conf_path = nil;
 static NSRecursiveLock *g_dh_wk_probe_lock = nil;
 
 // ============================================================
@@ -83,56 +82,32 @@ static void dh_wk_log(NSString *operation, NSString *detail, id body) {
 }
 
 static void dh_wk_probe_ensure_lock(void) {
-    if (!g_dh_wk_probe_lock) g_dh_wk_probe_lock = [NSRecursiveLock new];
+    static dispatch_once_t once;dispatch_once(&once,^{g_dh_wk_probe_lock=[NSRecursiveLock new];});
 }
 
-// 必须在锁内调用。
-static void dh_wk_probe_save_locked(void) {
-    if (!g_dh_wk_probe_conf_path) return;
-    NSDictionary *root = @{
-        @"enabled": atomic_load_explicit(&g_dh_wk_probe_enabled, memory_order_relaxed) != 0 ? @YES : @NO,
-        @"redact":  atomic_load_explicit(&g_dh_wk_probe_redact, memory_order_relaxed) != 0 ? @YES : @NO,
-        @"allow":   g_dh_wk_probe_allow ?: @[],
-        @"deny":    g_dh_wk_probe_deny ?: @[],
-    };
-    NSData *data = [NSJSONSerialization dataWithJSONObject:root
-                                                   options:NSJSONWritingPrettyPrinted
-                                                     error:nil];
-    if (!data) return;
-    int saved = dh_in_hook; dh_in_hook = 1;
-    [data writeToFile:g_dh_wk_probe_conf_path atomically:YES];
-    dh_in_hook = saved;
+// Active page instrumentation is an explicit process-lifetime task, not saved App settings.
+// No local preference file, environment override, automatic adoption, or old-config conversion.
+void dh_webkit_probe_reset(void) {
+    dh_wk_probe_ensure_lock();[g_dh_wk_probe_lock lock];
+    atomic_store(&g_dh_wk_probe_enabled,0);atomic_store(&g_dh_wk_probe_redact,1);
+    g_dh_wk_probe_allow=@[];g_dh_wk_probe_deny=@[];
+    [g_dh_wk_probe_lock unlock];
 }
-
-static void dh_wk_probe_apply_locked(NSDictionary *root) {
-    if (![root isKindOfClass:[NSDictionary class]]) return;
-    if (root[@"enabled"]) atomic_store(&g_dh_wk_probe_enabled, [root[@"enabled"] boolValue] ? 1 : 0);
-    if (root[@"redact"])  atomic_store(&g_dh_wk_probe_redact,  [root[@"redact"] boolValue] ? 1 : 0);
-    if ([root[@"allow"] isKindOfClass:[NSArray class]]) g_dh_wk_probe_allow = [root[@"allow"] copy];
-    if ([root[@"deny"]  isKindOfClass:[NSArray class]]) g_dh_wk_probe_deny  = [root[@"deny"] copy];
-}
-
-void dh_webkit_probe_load(NSString *confPath) {
-    dh_wk_probe_ensure_lock();
-    [g_dh_wk_probe_lock lock];
-    atomic_store(&g_dh_wk_probe_enabled, 0);   // 默认关闭
-    atomic_store(&g_dh_wk_probe_redact, 1);
-    g_dh_wk_probe_allow = @[];
-    g_dh_wk_probe_deny  = @[];
-    g_dh_wk_probe_conf_path = [confPath copy];
-    if (g_dh_wk_probe_conf_path) {
-        int saved = dh_in_hook; dh_in_hook = 1;
-        NSData *data = [NSData dataWithContentsOfFile:g_dh_wk_probe_conf_path];
-        dh_in_hook = saved;
-        if (data.length) {
-            NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            dh_wk_probe_apply_locked(root);
+static BOOL dh_wk_probe_valid_config(NSDictionary *root) {
+    if(![root isKindOfClass:NSDictionary.class] || root.count!=4)return NO;
+    for(NSString *key in @[@"enabled",@"redact"]) {
+        id value=root[key];if(![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)!=CFBooleanGetTypeID())return NO;
+    }
+    NSCharacterSet *invalid=[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.*-_"] invertedSet];
+    for(NSString *key in @[@"allow",@"deny"]) {
+        id value=root[key];if(![value isKindOfClass:NSArray.class] || [value count]>16)return NO;
+        NSMutableSet *seen=[NSMutableSet new];
+        for(id item in value) {
+            if(![item isKindOfClass:NSString.class] || ![item length] || [item length]>253 || [item rangeOfCharacterFromSet:invalid].location!=NSNotFound)return NO;
+            NSString *lower=[item lowercaseString];if([seen containsObject:lower])return NO;[seen addObject:lower];
         }
     }
-    // 仅供自动化测试/临时诊断使用: 环境变量优先于持久化配置。
-    const char *env = getenv("DH_WEBKIT_PROBE");
-    if (env && *env) atomic_store(&g_dh_wk_probe_enabled, (strcmp(env, "0") != 0) ? 1 : 0);
-    [g_dh_wk_probe_lock unlock];
+    return YES;
 }
 
 BOOL dh_webkit_probe_enabled(void) {
@@ -147,19 +122,20 @@ NSDictionary *dh_webkit_probe_snapshot(void) {
         @"redact":  atomic_load_explicit(&g_dh_wk_probe_redact, memory_order_relaxed) != 0 ? @YES : @NO,
         @"allow":   g_dh_wk_probe_allow ?: @[],
         @"deny":    g_dh_wk_probe_deny ?: @[],
-        @"note":    @"JS 网络探针仅对新创建的 WKWebView 生效；修改配置后需重新加载页面/重建 WebView。",
+        @"taskScope":@"process",@"persisted":@NO,
+        @"note":@"本次进程主动任务，默认关闭，退出进程即清除。仅新建WKWebView安装脚本；关闭停止回传，移除已有脚本需重建WebView。仍受网络/WebKit采集开关控制。",
     };
     [g_dh_wk_probe_lock unlock];
     return out;
 }
 
-void dh_webkit_probe_set_config(NSDictionary *changes) {
-    if (![changes isKindOfClass:[NSDictionary class]]) return;
-    dh_wk_probe_ensure_lock();
-    [g_dh_wk_probe_lock lock];
-    dh_wk_probe_apply_locked(changes);
-    dh_wk_probe_save_locked();
-    [g_dh_wk_probe_lock unlock];
+BOOL dh_webkit_probe_set_config(NSDictionary *changes) {
+    if(!dh_wk_probe_valid_config(changes))return NO;
+    dh_wk_probe_ensure_lock();[g_dh_wk_probe_lock lock];
+    atomic_store(&g_dh_wk_probe_enabled,[changes[@"enabled"] boolValue]?1:0);
+    atomic_store(&g_dh_wk_probe_redact,[changes[@"redact"] boolValue]?1:0);
+    g_dh_wk_probe_allow=[changes[@"allow"] copy];g_dh_wk_probe_deny=[changes[@"deny"] copy];
+    [g_dh_wk_probe_lock unlock];return YES;
 }
 
 static NSString *dh_wk_url_of(id object) {
