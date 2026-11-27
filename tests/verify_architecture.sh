@@ -1,6 +1,8 @@
 #!/bin/bash
 
 set -uo pipefail
+# Native Windows rg must receive literal API-path regexes, not MSYS path conversion.
+export MSYS_NO_PATHCONV=1
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -51,7 +53,7 @@ expect_present "Inline/QBDI 后端编入正式 dylib" \
 expect_present "Inline Hook 经统一 thunk 实现" \
     'DobbyHook[[:space:]]*\(' src/core/dh_thunk.m
 expect_present "QBDI 经统一控制入口暴露" \
-    'DHQBDITraceFunction' src/server/mcp_server.m
+    'DHQBDITraceFunction' src/core/dh_capability_dispatch.m
 
 echo "== 共享核心边界 =="
 expect_absent "共享核心不引用 daemon 接口" \
@@ -61,7 +63,7 @@ expect_present "存在 ObjC swizzle 实现" 'method_setImplementation|method_exc
 
 echo "== 服务与协议边界 =="
 expect_present "HTTP 首选端口保持 8088" '^#define DH_HTTP_PORT_FIRST[[:space:]]+8088\r?$' src/server/http_server.m
-expect_present "MCP 路径保持 /api/mcp" '"/api/mcp"' src/server/http_server.m
+expect_present "独立开发适配器仍保留MCP路径" '"/api/mcp"' src/server/http_server.m
 
 echo "== 设备会话与应用工具边界 =="
 expect_present "设备会话端口固定 8088" \
@@ -72,7 +74,11 @@ expect_present "会话上报不阻断进程工具服务" \
     '\(void\)dh_session_agent_start' src/core/main.m
 expect_absent "会话模式不跳过程序内 HTTP" \
     'if[[:space:]]*\(dh_session_agent_start[[:space:]]*\([^)]*\)[[:space:]]*\)[[:space:]]*return' src/core/main.m
-expect_present "守护进程提供设备面板" 'kDHDaemonPanelHTML' daemon/idh_session_http.m
+expect_present "守护进程提供领域设备API" '"/api/device"' daemon/idh_session_http.m
+expect_absent "设备服务不再内嵌完整面板" 'kDHDaemonPanelHTML|panel_html.h' daemon/idh_session_http.m
+expect_absent "设备服务与IPC不依赖MCP信封" 'MCPServer|IDHMCP|@"jsonrpc"|@"structuredContent"|@"isError"' daemon/idh_session_service.m daemon/idh_session_http.m src/core/dh_session_agent.m
+expect_absent "能力核心不导入HTTP/UI/MCP适配器" '(include|import).*(http_server.h|ui_float.h|mcp_server.h)|IDHMCP|MCPServer' src/core/dh_capability_dispatch.m
+expect_present "设备服务保留统一认证本机领域入口" 'localDeviceRequest' daemon/idhjd.m
 expect_present "设备健康检查保持免鉴权" 'EqualToString:@"/health"' daemon/idh_session_http.m
 expect_present "在线登记独立于采集" 'agent_presence' daemon/idh_session_service.m
 expect_present "进程工具经守护进程转发" 'forwardTool' daemon/idh_session_service.h
@@ -90,7 +96,8 @@ expect_present "进程工具端口默认只绑回环" 'INADDR_LOOPBACK' src/serv
 expect_present "巨魔/开发变体保持局域网监听" 'return YES;' src/server/http_server.m
 expect_absent "不下发通配 CORS" 'Access-Control-Allow-Origin' src/server/http_server.m
 expect_present "统计接口报告监听范围" '"listen"' src/server/http_server.m
-expect_present "MCP 统计报告监听范围" 'dh_http_listen_mode' src/server/mcp_server.m
+expect_present "能力统计读取独立运行态快照" 'dh_health_transport_get' src/core/dh_capability_dispatch.m
+expect_present "无适配器时明确未监听" 'not-listening' src/core/dh_health.c
 
 echo "== constructor 顺序 =="
 main_file="src/core/main.m"
