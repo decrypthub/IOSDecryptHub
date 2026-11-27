@@ -61,9 +61,9 @@ static void dh_bootstrap(void) {
     NSString *docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     dh_diag_set_dir(docsDir.fileSystemRepresentation);
     dh_diag_append(DH_DIAG_GENERAL, "INFO", "IOSDecryptHub 启动, 开始安装 hook");
-    dh_capture_load([docsDir stringByAppendingPathComponent:@".dh_capture.conf"].fileSystemRepresentation);
-    dh_noise_load([docsDir stringByAppendingPathComponent:@".dh_noise.conf"]);
-    dh_spoof_load([docsDir stringByAppendingPathComponent:@".dh_spoof.conf"]);
+    dh_capture_init();
+    dh_noise_init();
+    dh_spoof_init();
     dh_webkit_probe_load([docsDir stringByAppendingPathComponent:@".dh_webkit_probe.conf"]);
 #if DH_DEVICE_SESSIONS
     dh_session_agent_prepare();

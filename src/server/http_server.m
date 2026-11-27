@@ -29,6 +29,8 @@
 #import "dh_health.h"
 #import "dh_capture.h"
 #import "dh_capture_schema.h"
+#import "dh_event.h"
+#import "../session/idh_session_ipc.h"
 #import "dh_noise.h"
 #import "dh_spoof.h"
 #import "ui_float.h"
@@ -291,30 +293,9 @@ static void handle_noise_clear(int fd, NSDictionary *q) {
     send_json(fd, 200, @{@"ok": @YES});
 }
 
-static void handle_noise_patterns_get(int fd, NSDictionary *q) {
-    DHNoiseBoard board = parse_noise_board(q);
-    send_json(fd, 200, @{
-        @"board":    (board == DHNoiseBoardSys) ? @"sys" : @"crypto",
-        @"enabled":  @(dh_noise_enabled_for_board(board)),
-        @"patterns": dh_noise_patterns_for_board(board),
-    });
-}
 
-static void handle_noise_patterns_set(int fd, NSDictionary *q) {
-    DHNoiseBoard board = parse_noise_board(q);
-    NSString *op = q[@"op"] ?: @"";
-    if ([op isEqualToString:@"add"]) {
-        NSString *text = q[@"text"];
-        if (text.length) dh_noise_add_pattern_for_board(board, text);
-    } else if ([op isEqualToString:@"remove"]) {
-        NSString *text = q[@"text"];
-        if (text.length) dh_noise_remove_pattern_for_board(board, text);
-    } else if ([op isEqualToString:@"enable"]) {
-        BOOL on = [(q[@"on"] ?: @"1") isEqualToString:@"1"];
-        dh_noise_set_enabled_for_board(board, on);
-    }
-    handle_noise_patterns_get(fd, q);   // 回当前(已更新)状态
-}
+
+
 
 static void handle_pause(int fd, NSDictionary *q) {
     BOOL p = [(q[@"paused"] ?: @"1") isEqualToString:@"1"];
@@ -337,112 +318,20 @@ static void handle_pause(int fd, NSDictionary *q) {
 }
 
 // 捕获开关 —— 哪些子类型被记录(持久化在沙箱)。
-static void handle_capture_get(int fd) {
-    NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    for (int i = 0; i < DH_CAP_SUB_COUNT; i++)
-        d[[NSString stringWithUTF8String:dh_capture_sub_name((dh_cap_sub)i)]] = @(dh_capture_sub_enabled((dh_cap_sub)i));
-    send_json(fd, 200, d);
-}
-static void handle_capture_set(int fd, NSDictionary *q) {
-    NSString *sub = q[@"sub"];
-    if (!sub) { send_json(fd, 400, @{@"error": @"missing sub"}); return; }
-    int idx = -1;
-    for (int i = 0; i < DH_CAP_SUB_COUNT; i++)
-        if ([sub isEqualToString:[NSString stringWithUTF8String:dh_capture_sub_name((dh_cap_sub)i)]]) { idx = i; break; }
-    if (idx < 0) { send_json(fd, 400, @{@"error": @"unknown sub"}); return; }
-    BOOL on = [(q[@"on"] ?: @"1") isEqualToString:@"1"];
-    NSDictionary *saved = DHCaptureUpdateLegacyGroups(@{sub:@(on)});
-    if (![saved[@"ok"] boolValue]) {
-        send_json(fd, [saved[@"error"] isEqual:@"revision_conflict"] ? 409 : 503, saved); return;
-    }
-    send_json(fd, 200, @{@"sub": sub, @"on": @(on)});
-}
+
+
 
 // 伪装/绕过配置 —— 越狱隐藏 / 反调试 / 改机(持久化在沙箱 .dh_spoof.conf)。
-static void handle_spoof_get(int fd) {
-    send_json(fd, 200, dh_spoof_snapshot());
-}
-static void handle_spoof_set(int fd, NSDictionary *q) {
-    NSString *group = q[@"group"] ?: @"";
-    NSString *op    = q[@"op"] ?: @"";
-    BOOL on = [(q[@"on"] ?: @"1") isEqualToString:@"1"];
-    NSString *text  = q[@"text"];
-    if ([group isEqualToString:@"jb"]) {
-        if      ([op isEqualToString:@"enable"])       dh_spoof_jb_set_on(on);
-        else if ([op isEqualToString:@"add_path"]      && text.length) dh_spoof_jb_add_path(text);
-        else if ([op isEqualToString:@"remove_path"]   && text.length) dh_spoof_jb_remove_path(text);
-        else if ([op isEqualToString:@"add_scheme"]    && text.length) dh_spoof_jb_add_scheme(text);
-        else if ([op isEqualToString:@"remove_scheme"] && text.length) dh_spoof_jb_remove_scheme(text);
-        else if ([op isEqualToString:@"add_image"]     && text.length) dh_spoof_jb_add_image(text);
-        else if ([op isEqualToString:@"remove_image"]  && text.length) dh_spoof_jb_remove_image(text);
-    } else if ([group isEqualToString:@"anti"]) {
-        if ([op isEqualToString:@"enable"]) dh_spoof_anti_debug_set_on(on);
-    } else if ([group isEqualToString:@"device"]) {
-        if      ([op isEqualToString:@"enable"]) dh_spoof_device_set_on(on);
-        else if ([op isEqualToString:@"set"] && q[@"key"]) dh_spoof_device_set_value(q[@"key"], q[@"value"] ?: @"");
-        else if ([op isEqualToString:@"randomize"]) dh_spoof_device_randomize();
-    }
-    handle_spoof_get(fd);   // 回当前(已更新)状态
-}
+
+
 
 // 配置导入/导出 —— 把捕获开关 / 噪声规则 / 伪装绕过规则打包成一份 JSON, 便于分享与跨 App 复用。
-static void handle_settings_export(int fd) {
-    NSMutableDictionary *cap = [NSMutableDictionary dictionary];
-    for (int i = 0; i < DH_CAP_SUB_COUNT; i++)
-        cap[[NSString stringWithUTF8String:dh_capture_sub_name((dh_cap_sub)i)]] = @(dh_capture_sub_enabled((dh_cap_sub)i));
-    send_json(fd, 200, @{
-        @"dh_settings_version": @1,
-        @"capture": cap,
-        @"noise":   dh_noise_export(),
-        @"spoof":   dh_spoof_snapshot(),
-    });
-}
-static void handle_settings_import(int fd, NSString *body) {
-    NSData *data = [body dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *root = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if (![root isKindOfClass:[NSDictionary class]]) { send_json(fd, 400, @{@"error": @"配置 JSON 无效"}); return; }
-    NSMutableArray *applied = [NSMutableArray array];
-    NSDictionary *cap = root[@"capture"];
-    if ([cap isKindOfClass:[NSDictionary class]]) {
-        NSMutableDictionary *changes = [NSMutableDictionary new];
-        for (int i = 0; i < DH_CAP_SUB_COUNT; i++) {
-            NSString *nm = [NSString stringWithUTF8String:dh_capture_sub_name((dh_cap_sub)i)];
-            if (cap[nm] != nil) {
-                if (![cap[nm] isKindOfClass:NSNumber.class]) { send_json(fd, 400, @{@"error":@"invalid_capture_policy"}); return; }
-                changes[nm] = @([cap[nm] boolValue]);
-            }
-        }
-        NSDictionary *saved = DHCaptureUpdateLegacyGroups(changes);
-        if (![saved[@"ok"] boolValue]) { send_json(fd, [saved[@"error"] isEqual:@"revision_conflict"] ? 409 : 503, saved); return; }
-        [applied addObject:@"capture"];
-    }
-    if ([root[@"noise"] isKindOfClass:[NSDictionary class]]) { dh_noise_import(root[@"noise"]); [applied addObject:@"noise"]; }
-    if ([root[@"spoof"] isKindOfClass:[NSDictionary class]]) { dh_spoof_import(root[@"spoof"]); [applied addObject:@"spoof"]; }
-    send_json(fd, 200, @{ @"ok": @YES, @"applied": applied });
-}
+
+
 
 // 日志保留/落盘配置 —— 每类内存保留条数 + 单文件滚动上限。持久化在沙箱 .dh_logcfg.conf。
-static void handle_config_get(int fd) {
-    DHLogStore *s = [DHLogStore shared];
-    send_json(fd, 200, @{
-        @"maxEntries":   @([s maxPerCategory]),     // 每类内存保留条数
-        @"maxFileBytes": @([s maxLogFileBytes]),    // 单文件滚动上限, 0=不限
-        @"backups":      @(3),                       // 额外保留的滚动备份段数 (固定)
-        @"logBytes":     @([s totalLogBytes]),       // 当前落盘总大小 (含备份)
-    });
-}
-static void handle_config_set(int fd, NSDictionary *q) {
-    DHLogStore *s = [DHLogStore shared];
-    if (q[@"maxEntries"]) {
-        NSInteger n = [q[@"maxEntries"] integerValue];
-        if (n > 0) [s setMaxPerCategory:(NSUInteger)n];
-    }
-    if (q[@"maxFileBytes"]) {
-        long long n = [q[@"maxFileBytes"] longLongValue];
-        if (n >= 0) [s setMaxLogFileBytes:(unsigned long long)n];   // 0=不限
-    }
-    handle_config_get(fd);   // 回当前(已更新)配置
-}
+
+
 
 // 按板块下载: 把某分类(或 -2 加密组)的内存日志导出为纯文本附件。
 static void handle_logs_download(int fd, NSDictionary *q) {
@@ -822,6 +711,18 @@ static void handle_wechat_png(int fd) {
 // ============================================================
 // 请求 dispatch
 // ============================================================
+static void handle_app_settings(int fd, NSString *body) {
+    NSMutableDictionary *request=[@{@"action":body?@"agent_app_settings_set":@"agent_app_settings_get",@"processGeneration":DHProcessGeneration()} mutableCopy];
+    if (body) {
+        id value=[NSJSONSerialization JSONObjectWithData:[body dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+        if (![value isKindOfClass:NSDictionary.class]) {send_json(fd,400,@{@"ok":@NO,@"error":@"invalid_app_settings"});return;}
+        request[@"settings"]=value;
+    }
+    NSDictionary *result=IDHSessionRequest(request) ?: @{@"ok":@NO,@"error":@"service_unavailable"};
+    int status=[result[@"ok"] boolValue]?200:([result[@"error"] isEqual:@"revision_conflict"] || [result[@"error"] isEqual:@"stale_generation"])?409:400;
+    send_json(fd,status,result);
+}
+
 static void handle_connection(int fd) {
     // 设置读超时, 防止恶意连接卡死
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
@@ -889,7 +790,9 @@ static void handle_connection(int fd) {
 
     @try {
         if ([method isEqualToString:@"GET"]) {
-            if ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"]) {
+            if ([path isEqualToString:@"/api/app-settings"]) {
+                handle_app_settings(fd, nil);
+            } else if ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"]) {
                 handle_index(fd);
             } else if ([path isEqualToString:@"/wechat-follow.png"]) {
                 handle_wechat_png(fd);
@@ -901,16 +804,6 @@ static void handle_connection(int fd) {
                 handle_logs_download(fd, q);
             } else if ([path isEqualToString:@"/api/noise"]) {
                 handle_noise_list(fd, q);
-            } else if ([path isEqualToString:@"/api/noise/patterns"]) {
-                handle_noise_patterns_get(fd, q);
-            } else if ([path isEqualToString:@"/api/capture"]) {
-                handle_capture_get(fd);
-            } else if ([path isEqualToString:@"/api/spoof"]) {
-                handle_spoof_get(fd);
-            } else if ([path isEqualToString:@"/api/settings/export"]) {
-                handle_settings_export(fd);
-            } else if ([path isEqualToString:@"/api/config"]) {
-                handle_config_get(fd);
             } else if ([path hasPrefix:@"/api/logs/"]) {
                 handle_log_detail(fd, [path substringFromIndex:[@"/api/logs/" length]]);
             } else if ([path isEqualToString:@"/download"]) {
@@ -952,22 +845,14 @@ static void handle_connection(int fd) {
                 send_text(fd, 404, @"not found");
             }
         } else if ([method isEqualToString:@"POST"]) {
-            if ([path isEqualToString:@"/api/clear"]) {
+            if ([path isEqualToString:@"/api/app-settings"]) {
+                handle_app_settings(fd, reqBody);
+            } else if ([path isEqualToString:@"/api/clear"]) {
                 handle_clear(fd, q);
             } else if ([path isEqualToString:@"/api/noise/clear"]) {
                 handle_noise_clear(fd, q);
-            } else if ([path isEqualToString:@"/api/noise/patterns"]) {
-                handle_noise_patterns_set(fd, q);
             } else if ([path isEqualToString:@"/api/pause"]) {
                 handle_pause(fd, q);
-            } else if ([path isEqualToString:@"/api/capture"]) {
-                handle_capture_set(fd, q);
-            } else if ([path isEqualToString:@"/api/spoof"]) {
-                handle_spoof_set(fd, q);
-            } else if ([path isEqualToString:@"/api/settings/import"]) {
-                handle_settings_import(fd, reqBody);
-            } else if ([path isEqualToString:@"/api/config"]) {
-                handle_config_set(fd, q);
             } else if ([path isEqualToString:@"/api/dump"]) {
                 handle_dump_start(fd, q);
             } else if ([path isEqualToString:@"/api/mcp"]) {

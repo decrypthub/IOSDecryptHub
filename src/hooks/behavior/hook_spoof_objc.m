@@ -18,6 +18,7 @@
 #import "dh_capture.h"
 
 static void spoof_log(NSString *what, NSString *val) {
+    if (!dh_capture_operation_enabled(DH_OP_ENV_SYSTEM)) return;
     DHLogEntry *e = [DHLogEntry new];
     e.category  = DHCategorySystem;
     e.algorithm = @"spoof-objc";
@@ -104,6 +105,7 @@ static NSUUID *swz_idfa(id self, SEL _cmd) {
 
 // ---- UIApplication.canOpenURL: (越狱 URL scheme 隐藏 + 观测) ----
 static void scheme_log(NSString *scheme, NSString *op) {
+    if (!dh_capture_operation_enabled(DH_OP_ENV_SCHEME)) return;
     DHLogEntry *e = [DHLogEntry new];
     e.category  = DHCategorySystem;
     e.algorithm = @"canOpenURL";

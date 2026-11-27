@@ -36,7 +36,7 @@ static int hooked_CCKeyDerivationPBKDF(CCPBKDFAlgorithm algorithm,
     uint8_t *derivedKey, size_t derivedKeyLen) {
     int r = orig_CCKeyDerivationPBKDF(algorithm, password, passwordLen,
                                       salt, saltLen, prf, rounds, derivedKey, derivedKeyLen);
-    if (!dh_capture_sub_enabled(DH_CAP_KDF)) return r;
+    if (!dh_capture_operation_enabled(DH_OP_KDF_PBKDF)) return r;
     @try {
         DHLogEntry *e = [DHLogEntry new];
         e.category  = DHCategoryOther;

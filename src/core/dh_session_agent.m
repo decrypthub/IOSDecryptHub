@@ -7,6 +7,8 @@
 #import "mcp_server.h"
 #import "http_server.h"
 #import "dh_capture_schema.h"
+#import "dh_app_settings_schema.h"
+#import "dh_app_settings_runtime.h"
 #import "../session/idh_session_ipc.h"
 #import "../session/idh_mcp_result.h"
 #include <os/lock.h>
@@ -20,8 +22,7 @@ static NSMutableArray<NSDictionary *> *pending;
 static uint64_t nextSequence;
 static uint64_t dropped;
 static NSUInteger queuePeak;
-static NSString *captureRevision;
-static NSNumber *captureMirrorPersisted;
+static NSString *appSettingsRevision;
 
 static NSString *clippedText(id value, NSUInteger maxChars) {
     if (![value isKindOfClass:NSString.class] || ![value length]) return nil;
@@ -205,21 +206,18 @@ static BOOL announcePresence(void) {
                                            @"agentBuild": @DH_VERSION_STR} mutableCopy];
         uint16_t httpPort = dh_http_port();
         if (httpPort) presence[@"httpPort"] = @(httpPort);
-        presence[@"capturePolicy"] = DHCaptureRuntimePolicy();
-        presence[@"captureBindings"] = DHDigestRuntimeBindings();
-        if (captureRevision) presence[@"captureRevision"] = captureRevision;
-        if (captureMirrorPersisted) presence[@"captureMirrorPersisted"] = captureMirrorPersisted;
-        NSDictionary *reply = IDHSessionRequest(presence);
-        NSDictionary *capture = [reply[@"captureSettings"] isKindOfClass:NSDictionary.class] ? reply[@"captureSettings"] : nil;
-        NSDictionary *policy = DHCaptureValidatePolicy(capture[@"policy"]);
-        NSString *revision = [capture[@"revision"] isKindOfClass:NSString.class] ? capture[@"revision"] : nil;
-        if (policy && revision && [[NSUUID alloc] initWithUUIDString:revision]) {
-            if (![DHCaptureRuntimePolicy() isEqual:policy]) {
-                NSDictionary *applied = DHCaptureApplyRuntimePolicy(policy);
-                if ([applied[@"ok"] boolValue] && [applied[@"policy"] isEqual:policy]) {
-                    captureRevision = [revision copy]; captureMirrorPersisted = applied[@"mirrorPersisted"];
-                }
-            } else captureRevision = [revision copy];
+        presence[@"appSettings"]=DHAppSettingsRuntimeSnapshot();
+        presence[@"captureBindings"]=DHDigestRuntimeBindings();
+        if (appSettingsRevision) presence[@"appSettingsRevision"]=appSettingsRevision;
+        NSDictionary *reply=IDHSessionRequest(presence);
+        NSDictionary *delivery=[reply[@"appSettings"] isKindOfClass:NSDictionary.class] ? reply[@"appSettings"] : nil;
+        NSDictionary *settings=DHAppSettingsValidate(delivery[@"settings"]);
+        NSString *revision=[delivery[@"revision"] isKindOfClass:NSString.class] ? delivery[@"revision"] : nil;
+        if (settings && ([revision isEqual:@"0"] || [[NSUUID alloc] initWithUUIDString:revision])) {
+            if (![DHAppSettingsRuntimeSnapshot() isEqual:settings]) {
+                NSDictionary *applied=DHAppSettingsApplyRuntime(settings);
+                if ([applied[@"ok"] boolValue] && [applied[@"settings"] isEqual:settings]) appSettingsRevision=[revision copy];
+            } else appSettingsRevision=[revision copy];
         }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
         if (call) performCall(call);

@@ -31,6 +31,9 @@ enum {
 @interface DHEVPCtxState : NSObject
 @property (nonatomic, copy)   NSString *cipherName;
 @property (nonatomic, copy)   NSString *opDesc;
+@property (nonatomic, assign) dh_cap_operation leaf;
+@property (nonatomic, assign) unsigned long long captureEpoch;
+@property (nonatomic, assign) BOOL active;
 @property (nonatomic, copy)   NSData   *key;
 @property (nonatomic, copy)   NSData   *iv;
 @property (nonatomic, copy)   NSData   *tag;
@@ -84,7 +87,7 @@ static DHEVPCtxState *evp_state_for(EVP_CIPHER_CTX *ctx, int create) {
     if (!ctx) return nil;
     evp_map_init();
     DHEVPCtxState *st = [gEvpStates objectForKey:(__bridge id)ctx];
-    if (!st && create) {
+    if (!st && create && gEvpStates.count < 128) {
         st = [DHEVPCtxState new];
         st.accIn  = [NSMutableData data];
         st.accOut = [NSMutableData data];
@@ -101,27 +104,30 @@ static void evp_reset_bufs(DHEVPCtxState *st) {
     st.tag = nil;
 }
 
+static BOOL evp_active(DHEVPCtxState *st) {
+    return st && st.active && dh_capture_operation_enabled(st.leaf) && st.captureEpoch==dh_capture_operation_epoch(st.leaf);
+}
 static void evp_apply_init(EVP_CIPHER_CTX *ctx, const EVP_CIPHER *cipher,
                            const unsigned char *key, const unsigned char *iv, int enc) {
-    if (!ctx || !dh_capture_sub_enabled(DH_CAP_EVP)) return;
-    evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
-    dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
-    DHEVPCtxState *st = evp_state_for(ctx, 1);
+    if (!ctx) return;
+    evp_map_init(); dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
+    DHEVPCtxState *st=evp_state_for(ctx,1);
+    if (!st) { dispatch_semaphore_signal(gEvpLock); return; }
+    BOOL previousValid=evp_active(st);
+    if (!previousValid) { st.key=nil;st.iv=nil; }
     if (cipher) {
-        st.cipherName = evp_cipher_label(cipher);
-        st.keyLenHint = fn_CIPHER_key_length ? fn_CIPHER_key_length(cipher) : 0;
-        st.ivLenHint  = fn_CIPHER_iv_length  ? fn_CIPHER_iv_length(cipher)  : 0;
-        evp_reset_bufs(st);
+        st.cipherName=evp_cipher_label(cipher);
+        st.keyLenHint=fn_CIPHER_key_length ? fn_CIPHER_key_length(cipher) : 0;
+        st.ivLenHint=fn_CIPHER_iv_length ? fn_CIPHER_iv_length(cipher) : 0;
     }
-    if (key) {
-        size_t kl = st.keyLenHint > 0 ? (size_t)st.keyLenHint : 32;
-        st.key = [NSData dataWithBytes:key length:kl];
-    }
-    if (iv) {
-        size_t il = st.ivLenHint > 0 ? (size_t)st.ivLenHint : 16;
-        st.iv = [NSData dataWithBytes:iv length:il];
-    }
-    st.opDesc = enc ? @"encrypt" : @"decrypt";
+    if (enc==0 || enc==1) st.opDesc=enc==1 ? @"encrypt" : @"decrypt";
+    st.leaf=[st.opDesc isEqual:@"encrypt"] ? DH_OP_EVP_ENCRYPT : DH_OP_EVP_DECRYPT;
+    st.captureEpoch=dh_capture_operation_epoch(st.leaf);
+    st.active=st.opDesc && dh_capture_operation_enabled(st.leaf);
+    evp_reset_bufs(st);
+    // Unknown provider lengths are unknown metadata, never guessed pointer lengths.
+    if (st.active && key && st.keyLenHint>0 && st.keyLenHint<=1024) st.key=[NSData dataWithBytes:key length:(NSUInteger)st.keyLenHint];
+    if (st.active && iv && st.ivLenHint>0 && st.ivLenHint<=256) st.iv=[NSData dataWithBytes:iv length:(NSUInteger)st.ivLenHint];
     dispatch_semaphore_signal(gEvpLock);
 }
 
@@ -132,6 +138,8 @@ static void evp_record_update(EVP_CIPHER_CTX *ctx,
     evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
     dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
     DHEVPCtxState *st = evp_state_for(ctx, 0);
+    if (!evp_active(st)) { if(st) {st.active=NO;evp_reset_bufs(st);} dispatch_semaphore_signal(gEvpLock); return; }
+    if ((NSUInteger)MAX(inl,0)+(NSUInteger)MAX(outl,0)+st.accIn.length+st.accOut.length+st.aad.length > 1024*1024) {st.active=NO;evp_reset_bufs(st);dispatch_semaphore_signal(gEvpLock);return;}
     if (st) {
          // AEAD: out==NULL 时 in 为 AAD
         if (in && inl > 0) {
@@ -151,7 +159,7 @@ static void evp_record_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void *ptr) {
     evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
     dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
     DHEVPCtxState *st = evp_state_for(ctx, 0);
-    if (st) st.tag = [NSData dataWithBytes:ptr length:(NSUInteger)arg];
+    if (evp_active(st) && arg<=1024) st.tag = [NSData dataWithBytes:ptr length:(NSUInteger)arg];
     dispatch_semaphore_signal(gEvpLock);
 }
 
@@ -160,6 +168,11 @@ static void evp_emit_final(EVP_CIPHER_CTX *ctx, int ok) {
     evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
     dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
     DHEVPCtxState *st = evp_state_for(ctx, 0);
+    if (!evp_active(st)) {
+        if(st) {st.active=NO;evp_reset_bufs(st);}
+        dispatch_semaphore_signal(gEvpLock);
+        return;
+    }
     if (!st) {
         dispatch_semaphore_signal(gEvpLock);
         DH_ERR(@"EVP Final 收到未跟踪的 ctx=%p, 可能漏抓 Init", ctx);
@@ -309,7 +322,8 @@ static int hooked_EVP_EncryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, i
         evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
     dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
         DHEVPCtxState *st = evp_state_for(ctx, 0);
-        if (st) [st.accOut appendBytes:out length:(NSUInteger)*outl];
+        if (evp_active(st) && st.accOut.length+(NSUInteger)*outl<=1024*1024) [st.accOut appendBytes:out length:(NSUInteger)*outl];
+        else if(st) {st.active=NO;evp_reset_bufs(st);}
         dispatch_semaphore_signal(gEvpLock);
     }
     evp_emit_final(ctx, r == 1);
@@ -325,7 +339,8 @@ static int hooked_EVP_DecryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, i
         evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
     dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
         DHEVPCtxState *st = evp_state_for(ctx, 0);
-        if (st) [st.accOut appendBytes:out length:(NSUInteger)*outl];
+        if (evp_active(st) && st.accOut.length+(NSUInteger)*outl<=1024*1024) [st.accOut appendBytes:out length:(NSUInteger)*outl];
+        else if(st) {st.active=NO;evp_reset_bufs(st);}
         dispatch_semaphore_signal(gEvpLock);
     }
     evp_emit_final(ctx, r == 1);
@@ -341,7 +356,8 @@ static int hooked_EVP_CipherFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, in
         evp_map_init();  // 必须先建锁: 首个 Init 早于任何 evp_state_for, 否则 wait(nil) 崩
     dispatch_semaphore_wait(gEvpLock, DISPATCH_TIME_FOREVER);
         DHEVPCtxState *st = evp_state_for(ctx, 0);
-        if (st) [st.accOut appendBytes:out length:(NSUInteger)*outl];
+        if (evp_active(st) && st.accOut.length+(NSUInteger)*outl<=1024*1024) [st.accOut appendBytes:out length:(NSUInteger)*outl];
+        else if(st) {st.active=NO;evp_reset_bufs(st);}
         dispatch_semaphore_signal(gEvpLock);
     }
     evp_emit_final(ctx, r == 1);

@@ -70,6 +70,7 @@ static uint64_t dh_cur_tid(void) { uint64_t t = 0; pthread_threadid_np(NULL, &t)
 @property (copy)   NSString *callStack;
 @property (assign) uint64_t tsMs;
 @property (assign) uint64_t tid;
+@property (assign) uint64_t captureEpoch;
 @end
 @implementation DHNetSnap
 @end
@@ -84,6 +85,7 @@ static NSDictionary *dh_merge_headers(NSDictionary *base, NSDictionary *extra) {
 
 static DHNetSnap *dh_snap_from_request(NSURLRequest *req, id session) {
     DHNetSnap *s = [DHNetSnap new];
+    s.captureEpoch=dh_capture_operation_epoch(DH_OP_NETWORK_HTTP);
     s.method = req.HTTPMethod ?: @"GET";
     s.url = req.URL.absoluteString ?: @"";
     NSMutableDictionary *h = [NSMutableDictionary dictionary];
@@ -125,8 +127,17 @@ static void swz_setHTTPBody(id self, SEL _cmd, NSData *body) {
 // Foundation/socket 调用会造成递归。这里用线程局部深度闸门, 只影响本 dylib 自己的
 // 日志构造, 不影响原 API 的正常调用。
 static _Thread_local int g_dh_net_log_depth = 0;
+static dh_cap_operation net_leaf(NSString *algo, NSString *op) {
+    if ([algo isEqual:@"WS"]) return DH_OP_NETWORK_WEBSOCKET;
+    if ([algo isEqual:@"DNS"]) return DH_OP_NETWORK_DNS;
+    if ([algo isEqual:@"NW"] || [algo isEqual:@"TLS-NW"]) return DH_OP_NETWORK_FRAMEWORK;
+    if ([op isEqual:@"sni"]) return DH_OP_NETWORK_SEND;
+    if ([algo hasPrefix:@"TLS"]) return [op isEqual:@"recv"] ? DH_OP_NETWORK_TLS_RECEIVE : DH_OP_NETWORK_TLS_SEND;
+    if ([op isEqual:@"connect"]) return DH_OP_NETWORK_SOCKET;
+    return [op isEqual:@"recv"] ? DH_OP_NETWORK_RECEIVE : DH_OP_NETWORK_SEND;
+}
 static void net_log(NSString *algo, NSString *op, NSString *detail, NSData *body) {
-    if (g_dh_net_log_depth || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return;
+    if (g_dh_net_log_depth || !dh_capture_operation_enabled(net_leaf(algo,op))) return;
     g_dh_net_log_depth++;
     @try {
         DHLogEntry *e = [DHLogEntry new];
@@ -254,6 +265,7 @@ static DHLogEntry *dh_net_make_entry(NSString *method, NSString *urlStr, NSDicti
                                      NSString *bodyNote, NSData *respData, NSURLResponse *resp, NSString *respNote,
                                      NSError *err, NSString *callStack,
                                      uint64_t tsMs, uint64_t tid) {
+    if (!dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return nil;
     NSMutableString *req = [NSMutableString stringWithFormat:@"%@ %@\n", method ?: @"GET", urlStr ?: @"?"];
     net_append_headers(req, reqHdrs);
     if (bodyNote.length) [req appendFormat:@"%@\n", bodyNote];
@@ -285,7 +297,7 @@ static DHLogEntry *dh_net_make_entry(NSString *method, NSString *urlStr, NSDicti
 static void net_log_pair(NSString *method, NSString *urlStr, NSDictionary *reqHdrs, NSData *reqBody,
                          NSData *respData, NSURLResponse *resp, NSError *err, NSString *callStack,
                          uint64_t tsMs, uint64_t tid) {
-    if (!dh_capture_sub_enabled(DH_CAP_NETWORK)) return;
+    if (!dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return;
     [[DHLogStore shared] append:dh_net_make_entry(method, urlStr, reqHdrs, reqBody, nil,
                                                   respData, resp, nil, err, callStack, tsMs, tid)];
 }
@@ -334,6 +346,7 @@ static NSData *dh_body_from_fileurl(NSURL *fileURL) {
 // completion 共用同一份请求锚点(时刻/调用栈/URL), 保证「请求先记、响应后配」两步落到同一条。
 static DHNetSnap *dh_snap_from_url(NSURL *url, NSString *method) {
     DHNetSnap *s = [DHNetSnap new];
+    s.captureEpoch=dh_capture_operation_epoch(DH_OP_NETWORK_HTTP);
     s.method = method ?: @"GET";
     s.url = url.absoluteString ?: @"";
     s.headers = nil;
@@ -347,7 +360,7 @@ static DHNetSnap *dh_snap_from_url(NSURL *url, NSString *method) {
 // 响应/错误到达: 构造「请求+响应」完整条目, 原子替换 resume 时先记的「只有请求」条目 (kDHNetEntry)。
 // 若该 task 没有先记条目(极少数: resume 没命中), 退化为直接追加一条完整记录, 绝不丢包。
 static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLResponse *resp, NSError *err) {
-    if (!dh_capture_sub_enabled(DH_CAP_NETWORK)) return;
+    if (!dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) || snap.captureEpoch!=dh_capture_operation_epoch(DH_OP_NETWORK_HTTP)) return;
     NSURLRequest *cur = [task isKindOfClass:[NSURLSessionTask class]] ? [(NSURLSessionTask *)task currentRequest] : nil;
     NSDictionary *hdrs = dh_merge_headers(snap.headers, cur.allHTTPHeaderFields);
     NSData *body = snap.body ?: cur.HTTPBody;
@@ -355,6 +368,7 @@ static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLRespo
     DHLogEntry *full = dh_net_make_entry(snap.method, snap.url, hdrs, body, snap.bodyNote,
                                          respData, resp, snap.respNote, err, snap.callStack, snap.tsMs, snap.tid);
     DHLogEntry *eager = task ? objc_getAssociatedObject(task, kDHNetEntry) : nil;
+    if (!full) return;
     if (eager) {
         [[DHLogStore shared] replaceNetworkEntry:eager with:full];
         objc_setAssociatedObject(task, kDHNetEntry, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -366,7 +380,7 @@ static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLRespo
 // -[NSURLSession dataTaskWithRequest:completionHandler:]
 // 建任务时挂快照; resume 会先记「只有请求」的条目; 这里响应到达时原子替换成完整条目。
 static id swz_dtReqCH(id self, SEL _cmd, NSURLRequest *req, DHDataCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_dtReqCH(self, _cmd, req, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dtReqCH(self, _cmd, req, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
     __block __weak id weakTask = nil;
     DHDataCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
@@ -382,7 +396,7 @@ static id swz_dtReqCH(id self, SEL _cmd, NSURLRequest *req, DHDataCH ch) {
 
 // -[NSURLSession dataTaskWithURL:completionHandler:]
 static id swz_dtURLCH(id self, SEL _cmd, NSURL *url, DHDataCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_dtURLCH(self, _cmd, url, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dtURLCH(self, _cmd, url, ch);
     DHNetSnap *snap = dh_snap_from_url(url, @"GET");
     __block __weak id weakTask = nil;
     DHDataCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
@@ -398,7 +412,7 @@ static id swz_dtURLCH(id self, SEL _cmd, NSURL *url, DHDataCH ch) {
 
 // -[NSURLSession uploadTaskWithRequest:fromData:completionHandler:]
 static id swz_upReqCH(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData, DHDataCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_upReqCH(self, _cmd, req, bodyData, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_upReqCH(self, _cmd, req, bodyData, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
     if (bodyData.length) snap.body = bodyData;
     __block __weak id weakTask = nil;
@@ -417,7 +431,7 @@ static id swz_upReqCH(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData, DH
 static id swz_dtReq(id self, SEL _cmd, NSURLRequest *req) {
     if (!orig_dtReq) return nil;
     id task = orig_dtReq(self, _cmd, req);
-    if (dh_capture_sub_enabled(DH_CAP_NETWORK) && !objc_getAssociatedObject(task, kDHNetSnap))
+    if (dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) && !objc_getAssociatedObject(task, kDHNetSnap))
         dh_attach_snap(task, dh_snap_from_request(req, self));
     return task;
 }
@@ -425,7 +439,7 @@ static id swz_dtReq(id self, SEL _cmd, NSURLRequest *req) {
 static id swz_upReq(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData) {
     if (!orig_upReq) return nil;
     id task = orig_upReq(self, _cmd, req, bodyData);
-    if (dh_capture_sub_enabled(DH_CAP_NETWORK) && !objc_getAssociatedObject(task, kDHNetSnap)) {
+    if (dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) && !objc_getAssociatedObject(task, kDHNetSnap)) {
         DHNetSnap *snap = dh_snap_from_request(req, self);
         if (bodyData.length) snap.body = bodyData;
         dh_attach_snap(task, snap);
@@ -460,7 +474,7 @@ static void dh_snap_download_preview(DHNetSnap *snap, NSURL *location, NSURLResp
 // -[NSURLSession downloadTaskWithRequest:completionHandler:] —— 响应落地为文件, 取 64KB 前缀
 // 作响应体预览, 仍把 resume 先记的「只有请求」条目原子替换成完整条目。
 static id swz_dlReqCH(id self, SEL _cmd, NSURLRequest *req, DHDownloadCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_dlReqCH(self, _cmd, req, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dlReqCH(self, _cmd, req, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
     __block __weak id weakTask = nil;
     DHDownloadCH wrapped = ^(NSURL *location, NSURLResponse *resp, NSError *err) {
@@ -479,7 +493,7 @@ static id swz_dlReqCH(id self, SEL _cmd, NSURLRequest *req, DHDownloadCH ch) {
 
 // -[NSURLSession downloadTaskWithURL:completionHandler:]
 static id swz_dlURLCH(id self, SEL _cmd, NSURL *url, DHDownloadCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_dlURLCH(self, _cmd, url, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dlURLCH(self, _cmd, url, ch);
     DHNetSnap *snap = dh_snap_from_url(url, @"GET");
     __block __weak id weakTask = nil;
     DHDownloadCH wrapped = ^(NSURL *location, NSURLResponse *resp, NSError *err) {
@@ -500,7 +514,7 @@ static id swz_dlURLCH(id self, SEL _cmd, NSURL *url, DHDownloadCH ch) {
 // 建任务时请求对象还没解析出来（入参是 resume data），所以只挂空快照 + 说明，
 // 真正的 METHOD/URL/Header 由 resume 时的兜底路径补上；响应照常配对为完整条目。
 static id swz_dlResumeCH(id self, SEL _cmd, NSData *resumeData, DHDownloadCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_dlResumeCH(self, _cmd, resumeData, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dlResumeCH(self, _cmd, resumeData, ch);
     DHNetSnap *snap = dh_snap_from_request(nil, self);
     snap.bodyNote = @"[resume] 断点续传下载，请求体不适用";
     __block __weak id weakTask = nil;
@@ -520,7 +534,7 @@ static id swz_dlResumeCH(id self, SEL _cmd, NSData *resumeData, DHDownloadCH ch)
 
 // -[NSURLSession uploadTaskWithRequest:fromFile:completionHandler:] —— 请求体取自磁盘文件前缀。
 static id swz_upFileCH(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL, DHDataCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_upFileCH(self, _cmd, req, fileURL, ch);
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_upFileCH(self, _cmd, req, fileURL, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
     if (!snap.body.length) { NSData *fb = dh_body_from_fileurl(fileURL); if (fb.length) snap.body = fb; }
     __block __weak id weakTask = nil;
@@ -539,7 +553,7 @@ static id swz_upFileCH(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL, DHD
 static id swz_upFile(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL) {
     if (!orig_upFile) return nil;
     id task = orig_upFile(self, _cmd, req, fileURL);
-    if (dh_capture_sub_enabled(DH_CAP_NETWORK) && !objc_getAssociatedObject(task, kDHNetSnap)) {
+    if (dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) && !objc_getAssociatedObject(task, kDHNetSnap)) {
         DHNetSnap *snap = dh_snap_from_request(req, self);
         if (!snap.body.length) { NSData *fb = dh_body_from_fileurl(fileURL); if (fb.length) snap.body = fb; }
         dh_attach_snap(task, snap);
@@ -565,7 +579,7 @@ static BOOL swz_instance(Class cls, SEL sel, IMP newImp, IMP *origOut) {
 static void (*orig_task_resume)(id, SEL) = NULL;
 static void swz_task_resume(id self, SEL _cmd) {
     @try {
-        if (dh_capture_sub_enabled(DH_CAP_NETWORK) &&
+        if (dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) &&
             !objc_getAssociatedObject(self, kDHNetEntry)) {   // 每个 task 只在首个 resume 记一次
             NSURLSessionTask *task = (NSURLSessionTask *)self;
             NSURLRequest *req = task.currentRequest ?: task.originalRequest;
@@ -587,8 +601,10 @@ static void swz_task_resume(id self, SEL _cmd) {
                                                       snap.callStack ?: DHCallStackFiltered(),
                                                       snap.tsMs ? snap.tsMs : dh_now_ms(),
                                                       snap.tid ? snap.tid : dh_cur_tid());
-                objc_setAssociatedObject(self, kDHNetEntry, eager, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                [[DHLogStore shared] append:eager];
+                if (eager && (!snap || snap.captureEpoch==dh_capture_operation_epoch(DH_OP_NETWORK_HTTP))) {
+                    objc_setAssociatedObject(self, kDHNetEntry, eager, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [[DHLogStore shared] append:eager];
+                }
             }
         }
     } @catch (__unused NSException *ex) {}
@@ -1185,7 +1201,7 @@ static BOOL swz_class_method(Class cls, SEL sel, IMP newImp, IMP *origOut) {
 // +[NSURLConnection sendAsynchronousRequest:queue:completionHandler:]
 static void (*orig_conn_async)(id, SEL, NSURLRequest *, id, DHConnCH) = NULL;
 static void swz_conn_async(id self, SEL _cmd, NSURLRequest *req, id queue, DHConnCH ch) {
-    if (!ch || !dh_capture_sub_enabled(DH_CAP_NETWORK)) {
+    if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) {
         if (orig_conn_async) orig_conn_async(self, _cmd, req, queue, ch);
         return;
     }
@@ -1204,7 +1220,7 @@ static void swz_conn_async(id self, SEL _cmd, NSURLRequest *req, id queue, DHCon
 static NSData *(*orig_conn_sync)(id, SEL, NSURLRequest *, NSURLResponse **, NSError **) = NULL;
 static NSData *swz_conn_sync(id self, SEL _cmd, NSURLRequest *req, NSURLResponse **respOut, NSError **errOut) {
     if (!orig_conn_sync) return nil;
-    if (!dh_capture_sub_enabled(DH_CAP_NETWORK)) return orig_conn_sync(self, _cmd, req, respOut, errOut);
+    if (!dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_conn_sync(self, _cmd, req, respOut, errOut);
     DHNetSnap *snap = dh_snap_from_request(req, nil);
     NSData *data = orig_conn_sync(self, _cmd, req, respOut, errOut);
     @try {

@@ -30,7 +30,7 @@ static const char *kBenignImageName = "/usr/lib/libSystem.B.dylib";
 // 可观测: 每个被隐藏的 image 名只记一条日志(去重), 避免 _dyld_get_image_name/dladdr 高频刷屏。
 // 不带 callStack —— 否则 backtrace 内部又走 dladdr 递归。gate on ENV_PROBE。
 static void dyld_log_hidden_once(const char *name) {
-    if (!name || !dh_capture_sub_enabled(DH_CAP_ENV_PROBE)) return;
+    if (!name || !dh_capture_operation_enabled(DH_OP_ENV_IMAGE)) return;
     static NSMutableSet<NSString *> *seen = nil;
     static dispatch_semaphore_t lk = nil;
     static dispatch_once_t once;

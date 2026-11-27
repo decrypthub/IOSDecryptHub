@@ -20,7 +20,7 @@
 static void *(*orig_dlopen)(const char *, int);
 static void *hooked_dlopen(const char *path, int mode) {
     void *h = orig_dlopen(path, mode);
-    if (!dh_in_hook && path && *path && dh_capture_sub_enabled(DH_CAP_SYS_DLOPEN)) {
+    if (!dh_in_hook && path && *path && dh_capture_operation_enabled(DH_OP_SYS_DLOPEN)) {
         dh_in_hook = 1;
         DHLogEntry *e = [DHLogEntry new];
         e.category  = DHCategorySystem;
@@ -72,7 +72,7 @@ static void *hooked_dlsym(void *handle, const char *symbol) {
         ? dh_dlsym_redirect_lookup(symbol) : NULL;
     void *out = redirect ? redirect : real;
 
-    if (!dh_in_hook && symbol && *symbol && dh_capture_sub_enabled(DH_CAP_SYS_DLSYM)) {
+    if (!dh_in_hook && symbol && *symbol && dh_capture_operation_enabled(DH_OP_SYS_DLSYM)) {
         dh_in_hook = 1;
         DHLogEntry *e = [DHLogEntry new];
         e.category  = DHCategorySystem;

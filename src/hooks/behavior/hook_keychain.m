@@ -103,7 +103,7 @@ static _Atomic int g_kc_internal;   // 面板/工具自己的枚举查询不记�
 
 static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     OSStatus st = orig_SecItemCopyMatching(query, result);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN) &&
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_QUERY) &&
         atomic_load_explicit(&g_kc_internal, memory_order_relaxed) == 0) {
         NSData *out = (st == errSecSuccess && result) ? kc_extract_result_data(*result) : nil;
         kc_log(@"SecItemCopyMatching", kc_summarize(query), nil, out ? [out copy] : nil, st);
@@ -115,7 +115,7 @@ static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *res
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
 static OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = orig_SecItemAdd(attributes, result);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN)) {
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_ADD)) {
         NSData *val = kc_value_data(attributes);
         kc_log(@"SecItemAdd", kc_summarize(attributes), val ? [val copy] : nil, nil, st);
     }
@@ -126,7 +126,7 @@ static OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
 static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
     OSStatus st = orig_SecItemUpdate(query, attributesToUpdate);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN)) {
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_UPDATE)) {
         NSData *val = kc_value_data(attributesToUpdate);
         NSString *summary = [NSString stringWithFormat:@"%@ ⇒ %@",
                              kc_summarize(query), kc_summarize(attributesToUpdate)];
@@ -139,7 +139,7 @@ static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attr
 static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
 static OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = orig_SecItemDelete(query);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN)) {
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_DELETE)) {
         kc_log(@"SecItemDelete", kc_summarize(query), nil, nil, st);
     }
     return st;

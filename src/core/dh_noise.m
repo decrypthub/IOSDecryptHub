@@ -5,7 +5,6 @@
 
 static NSMutableArray<NSString *> *gPatterns[DHNoiseBoardCount];
 static BOOL          gEnabled[DHNoiseBoardCount];
-static NSString     *gConfPath = nil;
 static NSLock       *gLock     = nil;
 
 static void dh_noise_set_defaults_locked(void) {
@@ -17,74 +16,9 @@ static void dh_noise_set_defaults_locked(void) {
     [gPatterns[DHNoiseBoardCrypto] addObject:@"iPhone"];   // 只对字面量 "iPhone" 做的 MD5/摘要 多为设备探测噪声
 }
 
-// v2 格式:
-//   第一行 "v2"
-//   [CRYPTO] / enabled / patterns... / -- / [SYS] / enabled / patterns...
-static void dh_noise_save_locked(void) {
-    if (!gConfPath) return;
-    NSMutableString *txt = [NSMutableString stringWithString:@"v2\n"];
-    const char *tags[] = { "CRYPTO", "SYS" };
-    for (int b = 0; b < DHNoiseBoardCount; b++) {
-        [txt appendFormat:@"[%s]\n%d\n", tags[b], gEnabled[b] ? 1 : 0];
-        for (NSString *p in gPatterns[b]) [txt appendFormat:@"%@\n", p];
-        if (b < DHNoiseBoardCount - 1) [txt appendString:@"--\n"];
-    }
-    int saved = dh_in_hook; dh_in_hook = 1;
-    [txt writeToFile:gConfPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    dh_in_hook = saved;
-}
-
-static void dh_noise_load_v1(NSArray<NSString *> *lines) {
-    if (lines.count < 1) return;
-    gEnabled[DHNoiseBoardCrypto] = [lines[0] isEqualToString:@"1"];
-    gEnabled[DHNoiseBoardSys]    = YES;
-    gPatterns[DHNoiseBoardCrypto] = [NSMutableArray array];
-    gPatterns[DHNoiseBoardSys]    = [NSMutableArray array];
-    for (NSUInteger i = 1; i < lines.count; i++) {
-        NSString *p = lines[i];
-        if (p.length) [gPatterns[DHNoiseBoardCrypto] addObject:p];
-    }
-}
-
-static void dh_noise_load_v2(NSArray<NSString *> *lines) {
-    int board = -1;
-    BOOL afterEnabled = NO;
-    for (NSString *line in lines) {
-        if ([line isEqualToString:@"v2"]) continue;
-        if ([line isEqualToString:@"[CRYPTO]"]) { board = DHNoiseBoardCrypto; afterEnabled = NO; gPatterns[board] = [NSMutableArray array]; continue; }
-        if ([line isEqualToString:@"[SYS]"])    { board = DHNoiseBoardSys;    afterEnabled = NO; gPatterns[board] = [NSMutableArray array]; continue; }
-        if ([line isEqualToString:@"--"]) continue;
-        if (board < 0) continue;
-        if (!afterEnabled) {
-            gEnabled[board] = [line isEqualToString:@"1"];
-            afterEnabled = YES;
-            continue;
-        }
-        if (line.length) [gPatterns[board] addObject:line];
-    }
-}
-
-void dh_noise_load(NSString *confPath) {
-    if (!gLock) gLock = [NSLock new];
-    [gLock lock];
-    dh_noise_set_defaults_locked();
-    gConfPath = [confPath copy];
-    if (gConfPath) {
-        int saved = dh_in_hook; dh_in_hook = 1;
-        NSString *txt = [NSString stringWithContentsOfFile:gConfPath encoding:NSUTF8StringEncoding error:nil];
-        dh_in_hook = saved;
-        if (txt.length) {
-            NSArray<NSString *> *lines = [txt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-            NSMutableArray *trimmed = [NSMutableArray array];
-            for (NSString *l in lines) {
-                NSString *t = [l stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (t.length) [trimmed addObject:t];
-            }
-            if (trimmed.count && [trimmed[0] isEqualToString:@"v2"]) dh_noise_load_v2(trimmed);
-            else dh_noise_load_v1(trimmed);
-        }
-    }
-    [gLock unlock];
+void dh_noise_init(void) {
+    if (!gLock) gLock=[NSLock new];
+    [gLock lock];dh_noise_set_defaults_locked();[gLock unlock];
 }
 
 BOOL dh_noise_enabled_for_board(DHNoiseBoard board) {
@@ -99,7 +33,6 @@ void dh_noise_set_enabled_for_board(DHNoiseBoard board, BOOL on) {
     if (!gLock) gLock = [NSLock new];
     [gLock lock];
     gEnabled[board] = on;
-    dh_noise_save_locked();
     [gLock unlock];
 }
 
@@ -118,7 +51,6 @@ BOOL dh_noise_add_pattern_for_board(DHNoiseBoard board, NSString *pattern) {
         if ([p caseInsensitiveCompare:pattern] == NSOrderedSame) { [gLock unlock]; return NO; }
     }
     [gPatterns[board] addObject:pattern];
-    dh_noise_save_locked();
     [gLock unlock];
     return YES;
 }
@@ -132,7 +64,6 @@ BOOL dh_noise_remove_pattern_for_board(DHNoiseBoard board, NSString *pattern) {
     }
     if (idx == NSNotFound) { [gLock unlock]; return NO; }
     [gPatterns[board] removeObjectAtIndex:idx];
-    dh_noise_save_locked();
     [gLock unlock];
     return YES;
 }
@@ -188,6 +119,5 @@ void dh_noise_import(NSDictionary *root) {
                 if ([p isKindOfClass:[NSString class]] && [p length]) [gPatterns[b] addObject:p];
         }
     }
-    dh_noise_save_locked();
     [gLock unlock];
 }

@@ -5,7 +5,6 @@
 #import <stdlib.h>
 
 static NSRecursiveLock *gLock = nil;   // 递归锁: save 时 writeToFile 会触发 stat/access → 回调 should_hide_*, 同线程重入不死锁
-static NSString *gConfPath = nil;
 
 // 热路径总开关(无锁 volatile 快读)。清单/字符串值改动都在锁内, 但读开关不必进锁。
 static volatile BOOL gJbOn      = YES;
@@ -71,26 +70,6 @@ static void spoof_set_defaults_locked(void) {
 }
 
 // ---- 持久化 ----
-static void spoof_save_locked(void) {
-    if (!gConfPath) return;
-    NSDictionary *root = @{
-        @"jb":         @{ @"on": @(gJbOn), @"paths": [gJbPaths copy], @"schemes": [gJbSchemes copy], @"images": [gJbImages copy] },
-        @"anti_debug": @{ @"on": @(gAntiOn) },
-        @"device":     [@{ @"on": @(gDeviceOn) } mutableCopy],
-    };
-    NSMutableDictionary *dev = [root[@"device"] mutableCopy];
-    for (NSString *k in kDeviceKeys()) dev[k] = gDevice[k] ?: @"";
-    NSMutableDictionary *out = [root mutableCopy];
-    out[@"device"] = dev;
-
-    NSData *data = [NSJSONSerialization dataWithJSONObject:out
-                                                  options:NSJSONWritingPrettyPrinted error:nil];
-    if (!data) return;
-    int saved = dh_in_hook; dh_in_hook = 1;
-    [data writeToFile:gConfPath atomically:YES];
-    dh_in_hook = saved;
-}
-
 static void spoof_apply_json_locked(NSDictionary *root) {
     if (![root isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *jb = root[@"jb"];
@@ -112,28 +91,15 @@ static void spoof_apply_json_locked(NSDictionary *root) {
     }
 }
 
-void dh_spoof_load(NSString *confPath) {
-    if (!gLock) gLock = [NSRecursiveLock new];
-    [gLock lock];
-    spoof_set_defaults_locked();
-    gConfPath = [confPath copy];
-    if (gConfPath) {
-        int saved = dh_in_hook; dh_in_hook = 1;
-        NSData *data = [NSData dataWithContentsOfFile:gConfPath];
-        dh_in_hook = saved;
-        if (data.length) {
-            NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            spoof_apply_json_locked(root);
-        }
-    }
-    [gLock unlock];
+void dh_spoof_init(void) {
+    if (!gLock) gLock=[NSRecursiveLock new];
+    [gLock lock];spoof_set_defaults_locked();[gLock unlock];
 }
 
-// ---- 越狱隐藏 ----
 BOOL dh_spoof_jb_on(void) { return gJbOn; }
 void dh_spoof_jb_set_on(BOOL on) {
     if (!gLock) gLock = [NSRecursiveLock new];
-    [gLock lock]; gJbOn = on; spoof_save_locked(); [gLock unlock];
+    [gLock lock]; gJbOn = on;  [gLock unlock];
 }
 
 BOOL dh_spoof_jb_should_hide_path(const char *path) {
@@ -197,7 +163,7 @@ static BOOL spoof_list_add(NSMutableArray *arr, NSString *v) {
     [gLock lock];
     for (NSString *e in arr) if ([e caseInsensitiveCompare:v] == NSOrderedSame) { [gLock unlock]; return NO; }
     [arr addObject:v];
-    spoof_save_locked();
+
     [gLock unlock];
     return YES;
 }
@@ -209,7 +175,7 @@ static BOOL spoof_list_remove(NSMutableArray *arr, NSString *v) {
         if ([arr[i] caseInsensitiveCompare:v] == NSOrderedSame) { idx = i; break; }
     if (idx == NSNotFound) { [gLock unlock]; return NO; }
     [arr removeObjectAtIndex:idx];
-    spoof_save_locked();
+
     [gLock unlock];
     return YES;
 }
@@ -242,14 +208,14 @@ BOOL dh_spoof_jb_remove_image(NSString *s) { return spoof_list_remove(gJbImages,
 BOOL dh_spoof_anti_debug_on(void) { return gAntiOn; }
 void dh_spoof_anti_debug_set_on(BOOL on) {
     if (!gLock) gLock = [NSRecursiveLock new];
-    [gLock lock]; gAntiOn = on; spoof_save_locked(); [gLock unlock];
+    [gLock lock]; gAntiOn = on;  [gLock unlock];
 }
 
 // ---- 改机 ----
 BOOL dh_spoof_device_on(void) { return gDeviceOn; }
 void dh_spoof_device_set_on(BOOL on) {
     if (!gLock) gLock = [NSRecursiveLock new];
-    [gLock lock]; gDeviceOn = on; spoof_save_locked(); [gLock unlock];
+    [gLock lock]; gDeviceOn = on;  [gLock unlock];
 }
 
 NSString *dh_spoof_device_value(NSString *key) {
@@ -263,7 +229,7 @@ NSString *dh_spoof_device_value(NSString *key) {
 void dh_spoof_device_set_value(NSString *key, NSString *val) {
     if (key.length == 0 || !gLock) return;
     if (![kDeviceKeys() containsObject:key]) return;
-    [gLock lock]; gDevice[key] = val ?: @""; spoof_save_locked(); [gLock unlock];
+    [gLock lock]; gDevice[key] = val ?: @"";  [gLock unlock];
 }
 
 // 内置真实机型表(机型名 / hw.machine / hw.model)—— 一键随机改机用。
@@ -291,7 +257,7 @@ void dh_spoof_device_randomize(void) {
     gDevice[@"device_name"] = @"iPhone";
     gDevice[@"idfv"] = idfv;
     gDevice[@"idfa"] = idfa;
-    spoof_save_locked();
+
     [gLock unlock];
 }
 
@@ -316,6 +282,6 @@ void dh_spoof_import(NSDictionary *root) {
     if (!gLock) gLock = [NSRecursiveLock new];
     [gLock lock];
     spoof_apply_json_locked(root);   // 复用加载逻辑: jb/anti_debug/device 各段就地覆盖
-    spoof_save_locked();
+
     [gLock unlock];
 }

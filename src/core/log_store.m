@@ -207,7 +207,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         _writeBuf = [NSMutableData dataWithCapacity:kFlushBufferBytes];
         _journalBuf = [NSMutableData dataWithCapacity:32 * 1024];
         _clearMarks = [NSMutableDictionary dictionary];
-        [self _loadCfg];
+        // Per-App settings arrive from idhjd; old process-local preferences are not read.
         [self _loadClearMarks];
         // 回载放到日志队列: 不让大 journal 卡住宿主启动/看门狗。append 也走同一队列,
         // dispatch 顺序保证先回载、后追加, 不会覆盖新事件。
@@ -434,14 +434,14 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
             NSMutableArray *b = self->_buckets[c];
             if (b.count > n) [b removeObjectsInRange:NSMakeRange(0, b.count - n)];
         }
-        [self _saveCfg];
+        // idhjd owns persistence; no process-local settings mirror.
     });
 }
 - (unsigned long long)maxLogFileBytes {
     __block unsigned long long n; dispatch_sync(_queue, ^{ n = self->_maxLogFileBytes; }); return n;
 }
 - (void)setMaxLogFileBytes:(unsigned long long)bytes {
-    dispatch_async(_queue, ^{ self->_maxLogFileBytes = bytes; [self _saveCfg]; });
+    dispatch_async(_queue, ^{ self->_maxLogFileBytes = bytes; });
 }
 - (unsigned long long)totalLogBytes {
     unsigned long long total = 0;

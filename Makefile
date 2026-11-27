@@ -56,19 +56,14 @@ test-capture-operations:
 		./build/crypto_operation_capture_test build/crypto-operation-test.conf; \
 	fi
 
-.PHONY: test-capture-settings
-test-capture-settings:
+.PHONY: test-app-settings
+test-app-settings:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture settings fixture needs macOS Foundation"; else \
 		mkdir -p build && \
-		xcrun clang -fobjc-arc -Wall -Wextra -Werror -Isrc/core -framework Foundation src/core/dh_capture_schema.m daemon/idh_capture_settings.m tests/capture_settings_test.m -o build/capture_settings_test && \
-		./build/capture_settings_test build/capture-settings-test.json; \
-	fi
-.PHONY: test-capture-legacy
-test-capture-legacy:
-	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: capture legacy fixture needs macOS Foundation"; else \
-		mkdir -p build && \
-		xcrun clang -fobjc-arc -Wall -Wextra -Werror -DDH_DEVICE_SESSIONS=1 -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_capture_schema.m src/core/dh_capture_runtime.m daemon/idh_capture_settings.m tests/capture_legacy_bridge_test.m -o build/capture_legacy_bridge_test && \
-		./build/capture_legacy_bridge_test build/capture-legacy-test.json; \
+		xcrun clang -fobjc-arc -Wall -Wextra -Werror -Isrc/core -framework Foundation src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m daemon/idh_app_settings.m tests/app_settings_test.m -o build/app_settings_test && \
+		./build/app_settings_test build/app-settings-test.json && \
+		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_health.c src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m src/core/dh_capture_runtime.m src/core/dh_noise.m src/core/dh_spoof.m src/core/dh_app_settings_runtime.m tests/app_settings_runtime_test.m -o build/app_settings_runtime_test && \
+		./build/app_settings_runtime_test; \
 	fi
 .PHONY: test-operation-runtime test-unwind-recipes test-unwind-recipes-ios-build
 .PHONY: test-swift-runtime test-dispatch-entry-runtime
@@ -195,8 +190,9 @@ CAPSTONE_SRC := src/core/capstone/cs.c \
 SRC     := src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CLIENT_SRC) src/core/fishhook.c \
            src/core/dh_health.c \
            src/core/dh_capture.c \
-           src/core/dh_capture_schema.m \
+           src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m \
            src/core/dh_capture_runtime.m \
+           src/core/dh_app_settings_runtime.m \
            src/core/dh_capability.c \
            src/core/dh_thunk.m \
            src/core/dh_call_context.c \

@@ -13,6 +13,13 @@
 
 static NSArray *tools(void) {
     return @[
+        @{@"name":@"get_app_settings",@"description":@"Read complete schema2 App settings, revision, active process generations, actual acknowledgements and Hook methods.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId"],@"additionalProperties":@NO,@"properties":@{@"bundleId":@{@"type":@"string"}}}},
+        @{@"name":@"set_app_settings",@"description":@"Atomically save one complete schema2 settings document using revision and the exact observed process-generation set. Does not restart Apps. No old-schema conversion.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId",@"revision",@"settings",@"processGenerations"],@"additionalProperties":@NO,
+            @"properties":@{@"bundleId":@{@"type":@"string"},@"revision":@{@"type":@"string"},@"settings":@{@"type":@"object"},
+                @"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}}}}},
+
         @{@"name": @"list_installed_apps", @"description": @"List installed apps, current injection scope, and per-app stored event summaries.",
           @"inputSchema": @{@"type": @"object", @"properties": @{}}},
         @{@"name": @"read_app_events", @"description": @"Read an app's stored events. Omit after/before to read the latest slice; pass before=oldestSeq to page older events, or after=latestSeq to poll newer events.",
@@ -29,16 +36,8 @@ static NSArray *tools(void) {
           }}},
         @{@"name": @"get_injection_scope", @"description": @"Read the enabled bundle list the loader injects into.",
           @"inputSchema": @{@"type": @"object", @"properties": @{}}},
-        @{@"name": @"get_app_capture_settings", @"description": @"Read one app's persisted capture policy, real process acknowledgements, and declared Hook methods.",
-          @"inputSchema": @{@"type":@"object", @"required":@[@"bundleId"], @"properties":@{@"bundleId":@{@"type":@"string"}}}},
-        @{@"name": @"set_app_capture_settings", @"description": @"Save a complete per-app capture policy with an expected revision. Saving does not restart the app; process acknowledgement is reported separately.",
-          @"inputSchema": @{@"type":@"object", @"required":@[@"bundleId",@"revision",@"policy"], @"properties":@{
-              @"bundleId":@{@"type":@"string"}, @"revision":@{@"type":@"string"},
-              @"policy":@{@"type":@"object", @"required":@[@"schemaVersion",@"groups",@"digests"], @"properties":@{
-                  @"schemaVersion":@{@"type":@"integer",@"enum":@[@1]},
-                  @"groups":@{@"type":@"object",@"additionalProperties":@{@"type":@"boolean"}},
-                  @"digests":@{@"type":@"object",@"additionalProperties":@{@"type":@"boolean"}}
-              }}}}},
+
+
         @{@"name": @"set_injection_scope", @"description": @"Add or remove bundle IDs from the injection scope (writes take effect on next app launch).",
           @"inputSchema": @{@"type": @"object", @"properties": @{
               @"add": @{@"type": @"array", @"items": @{@"type": @"string"}},
@@ -107,20 +106,20 @@ static BOOL parseToolsRoute(NSString *path, NSString **bundle, NSString **toolPa
     return YES;
 }
 
-static BOOL parseCaptureRoute(NSString *path, NSString **bundle) {
+static BOOL parseAppSettingsRoute(NSString *path, NSString **bundle) {
     NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
     if (parts.count != 5 || parts.firstObject.length || ![parts[1] isEqual:@"api"] ||
-        ![parts[2] isEqual:@"apps"] || ![parts[4] isEqual:@"capture-settings"]) return NO;
+        ![parts[2] isEqual:@"apps"] || ![parts[4] isEqual:@"settings"]) return NO;
     NSString *decoded = [parts[3] stringByRemovingPercentEncoding];
     if (!decoded.length) return NO;
     if (bundle) *bundle = decoded;
     return YES;
 }
 
-static void sendCaptureSettings(int fd, NSDictionary *result) {
+static void sendAppSettings(int fd, NSDictionary *result) {
     NSString *error = result[@"error"];
-    if ([error isEqual:@"revision_conflict"]) sendHTTP(fd, 409, @"Conflict", result);
-    else if ([error isEqual:@"capture_storage_error"]) sendHTTP(fd, 500, @"Storage Error", result);
+    if (([error isEqual:@"revision_conflict"] || [error isEqual:@"stale_generation"])) sendHTTP(fd, 409, @"Conflict", result);
+    else if ([error isEqual:@"app_settings_storage_error"]) sendHTTP(fd, 500, @"Storage Error", result);
     else if (error) sendHTTP(fd, 400, @"Bad Request", result);
     else sendHTTP(fd, 200, @"OK", result);
 }
@@ -426,7 +425,7 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     BOOL settingsRead = settingsRoute && [method isEqualToString:@"GET"];
     BOOL toolsRoute = parseToolsRoute(path, nil, nil);
     NSString *captureBundle = nil;
-    BOOL captureRoute = parseCaptureRoute(path, &captureBundle);
+    BOOL captureRoute = parseAppSettingsRoute(path, &captureBundle);
     BOOL captureRead = captureRoute && [method isEqualToString:@"GET"];
     BOOL appsRead = [method isEqualToString:@"GET"] && [path hasPrefix:@"/api/apps"] && !toolsRoute;
     BOOL scopeRoute = [path isEqualToString:@"/api/injection-scope"];
@@ -468,8 +467,8 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     }
     if (captureRead) {
         __block NSDictionary *snapshot;
-        dispatch_sync(stateQueue, ^{ snapshot = [service captureSettingsForBundle:captureBundle]; });
-        sendCaptureSettings(fd, snapshot);
+        dispatch_sync(stateQueue, ^{ snapshot = [service appSettingsForBundle:captureBundle]; });
+        sendAppSettings(fd, snapshot);
         return;
     }
     if (settingsRead) {
@@ -507,11 +506,11 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     id request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
     if (captureRoute) {
         if (![request isKindOfClass:NSDictionary.class]) {
-            sendCaptureSettings(fd, @{@"ok":@NO, @"error":@"invalid_capture_settings"}); return;
+            sendAppSettings(fd, @{@"ok":@NO, @"error":@"invalid_app_settings"}); return;
         }
         __block NSDictionary *saved;
-        dispatch_sync(stateQueue, ^{ saved = [service updateCaptureSettingsForBundle:captureBundle request:request]; });
-        sendCaptureSettings(fd, saved);
+        dispatch_sync(stateQueue, ^{ saved = [service updateAppSettingsForBundle:captureBundle request:request]; });
+        sendAppSettings(fd, saved);
         return;
     }
     if (settingsRoute) {

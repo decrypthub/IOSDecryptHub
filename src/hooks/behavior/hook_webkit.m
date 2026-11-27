@@ -60,7 +60,7 @@ static NSData *dh_wk_data(id object) {
 }
 
 static void dh_wk_log_algo(NSString *algorithm, NSString *operation, NSString *detail, id body) {
-    if (g_dh_wk_log_depth || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return;
+    if (g_dh_wk_log_depth || !dh_capture_operation_enabled(DH_OP_NETWORK_WEBKIT)) return;
     g_dh_wk_log_depth++;
     @try {
         DHLogEntry *entry = [DHLogEntry new];

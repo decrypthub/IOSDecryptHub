@@ -43,6 +43,12 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #endif
 
 static void env_log(NSString *api, NSString *op, NSString *detail) {
+    dh_cap_operation leaf = DH_OP_ENV_PATH;
+    if ([@[@"ptrace",@"csops",@"sysctl"] containsObject:api]) leaf=DH_OP_ENV_PROCESS;
+    else if ([@[@"sysctlbyname",@"uname"] containsObject:api]) leaf=DH_OP_ENV_SYSTEM;
+    else if ([api isEqual:@"getenv"]) leaf=DH_OP_ENV_VARIABLE;
+    if (!dh_capture_operation_enabled(leaf)) return;
+
     DHLogEntry *e = [DHLogEntry new];
     e.category  = DHCategorySystem;   // 复用系统板块, 靠 algorithm 区分
     e.algorithm = api;

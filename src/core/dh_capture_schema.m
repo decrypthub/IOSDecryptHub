@@ -15,66 +15,60 @@ NSArray<NSString *> *DHCaptureDigestKeys(void) {
     return keys;
 }
 
-static NSArray *methods(NSString *text) { return [text componentsSeparatedByString:@"|"]; }
-
 NSArray<NSDictionary *> *DHCaptureCatalogue(void) {
     static NSArray *catalogue; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSArray *titles = @[@"摘要", @"HMAC", @"对称加密", @"非对称加密", @"密钥派生", @"文件打开", @"文件写入", @"文件读取", @"内存映射", @"文件删除", @"文件重命名", @"动态加载", @"动态符号", @"OpenSSL EVP", @"Keychain", @"环境探测", @"网络"];
-        NSArray *bindings = @[@[], methods(@"CCHmac|CCHmacInit|CCHmacUpdate|CCHmacFinal"),
-            methods(@"CCCrypt|CCCryptorCreate|CCCryptorCreateWithMode|CCCryptorUpdate|CCCryptorFinal|CCCryptorRelease"),
-            methods(@"SecKeyCreateSignature|SecKeyVerifySignature|SecKeyCreateEncryptedData|SecKeyCreateDecryptedData|SecKeyEncrypt|SecKeyDecrypt|SecKeyRawSign|SecKeyRawVerify"),
-            @[@"CCKeyDerivationPBKDF"], @[@"open"], @[@"write"], @[@"read", @"pread"], @[@"mmap"], @[@"unlink"], @[@"rename"], @[@"dlopen"], @[@"dlsym"],
-            methods(@"EVP_EncryptInit_ex|EVP_DecryptInit_ex|EVP_CipherInit_ex|EVP_EncryptInit_ex2|EVP_DecryptInit_ex2|EVP_CipherInit_ex2|EVP_EncryptUpdate|EVP_DecryptUpdate|EVP_CipherUpdate|EVP_EncryptFinal_ex|EVP_DecryptFinal_ex|EVP_CipherFinal_ex|EVP_CIPHER_CTX_ctrl"),
-            methods(@"SecItemAdd|SecItemCopyMatching|SecItemUpdate|SecItemDelete"),
-            methods(@"ptrace|csops|sysctl|sysctlbyname|uname|getenv|stat|lstat|access|faccessat|fstatat"),
-            methods(@"socket|connect|accept|getaddrinfo|send|sendto|sendmsg|recv|recvfrom|recvmsg|read|write|SSL_write|SSL_read|SSL_write_ex|SSL_read_ex|SSLWrite|SSLRead|nw_connection_send|nw_connection_receive|-[NSURLSession dataTaskWithRequest:completionHandler:]|-[NSURLSession dataTaskWithURL:completionHandler:]|-[NSURLSession uploadTaskWithRequest:fromData:completionHandler:]|-[NSURLSession dataTaskWithRequest:]|-[NSURLSession uploadTaskWithRequest:fromData:]|-[NSURLSession downloadTaskWithRequest:completionHandler:]|-[NSURLSession downloadTaskWithURL:completionHandler:]|-[NSURLSession downloadTaskWithResumeData:completionHandler:]|-[NSURLSession uploadTaskWithRequest:fromFile:completionHandler:]|-[NSURLSession uploadTaskWithRequest:fromFile:]|-[NSURLSessionTask resume]|-[NSMutableURLRequest setHTTPBody:]|-[NSURLSessionWebSocketTask sendMessage:completionHandler:]|-[NSURLSessionWebSocketTask receiveMessageWithCompletionHandler:]|-[NSURLSessionWebSocketTask sendPingWithPongReceiveHandler:]|+[NSURLConnection sendAsynchronousRequest:queue:completionHandler:]|+[NSURLConnection sendSynchronousRequest:returningResponse:error:]")];
-        NSMutableArray *groups = [NSMutableArray new];
+        NSArray *titles = @[@"摘要",@"HMAC",@"对称加密",@"非对称加密",@"密钥派生",@"文件打开",@"文件写入",@"文件读取",@"内存映射",@"文件删除",@"文件重命名",@"动态加载",@"动态符号",@"OpenSSL EVP",@"Keychain",@"环境探测",@"网络"];
+        NSMutableArray *groups=[NSMutableArray new]; NSMutableDictionary *byKey=[NSMutableDictionary new];
         [DHCaptureGroupKeys() enumerateObjectsUsingBlock:^(NSString *key, NSUInteger i, BOOL *stop) {
-            (void)stop;
-            NSMutableDictionary *row = [@{@"id":key, @"title":titles[i], @"methods":bindings[i], @"hotApply":@YES,
-                @"bindingEvidence":@"declared"} mutableCopy];
-            if ([key hasPrefix:@"FILE_"] || [key isEqual:@"NETWORK"]) row[@"dependencies"] = @[@"close"];
-            if (i == DH_CAP_DIGEST) {
-                NSMutableArray *leaves = [NSMutableArray new], *all = [NSMutableArray new];
-                for (NSString *name in DHCaptureDigestKeys()) {
-                    NSString *symbol = [@"CC_" stringByAppendingString:name];
-                    NSArray *names = @[symbol, [symbol stringByAppendingString:@"_Init"], [symbol stringByAppendingString:@"_Update"], [symbol stringByAppendingString:@"_Final"]];
-                    [leaves addObject:@{@"id":name, @"title":name, @"methods":names}]; [all addObjectsFromArray:names];
-                }
-                row[@"leaves"] = leaves; row[@"methods"] = all;
-            }
-            [groups addObject:row];
+            (void)stop; NSMutableDictionary *group=[@{@"id":key,@"title":titles[i],@"methods":[NSMutableArray new],
+                @"leaves":[NSMutableArray new],@"hotApply":@YES,@"bindingEvidence":@"declared"} mutableCopy];
+            if ([key hasPrefix:@"FILE_"] || [key isEqual:@"NETWORK"]) group[@"dependencies"]=@[@"close"];
+            byKey[key]=group; [groups addObject:group];
         }];
-        catalogue = [groups copy];
-    });
-    return catalogue;
+        for (NSString *name in DHCaptureDigestKeys()) {
+            NSString *symbol=[@"CC_" stringByAppendingString:name];
+            NSArray *methods=@[symbol,[symbol stringByAppendingString:@"_Init"],[symbol stringByAppendingString:@"_Update"],[symbol stringByAppendingString:@"_Final"]];
+            [byKey[@"DIGEST"][@"leaves"] addObject:@{@"id":name,@"title":name,@"methods":methods}];
+            [byKey[@"DIGEST"][@"methods"] addObjectsFromArray:methods];
+        }
+#define DH_CATALOGUE_LEAF(ID, GROUP, TITLE, METHODS) { \
+            NSArray *methods=[@(METHODS) componentsSeparatedByString:@"|"]; \
+            [byKey[@(#GROUP)][@"leaves"] addObject:@{@"id":@(#ID),@"title":@(TITLE),@"methods":methods}]; \
+            [byKey[@(#GROUP)][@"methods"] addObjectsFromArray:methods]; \
+        }
+        DH_CAPTURE_OPERATION_LIST(DH_CATALOGUE_LEAF)
+#undef DH_CATALOGUE_LEAF
+        for (NSMutableDictionary *group in groups) group[@"methods"]=[[NSOrderedSet orderedSetWithArray:group[@"methods"]] array];
+        NSData *json=[NSJSONSerialization dataWithJSONObject:groups options:0 error:NULL];
+        catalogue=[NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+    }); return catalogue;
 }
 
 NSDictionary *DHCaptureDefaultPolicy(void) {
-    NSMutableDictionary *groups = [NSMutableDictionary new], *digests = [NSMutableDictionary new];
-    for (NSString *key in DHCaptureGroupKeys()) groups[key] = @YES;
-    for (NSString *key in DHCaptureDigestKeys()) digests[key] = @YES;
-    return @{@"schemaVersion":@1, @"groups":groups, @"digests":digests};
-}
-
-static NSDictionary *validateFlags(id value, NSArray *keys) {
-    if (![value isKindOfClass:NSDictionary.class] || [value count] != keys.count) return nil;
-    NSMutableDictionary *result = [NSMutableDictionary new];
-    for (NSString *key in keys) {
-        id flag = value[key];
-        if (![flag isKindOfClass:NSNumber.class] || ([flag doubleValue] != 0 && [flag doubleValue] != 1)) return nil;
-        result[key] = @([flag boolValue]);
+    NSMutableDictionary *groups=[NSMutableDictionary new];
+    for (NSDictionary *group in DHCaptureCatalogue()) {
+        NSMutableDictionary *leaves=[NSMutableDictionary new];
+        for (NSDictionary *leaf in group[@"leaves"]) leaves[leaf[@"id"]]=@YES;
+        groups[group[@"id"]]=@{@"enabled":@YES,@"leaves":leaves};
     }
-    return [result copy];
+    return @{@"groups":groups};
 }
-
+static BOOL exact(id value, NSArray *keys) {
+    return [value isKindOfClass:NSDictionary.class] && [value count] == keys.count &&
+        [[NSSet setWithArray:[value allKeys]] isEqual:[NSSet setWithArray:keys]];
+}
+static BOOL flag(id value) {
+    return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID();
+}
 NSDictionary *DHCaptureValidatePolicy(id value) {
-    if (![value isKindOfClass:NSDictionary.class] || [value count] != 3 ||
-        ![value[@"schemaVersion"] isKindOfClass:NSNumber.class] ||
-        CFGetTypeID((__bridge CFTypeRef)value[@"schemaVersion"]) == CFBooleanGetTypeID() ||
-        ![value[@"schemaVersion"] isEqual:@1]) return nil;
-    NSDictionary *groups = validateFlags(value[@"groups"], DHCaptureGroupKeys());
-    NSDictionary *digests = validateFlags(value[@"digests"], DHCaptureDigestKeys());
-    return groups && digests ? @{@"schemaVersion":@1, @"groups":groups, @"digests":digests} : nil;
+    if (!exact(value,@[@"groups"]) || !exact(value[@"groups"],DHCaptureGroupKeys())) return nil;
+    for (NSDictionary *group in DHCaptureCatalogue()) {
+        id selected=value[@"groups"][group[@"id"]]; NSMutableArray *keys=[NSMutableArray new];
+        for (NSDictionary *leaf in group[@"leaves"]) [keys addObject:leaf[@"id"]];
+        if (!exact(selected,@[@"enabled",@"leaves"]) || !flag(selected[@"enabled"]) || !exact(selected[@"leaves"],keys)) return nil;
+        for (NSString *key in keys) if (!flag(selected[@"leaves"][key])) return nil;
+    }
+    NSData *data=[NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+    return data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
 }

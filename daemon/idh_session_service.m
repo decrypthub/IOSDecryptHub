@@ -16,8 +16,9 @@
 
 #import "idh_session_store.h"
 #import "idh_device_apps.h"
-#import "idh_capture_settings.h"
+#import "idh_app_settings.h"
 #import "../src/core/dh_capture_schema.h"
+#import "../src/core/dh_app_settings_schema.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #import <Security/Security.h>
@@ -145,7 +146,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSMutableDictionary<NSString *, NSDictionary *> *_presence;
     NSMutableDictionary<NSString *, NSDictionary *> *_replaced;
     NSMutableDictionary<NSString *, IDHForward *> *_forwards;
-    IDHCaptureSettings *_captureSettings;
+    IDHAppSettings *_appSettings;
 }
 
 - (instancetype)initWithManagerExecutable:(NSString *)path scopePreferences:(NSString *)scopePath {
@@ -160,8 +161,8 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     _replaced = [NSMutableDictionary new];
     _forwards = [NSMutableDictionary new];
     _mcpStatus = @"starting";
-    _captureSettings = [[IDHCaptureSettings alloc] initWithPath:
-        [IDHSessionStateDirectory stringByAppendingPathComponent:@"app-capture-settings.json"]];
+    _appSettings = [[IDHAppSettings alloc] initWithPath:
+        [IDHSessionStateDirectory stringByAppendingPathComponent:@"app-settings-v2.json"]];
     _settingsPath = [IDHSessionStateDirectory stringByAppendingPathComponent:@"session-settings.json"];
     _settingsRevision = @"0";
     _sessionLimits = defaultLimits();
@@ -227,14 +228,14 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     [_presence removeObjectsForKeys:stale];
 }
 
-- (NSDictionary *)captureSettingsForBundle:(NSString *)bundle {
+- (NSDictionary *)appSettingsForBundle:(NSString *)bundle {
     [self expirePresence];
-    return [_captureSettings snapshotForBundle:bundle processes:[self liveProcessesForBundle:bundle]];
+    return [_appSettings snapshotForBundle:bundle processes:[self liveProcessesForBundle:bundle]];
 }
 
-- (NSDictionary *)updateCaptureSettingsForBundle:(NSString *)bundle request:(NSDictionary *)request {
+- (NSDictionary *)updateAppSettingsForBundle:(NSString *)bundle request:(NSDictionary *)request {
     [self expirePresence];
-    return [_captureSettings updateForBundle:bundle request:request processes:[self liveProcessesForBundle:bundle]];
+    return [_appSettings updateForBundle:bundle request:request processes:[self liveProcessesForBundle:bundle]];
 }
 
 - (void)expire {
@@ -270,26 +271,20 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSMutableDictionary *agentInfo = [@{@"bundleId": bundle, @"pid": @(pid),
                                         @"processGeneration": generation, @"agentBuild": build, @"seen": @(now)} mutableCopy];
     if (httpPort) agentInfo[@"httpPort"] = httpPort;
-    NSDictionary *capturePolicy = DHCaptureValidatePolicy(message[@"capturePolicy"]);
-    if (capturePolicy) {
-        agentInfo[@"capturePolicy"] = capturePolicy;
-        NSString *revision = identifier(message[@"captureRevision"]);
-        if (revision) agentInfo[@"captureRevision"] = revision;
-        NSNumber *mirrored = integerValue(message[@"captureMirrorPersisted"], 1);
-        if (mirrored) agentInfo[@"captureMirrorPersisted"] = mirrored;
-        NSDictionary *bindings = message[@"captureBindings"];
-        if ([bindings isKindOfClass:NSDictionary.class] && bindings.count <= 256) {
-            NSMutableDictionary *checked = [NSMutableDictionary new];
-            for (id key in bindings) {
-                NSNumber *value = integerValue(bindings[key], 1);
-                if (stringValue(key, 200) && value) checked[key] = @(value.boolValue);
-            }
-            agentInfo[@"captureBindings"] = checked;
+    NSDictionary *actual=DHAppSettingsValidate(message[@"appSettings"]);
+    if (actual) {
+        agentInfo[@"appSettings"]=actual;
+        NSString *applied=message[@"appSettingsRevision"];
+        if ([applied isEqual:@"0"] || identifier(applied)) agentInfo[@"appSettingsRevision"]=applied;
+        NSDictionary *bindings=message[@"captureBindings"];
+        if ([bindings isKindOfClass:NSDictionary.class] && bindings.count<=256) {
+            NSMutableDictionary *checked=[NSMutableDictionary new];
+            for (id key in bindings) if (stringValue(key,200) && [bindings[key] isKindOfClass:NSNumber.class] &&
+                CFGetTypeID((__bridge CFTypeRef)bindings[key])==CFBooleanGetTypeID()) checked[key]=bindings[key];
+            agentInfo[@"captureBindings"]=checked;
         }
     }
-    _presence[generation] = agentInfo;
-    if (capturePolicy) [_captureSettings observePolicy:capturePolicy bundle:bundle
-        mayAdopt:[self liveProcessesForBundle:bundle].count == 1];
+    _presence[generation]=agentInfo;
     if (!_agents[bundle] && _agents.count >= 32) [_agents removeObjectForKey:_agents.allKeys.firstObject];
     _agents[bundle] = @{@"info": agentInfo, @"seen": @(now)};
     return @{@"ok": @YES};
@@ -519,11 +514,11 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSString *generation = identifier(message[@"processGeneration"]);
         NSDictionary *call = [self pendingCallForGeneration:generation];
         if (call) reply[@"call"] = call;
-        NSDictionary *capture = [_captureSettings deliveryForBundle:bundle];
-        if (capture) reply[@"captureSettings"] = capture;
+        NSDictionary *settings = [_appSettings deliveryForBundle:bundle];
+        if (settings) reply[@"appSettings"] = settings;
         return reply;
     }
-    if ([action isEqualToString:@"agent_capture_get"] || [action isEqualToString:@"agent_capture_set"]) {
+    if ([action isEqualToString:@"agent_app_settings_get"] || [action isEqualToString:@"agent_app_settings_set"]) {
         // Derive the App from the authenticated Unix peer, never a supplied bundleId.
         NSString *bundle = bundleForExecutable(executable);
         NSString *generation = identifier(message[@"processGeneration"]);
@@ -531,8 +526,8 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         if (!bundle || !generation || !entry || [entry[@"pid"] intValue] != pid ||
             ![entry[@"bundleId"] isEqualToString:bundle] || !scopeContains(_scopePath, bundle))
             return failure(@"stale_generation");
-        if ([action isEqualToString:@"agent_capture_get"]) return [self captureSettingsForBundle:bundle];
-        return [self updateCaptureSettingsForBundle:bundle
+        if ([action isEqualToString:@"agent_app_settings_get"]) return [self appSettingsForBundle:bundle];
+        return [self updateAppSettingsForBundle:bundle
             request:[message[@"settings"] isKindOfClass:NSDictionary.class] ? message[@"settings"] : @{}];
     }
     if ([action isEqualToString:@"agent_result"]) {
@@ -547,8 +542,8 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return @{@"ok": @YES};
     }
     if (![_managerExecutable isEqualToString:executable]) return failure(@"manager_required");
-    if ([action isEqual:@"capture_settings_get"]) return [self captureSettingsForBundle:message[@"bundleId"]];
-    if ([action isEqual:@"capture_settings_set"]) return [self updateCaptureSettingsForBundle:message[@"bundleId"]
+    if ([action isEqual:@"app_settings_get"]) return [self appSettingsForBundle:message[@"bundleId"]];
+    if ([action isEqual:@"app_settings_set"]) return [self updateAppSettingsForBundle:message[@"bundleId"]
         request:[message[@"settings"] isKindOfClass:NSDictionary.class] ? message[@"settings"] : @{}];
     if ([action isEqualToString:@"registrations"]) {
         NSMutableDictionary *online = [NSMutableDictionary new];
@@ -636,11 +631,12 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return @{@"ok": @YES, @"sessions": items};
     }
     if ([tool isEqualToString:@"get_process_identity"]) return [self processIdentity:arguments];
-    if ([tool isEqual:@"get_app_capture_settings"])
-        return [self captureSettingsForBundle:arguments[@"bundleId"]];
-    if ([tool isEqual:@"set_app_capture_settings"])
-        return [self updateCaptureSettingsForBundle:arguments[@"bundleId"] request:@{
-            @"revision":arguments[@"revision"] ?: NSNull.null, @"policy":arguments[@"policy"] ?: NSNull.null}];
+    if ([tool isEqual:@"get_app_settings"])
+        return [self appSettingsForBundle:arguments[@"bundleId"]];
+    if ([tool isEqual:@"set_app_settings"])
+        return [self updateAppSettingsForBundle:arguments[@"bundleId"] request:@{
+            @"revision":arguments[@"revision"] ?: NSNull.null, @"settings":arguments[@"settings"] ?: NSNull.null,
+            @"processGenerations":arguments[@"processGenerations"] ?: NSNull.null}];
     if ([tool isEqualToString:@"get_injection_scope"])
         return @{@"ok": @YES, @"scope": idh_scope_read() ?: @[]};
     if ([tool isEqualToString:@"set_injection_scope"]) {

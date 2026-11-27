@@ -1,6 +1,6 @@
 // dh_spoof.h — 进程内伪装/绕过配置中心 (越狱隐藏 / 反调试 / 改机)
 //
-// 与 dh_capture(记什么) 职责分离: dh_spoof 管「改写什么」。持久化到沙箱 .dh_spoof.conf (JSON)。
+// 与 dh_capture(记什么) 职责分离: dh_spoof 管「改写什么」。逐App持久化由idhjd唯一负责。
 // 三组开关:
 //   jb      —— 越狱检测绕过: 对敏感文件路径/URL scheme 返回不存在/隐藏 (总开关 + 路径清单 + scheme 清单)
 //   anti    —— 反调试: ptrace(PT_DENY_ATTACH) 空转、sysctl 清 P_TRACED、csops 清 CS_DEBUGGED
@@ -17,7 +17,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // 加载持久化配置(装 hook 前调用)。文件不存在则用内置默认(常见越狱清单 + 空设备 profile)。
-void dh_spoof_load(NSString *confPath);
+void dh_spoof_init(void);
 
 // ---- 越狱隐藏 ----
 BOOL dh_spoof_jb_on(void);

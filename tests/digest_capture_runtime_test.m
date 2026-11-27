@@ -39,7 +39,7 @@ static void stream(BOOL enabledAtStart, BOOL toggleMidway, BOOL expectEvent) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     @autoreleasepool {
-        unlink(argv[1]); dh_capture_load(argv[1]); events = [NSMutableArray new];
+        unlink(argv[1]); dh_capture_init(); events = [NSMutableArray new];
         orig_CC_MD5 = CC_MD5; orig_CC_SHA256 = CC_SHA256;
         orig_CC_MD5_Init = CC_MD5_Init; orig_CC_MD5_Update = CC_MD5_Update; orig_CC_MD5_Final = CC_MD5_Final;
         unsigned char md5[CC_MD5_DIGEST_LENGTH], expectedMD5[CC_MD5_DIGEST_LENGTH];

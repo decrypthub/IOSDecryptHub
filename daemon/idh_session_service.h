@@ -7,8 +7,8 @@
 - (NSDictionary *)health;
 - (NSDictionary *)settingsSnapshot;
 - (NSDictionary *)updateSettings:(NSDictionary *)request;
-- (NSDictionary *)captureSettingsForBundle:(NSString *)bundle;
-- (NSDictionary *)updateCaptureSettingsForBundle:(NSString *)bundle request:(NSDictionary *)request;
+- (NSDictionary *)appSettingsForBundle:(NSString *)bundle;
+- (NSDictionary *)updateAppSettingsForBundle:(NSString *)bundle request:(NSDictionary *)request;
 - (NSDictionary *)processIdentity:(NSDictionary *)arguments;
 - (NSDictionary *)forwardTool:(NSString *)name
                     arguments:(NSDictionary *)arguments
