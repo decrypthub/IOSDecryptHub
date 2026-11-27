@@ -1,5 +1,8 @@
 # IOSDecryptHub：越狱项目、手机常驻服务与整包交付
 
+> 2026-11-28 现行主线：以[能力解耦与ADH界面对齐](ARCHITECTURE_DECOUPLING_2026-11-28.md)及 `contracts/idh-device-v1.json` 为准。设备核心是可被本机/远程多种客户端复用的能力底座，不依赖CLI、UI或MCP。MCP只由CLI对外适配；当前Manager精简但不限制未来手机UI/AI接入。下文旧“手机提供Web/MCP、Manager完整分析”的定位为历史设计，不再作为本轮实现要求。当前手机实装仍为此前1.29.3，2.0.0集成候选未部署。
+
+
 > 2026-11-16 仓库归属更新：越狱版正式主仓为 `decrypthub/IOSDecryptHub`，承接原 IOSDecryptHubJB 全部开发历史；巨魔版为 `decrypthub/IOSDecryptHubTrollStore`。下文带日期的旧仓归属、`legacy-public` 与“旧公开仓不覆盖”描述保留为迁移历史，不再代表当前开发入口。产品边界与验收要求不变，详见 [仓库整合说明](./REPOSITORY_CONSOLIDATION_2026-11-16.md)。
 
 日期：2026-10-25。状态：架构与产品交付设计，尚未实现新版守护程序 / Manager / 整包构建。
