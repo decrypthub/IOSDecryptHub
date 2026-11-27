@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -292,7 +293,7 @@ void dh_install_asymmetric_hooks(void) {
         {"SecKeyRawSign",             hooked_SecKeyRawSign,             (void **)&orig_SecKeyRawSign},
         {"SecKeyRawVerify",           hooked_SecKeyRawVerify,           (void **)&orig_SecKeyRawVerify},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 注: 不在此做安装后自检 —— Security.framework 可能在 dylib 注入后才被宿主加载,
     // 此刻 orig 仍为 NULL 是正常的(随后 add-image 回调会补挂), 误报反而违背 fail-loud 初衷.

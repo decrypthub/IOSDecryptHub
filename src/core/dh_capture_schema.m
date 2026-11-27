@@ -72,3 +72,11 @@ NSDictionary *DHCaptureValidatePolicy(id value) {
     NSData *data=[NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
     return data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
 }
+
+NSDictionary *DHCaptureValidateBindings(id report) {
+    if(![report isKindOfClass:NSDictionary.class] || [report count]>256)return nil;
+    NSMutableDictionary *checked=[NSMutableDictionary new];
+    for(id key in report) if([key isKindOfClass:NSString.class] && [key length]>0 && [key length]<=200 &&
+        [report[key] isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)report[key])==CFBooleanGetTypeID())checked[key]=report[key];
+    return [checked copy];
+}

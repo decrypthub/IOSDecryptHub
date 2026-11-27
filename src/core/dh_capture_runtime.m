@@ -1,3 +1,4 @@
+#include "dh_capture_bindings.h"
 #import "dh_capture_schema.h"
 #include "dh_capture.h"
 #if DH_DEVICE_SESSIONS
@@ -27,4 +28,12 @@ NSDictionary *DHCaptureApplyRuntimePolicy(NSDictionary *policy) {
     for (int i=0;i<DH_OPERATION_COUNT;i++) { NSDictionary *leaves=checked[@"groups"][@(dh_capture_sub_name(dh_capture_operation_parent(i)))][@"leaves"]; operations[i]=[leaves[@(dh_capture_operation_name(i))] boolValue]; }
     dh_capture_apply_policy_v2(groups,digests,operations);
     return @{@"ok":@YES,@"policy":DHCaptureRuntimePolicy()};
+}
+
+NSDictionary *DHCaptureRuntimeBindings(void) {
+    NSMutableOrderedSet *names=[NSMutableOrderedSet new];
+    for(NSDictionary *group in DHCaptureCatalogue()) { [names addObjectsFromArray:group[@"methods"]];if(group[@"dependencies"]) [names addObjectsFromArray:group[@"dependencies"]]; }
+    NSMutableDictionary *report=[NSMutableDictionary new];
+    for(NSString *name in names) {int known=0;int ready=dh_capture_original_ready(name.UTF8String,&known);if(known)report[name]=ready?@YES:@NO;}
+    return report;
 }

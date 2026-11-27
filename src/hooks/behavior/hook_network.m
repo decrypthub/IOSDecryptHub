@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #import "hook_network.h"
 #define DH_BOARD DH_DIAG_SYS
@@ -561,7 +562,9 @@ static id swz_upFile(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL) {
     return task;
 }
 
-static BOOL swz_instance(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+static BOOL swz_instance(Class cls, SEL sel, IMP newImp, IMP *origOut, NSString *publicClass) {
+    NSString *key=[NSString stringWithFormat:@"-[%@ %@]",publicClass,NSStringFromSelector(sel)];
+    dh_capture_record_original(key.UTF8String,(void **)origOut);
     if (!cls) return NO;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return NO;
@@ -639,6 +642,7 @@ static void install_resume_hook(void) {
     } @catch (__unused NSException *e) { implCls = baseCls; }
     if (!implCls) implCls = baseCls;
 
+    dh_capture_record_original("-[NSURLSessionTask resume]",(void **)&orig_task_resume);
     Method m = implCls ? class_getInstanceMethod(implCls, @selector(resume)) : NULL;
     if (m) {
         orig_task_resume = (void (*)(id, SEL))method_getImplementation(m);
@@ -651,20 +655,20 @@ static void install_resume_hook(void) {
 static void install_urlsession_hook(void) {
     // 配对: 在「shared session 的真实类」上换 completion 建任务方法 (custom session 同为该私有类)
     Class sc = object_getClass([NSURLSession sharedSession]) ?: NSClassFromString(@"NSURLSession");
-    swz_instance(sc, @selector(dataTaskWithRequest:completionHandler:),          (IMP)swz_dtReqCH, (IMP *)&orig_dtReqCH);
-    swz_instance(sc, @selector(dataTaskWithURL:completionHandler:),              (IMP)swz_dtURLCH, (IMP *)&orig_dtURLCH);
-    swz_instance(sc, @selector(uploadTaskWithRequest:fromData:completionHandler:),(IMP)swz_upReqCH, (IMP *)&orig_upReqCH);
-    swz_instance(sc, @selector(dataTaskWithRequest:),                         (IMP)swz_dtReq, (IMP *)&orig_dtReq);
-    swz_instance(sc, @selector(uploadTaskWithRequest:fromData:),            (IMP)swz_upReq, (IMP *)&orig_upReq);
+    swz_instance(sc, @selector(dataTaskWithRequest:completionHandler:),          (IMP)swz_dtReqCH, (IMP *)&orig_dtReqCH,@"NSURLSession");
+    swz_instance(sc, @selector(dataTaskWithURL:completionHandler:),              (IMP)swz_dtURLCH, (IMP *)&orig_dtURLCH,@"NSURLSession");
+    swz_instance(sc, @selector(uploadTaskWithRequest:fromData:completionHandler:),(IMP)swz_upReqCH, (IMP *)&orig_upReqCH,@"NSURLSession");
+    swz_instance(sc, @selector(dataTaskWithRequest:),                         (IMP)swz_dtReq, (IMP *)&orig_dtReq,@"NSURLSession");
+    swz_instance(sc, @selector(uploadTaskWithRequest:fromData:),            (IMP)swz_upReq, (IMP *)&orig_upReq,@"NSURLSession");
     // 下载 / 文件上传 completion 建任务 (响应配对 + fromFile 请求体快照)
-    swz_instance(sc, @selector(downloadTaskWithRequest:completionHandler:),      (IMP)swz_dlReqCH, (IMP *)&orig_dlReqCH);
-    swz_instance(sc, @selector(downloadTaskWithURL:completionHandler:),          (IMP)swz_dlURLCH, (IMP *)&orig_dlURLCH);
-    swz_instance(sc, @selector(downloadTaskWithResumeData:completionHandler:),   (IMP)swz_dlResumeCH, (IMP *)&orig_dlResumeCH);
-    swz_instance(sc, @selector(uploadTaskWithRequest:fromFile:completionHandler:),(IMP)swz_upFileCH, (IMP *)&orig_upFileCH);
-    swz_instance(sc, @selector(uploadTaskWithRequest:fromFile:),                 (IMP)swz_upFile, (IMP *)&orig_upFile);
+    swz_instance(sc, @selector(downloadTaskWithRequest:completionHandler:),      (IMP)swz_dlReqCH, (IMP *)&orig_dlReqCH,@"NSURLSession");
+    swz_instance(sc, @selector(downloadTaskWithURL:completionHandler:),          (IMP)swz_dlURLCH, (IMP *)&orig_dlURLCH,@"NSURLSession");
+    swz_instance(sc, @selector(downloadTaskWithResumeData:completionHandler:),   (IMP)swz_dlResumeCH, (IMP *)&orig_dlResumeCH,@"NSURLSession");
+    swz_instance(sc, @selector(uploadTaskWithRequest:fromFile:completionHandler:),(IMP)swz_upFileCH, (IMP *)&orig_upFileCH,@"NSURLSession");
+    swz_instance(sc, @selector(uploadTaskWithRequest:fromFile:),                 (IMP)swz_upFile, (IMP *)&orig_upFile,@"NSURLSession");
 
     Class mreq = NSClassFromString(@"NSMutableURLRequest");
-    if (!swz_instance(mreq, @selector(setHTTPBody:), (IMP)swz_setHTTPBody, (IMP *)&orig_setHTTPBody))
+    if (!swz_instance(mreq, @selector(setHTTPBody:), (IMP)swz_setHTTPBody, (IMP *)&orig_setHTTPBody,@"NSMutableURLRequest"))
         dh_health_hook_fail(DH_DIAG_SYS, "-[NSMutableURLRequest setHTTPBody:]");
 
     // 兜底: resume (delegate 型任务的请求) —— 定位真实实现类, 避免打空基类
@@ -761,11 +765,11 @@ static void install_websocket_hooks(void) {
     Class recvCls = dh_impl_class_for_selector(probeClass ?: cls, @selector(receiveMessageWithCompletionHandler:)) ?: cls;
     Class pingCls = dh_impl_class_for_selector(probeClass ?: cls, @selector(sendPingWithPongReceiveHandler:)) ?: cls;
     swz_instance(sendCls, @selector(sendMessage:completionHandler:),
-                 (IMP)swz_ws_send, (IMP *)&orig_ws_send);
+                 (IMP)swz_ws_send, (IMP *)&orig_ws_send,@"NSURLSessionWebSocketTask");
     swz_instance(recvCls, @selector(receiveMessageWithCompletionHandler:),
-                 (IMP)swz_ws_receive, (IMP *)&orig_ws_receive);
+                 (IMP)swz_ws_receive, (IMP *)&orig_ws_receive,@"NSURLSessionWebSocketTask");
     swz_instance(pingCls, @selector(sendPingWithPongReceiveHandler:),
-                 (IMP)swz_ws_ping, (IMP *)&orig_ws_ping);
+                 (IMP)swz_ws_ping, (IMP *)&orig_ws_ping,@"NSURLSessionWebSocketTask");
 }
 
 // ============================================================
@@ -814,7 +818,7 @@ static void install_ssl_hooks(void) {
         {"SSL_write_ex", hooked_SSL_write_ex, (void **)&orig_SSL_write_ex},
         {"SSL_read_ex",  hooked_SSL_read_ex,  (void **)&orig_SSL_read_ex},
     };
-    rebind_symbols(r, sizeof(r) / sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r) / sizeof(r[0]));
 }
 
@@ -1056,7 +1060,7 @@ static void install_socket_hooks(void) {
         {"read",       hooked_dh_read,       (void **)&orig_dh_read},
         {"write",      hooked_dh_write,      (void **)&orig_dh_write},
     };
-    rebind_symbols(r, sizeof(r) / sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     // 只把真正拿到原实现的符号登记为 dlsym 重定向。否则目标用 dlsym 拿到 wrapper
     // 时会调用一个没有 fallback 的桩函数, 可能直接破坏宿主行为。
     struct rebinding active[sizeof(r) / sizeof(r[0])];
@@ -1103,7 +1107,7 @@ static void install_securetransport_hooks(void) {
         {"SSLWrite", hooked_dh_SSLWrite, (void **)&orig_dh_SSLWrite},
         {"SSLRead",  hooked_dh_SSLRead,  (void **)&orig_dh_SSLRead},
     };
-    rebind_symbols(r, sizeof(r) / sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r) / sizeof(r[0]));
 }
 
@@ -1175,7 +1179,7 @@ static void install_nw_hooks(void) {
         {"nw_connection_send",    hooked_dh_nw_send,    (void **)&orig_dh_nw_send},
         {"nw_connection_receive", hooked_dh_nw_receive, (void **)&orig_dh_nw_receive},
     };
-    rebind_symbols(r, sizeof(r) / sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     struct rebinding active[2];
     size_t nactive = 0;
     if (orig_dh_nw_send)    active[nactive++] = r[0];
@@ -1189,7 +1193,9 @@ static void install_nw_hooks(void) {
 // ============================================================
 typedef void (^DHConnCH)(NSURLResponse *, NSData *, NSError *);
 
-static BOOL swz_class_method(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+static BOOL swz_class_method(Class cls, SEL sel, IMP newImp, IMP *origOut, NSString *publicClass) {
+    NSString *key=[NSString stringWithFormat:@"+[%@ %@]",publicClass,NSStringFromSelector(sel)];
+    dh_capture_record_original(key.UTF8String,(void **)origOut);
     if (!cls) return NO;
     Method m = class_getClassMethod(cls, sel);
     if (!m) return NO;
@@ -1236,9 +1242,9 @@ static void install_nsurlconnection_hook(void) {
     Class conn = NSClassFromString(@"NSURLConnection");
     if (!conn) return;   // 系统可能已下线该类
     swz_class_method(conn, @selector(sendAsynchronousRequest:queue:completionHandler:),
-                     (IMP)swz_conn_async, (IMP *)&orig_conn_async);
+                     (IMP)swz_conn_async, (IMP *)&orig_conn_async,@"NSURLConnection");
     swz_class_method(conn, @selector(sendSynchronousRequest:returningResponse:error:),
-                     (IMP)swz_conn_sync, (IMP *)&orig_conn_sync);
+                     (IMP)swz_conn_sync, (IMP *)&orig_conn_sync,@"NSURLConnection");
 }
 
 // ============================================================

@@ -1,3 +1,4 @@
+#include "dh_capture_bindings.h"
 #if DH_DEVICE_SESSIONS
 #import "dh_session_agent.h"
 #import "dh_event.h"
@@ -221,7 +222,10 @@ static BOOL announcePresence(void) {
         uint16_t httpPort = dh_http_port();
         if (httpPort) presence[@"httpPort"] = @(httpPort);
         presence[@"appSettings"]=DHAppSettingsRuntimeSnapshot();
-        presence[@"captureBindings"]=DHDigestRuntimeBindings();
+        presence[@"captureBindings"]=DHCaptureRuntimeBindings();
+        static unsigned long reportedOverflow;
+        unsigned long overflow=dh_capture_original_overflow();
+        if(overflow>reportedOverflow){reportedOverflow=overflow;dh_diag_append(DH_DIAG_GENERAL,"WARN","original-entry receipt registry capacity reached; some methods have no receipt");}
         if (appSettingsRevision && dh_capture_ready()) presence[@"appSettingsRevision"]=appSettingsRevision;
         NSDictionary *reply=IDHSessionRequest(presence);
         NSDictionary *delivery=[reply[@"appSettings"] isKindOfClass:NSDictionary.class] ? reply[@"appSettings"] : nil;

@@ -17,6 +17,7 @@
 #import <Security/Security.h>
 #import <stdatomic.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "hook_keychain.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_GENERAL
@@ -152,7 +153,7 @@ void dh_install_keychain_hooks(void) {
         {"SecItemUpdate",       hooked_SecItemUpdate,       (void **)&orig_SecItemUpdate},
         {"SecItemDelete",       hooked_SecItemDelete,       (void **)&orig_SecItemDelete},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 同 hook_asymmetric: Security.framework 可能注入后才加载, 不做安装后自检。
 }

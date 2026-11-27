@@ -1,3 +1,4 @@
+#include "dh_capture_bindings.h"
 // hook_webkit.m — WKWebView 宿主 App 侧观测 (TrollStore / Jailbreak 共用)
 //
 // 边界:
@@ -969,6 +970,9 @@ static void dh_wk_image_added(const struct mach_header *header, intptr_t slide) 
 }
 
 void dh_install_webkit_hooks(void) {
+    dh_capture_record_original("-[WKWebView loadRequest:]",(void **)&orig_wk_loadRequest);
+    dh_capture_record_original("-[WKWebView loadHTMLString:baseURL:]",(void **)&orig_wk_loadHTML);
+    dh_capture_record_original("-[WKWebView evaluateJavaScript:completionHandler:]",(void **)&orig_wk_evalJS);
     dh_wk_install_now();
     static dispatch_once_t once;
     dispatch_once(&once, ^{

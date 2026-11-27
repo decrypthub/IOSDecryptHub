@@ -10,3 +10,5 @@ NSDictionary *DHCaptureValidatePolicy(id value);
 NSDictionary *DHCaptureRuntimePolicy(void);
 NSDictionary *DHCaptureApplyRuntimePolicy(NSDictionary *policy);
 NSDictionary *DHDigestRuntimeBindings(void);
+NSDictionary *DHCaptureRuntimeBindings(void);
+NSDictionary *DHCaptureValidateBindings(id report);

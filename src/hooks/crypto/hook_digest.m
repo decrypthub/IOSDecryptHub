@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -141,8 +142,8 @@ DEF_STREAM(CC_SHA512, DH_DIGEST_SHA512, CC_SHA512_CTX, "SHA512", CC_SHA512_DIGES
 
 // Report original-pointer readiness, not a claim that every image/import slot is covered.
 NSDictionary *DHDigestRuntimeBindings(void) {
-#define BINDINGS(NAME) @#NAME:@(orig_##NAME != NULL), @#NAME "_Init":@(orig_##NAME##_Init != NULL), \
-    @#NAME "_Update":@(orig_##NAME##_Update != NULL), @#NAME "_Final":@(orig_##NAME##_Final != NULL)
+#define BINDINGS(NAME) @#NAME:(orig_##NAME ? @YES : @NO), @#NAME "_Init":(orig_##NAME##_Init ? @YES : @NO), \
+    @#NAME "_Update":(orig_##NAME##_Update ? @YES : @NO), @#NAME "_Final":(orig_##NAME##_Final ? @YES : @NO)
     return @{ BINDINGS(CC_MD2), BINDINGS(CC_MD4), BINDINGS(CC_MD5), BINDINGS(CC_SHA1),
               BINDINGS(CC_SHA224), BINDINGS(CC_SHA256), BINDINGS(CC_SHA384), BINDINGS(CC_SHA512) };
 #undef BINDINGS
@@ -186,7 +187,7 @@ void dh_install_digest_hooks(void) {
         {"CC_SHA512_Update",hooked_CC_SHA512_Update,  (void **)&orig_CC_SHA512_Update},
         {"CC_SHA512_Final", hooked_CC_SHA512_Final,   (void **)&orig_CC_SHA512_Final},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 安装后自检(fail-loud): 没匹配到的符号其 orig 指针仍为 NULL = 没挂上.
     // CommonCrypto 属 libSystem, 注入时必已加载, 此处检查可靠.

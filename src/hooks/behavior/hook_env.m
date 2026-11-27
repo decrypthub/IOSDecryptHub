@@ -23,6 +23,7 @@
 #import <string.h>
 #import <errno.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_GENERAL
 #import "dh_health.h"
@@ -231,6 +232,6 @@ void dh_install_env_hooks(void) {
         {"faccessat",     hooked_faccessat,     (void **)&orig_faccessat},
         {"fstatat",       hooked_fstatat,       (void **)&orig_fstatat},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
 }

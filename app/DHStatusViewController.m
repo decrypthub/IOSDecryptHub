@@ -121,7 +121,7 @@
     NSUInteger agents = [_status[@"agents"] count];
     NSString *mode = [_status[@"modeEnabled"] boolValue] ? @"会话模式开启" : @"会话模式关闭";
     _heroDetail.text = online
-        ? [NSString stringWithFormat:@"%@ · %lu 个应用注入", mode, (unsigned long)agents]
+        ? [NSString stringWithFormat:@"%@ · %lu 个在线引擎", mode, (unsigned long)agents]
         : @"无法连接设备守护进程";
 }
 

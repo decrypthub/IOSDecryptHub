@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #import "dh_capture.h"
 #import "dh_spoof.h"
@@ -95,6 +96,6 @@ void dh_install_dyld_hooks(void) {
         {"_dyld_get_image_name", hooked_dyld_get_image_name, (void **)&orig_dyld_get_image_name},
         {"dladdr",               hooked_dladdr,              (void **)&orig_dladdr},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
 }

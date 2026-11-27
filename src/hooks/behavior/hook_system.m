@@ -11,6 +11,7 @@
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_SYS
 #import "dh_health.h"
@@ -98,7 +99,7 @@ void dh_install_system_hooks(void) {
         {"dlopen", hooked_dlopen, (void **)&orig_dlopen},
         {"dlsym",  hooked_dlsym,  (void **)&orig_dlsym},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     for (size_t k = 0; k < sizeof(r)/sizeof(r[0]); k++)
         if (r[k].replaced && *(void **)r[k].replaced == NULL) dh_health_hook_fail(DH_DIAG_SYS, r[k].name);
 }

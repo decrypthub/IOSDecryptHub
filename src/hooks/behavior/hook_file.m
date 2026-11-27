@@ -12,6 +12,7 @@
 #import <errno.h>
 #import <sys/mman.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_FILE
 #import "dh_health.h"
@@ -216,7 +217,7 @@ void dh_install_file_hooks(void) {
         {"unlink", hooked_unlink, (void **)&orig_unlink},
         {"rename", hooked_rename, (void **)&orig_rename},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     for (size_t k = 0; k < sizeof(r)/sizeof(r[0]); k++)
         if (r[k].replaced && *(void **)r[k].replaced == NULL) dh_health_hook_fail(DH_DIAG_FILE, r[k].name);

@@ -18,7 +18,7 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 1.29.0
+VERSION := 1.29.1
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
@@ -26,13 +26,21 @@ TARGET  := decrypt_helper.dylib
 .PHONY: test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime
 .PHONY: test-capture-policy
 
+.PHONY: test-capture-bindings
+test-capture-bindings:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: receipt fixtures need macOS Foundation/runtime"; else \
+		mkdir -p build && \
+		xcrun clang -fobjc-arc -Wall -Wextra -Werror -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_capture_bindings.c src/core/dh_capture_schema.m src/core/dh_capture_runtime.m tests/capture_bindings_test.m -o build/capture_bindings_test && \
+		./build/capture_bindings_test; \
+	fi
+
 .PHONY: test-startup-policy
 test-startup-policy:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: startup fixtures need macOS Foundation/runtime"; else \
 		mkdir -p build && \
 		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation tests/session_startup_budget_test.m -o build/session_startup_budget_test && \
 		./build/session_startup_budget_test && \
-		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_health.c src/core/dh_spoof.m src/hooks/behavior/hook_spoof_objc.m tests/spoof_runtime_activation_test.m -o build/spoof_runtime_activation_test && \
+		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_capture_bindings.c src/core/dh_health.c src/core/dh_spoof.m src/hooks/behavior/hook_spoof_objc.m tests/spoof_runtime_activation_test.m -o build/spoof_runtime_activation_test && \
 		./build/spoof_runtime_activation_test; \
 	fi
 
@@ -61,7 +69,7 @@ test-capture-policy:
 		mkdir -p build && \
 		xcrun clang -std=c11 -Wall -Wextra -Werror -pthread src/core/dh_capture.c tests/capture_digest_policy_test.c -o build/capture_policy_test && \
 		./build/capture_policy_test build/capture-policy-test.conf && \
-		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -Isrc/server -framework Foundation src/core/dh_capture.c tests/digest_capture_runtime_test.m -o build/digest_capture_runtime_test && \
+		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -Isrc/server -framework Foundation src/core/dh_capture.c src/core/dh_capture_bindings.c tests/digest_capture_runtime_test.m -o build/digest_capture_runtime_test && \
 		./build/digest_capture_runtime_test build/digest-runtime-test.conf; \
 	fi
 
@@ -72,7 +80,7 @@ test-capture-operations:
 		mkdir -p build && \
 		xcrun clang -std=c11 -Wall -Wextra -Werror -pthread src/core/dh_capture.c tests/capture_operation_policy_test.c -o build/capture_operation_policy_test && \
 		./build/capture_operation_policy_test build/capture-operation-policy.conf && \
-		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c tests/crypto_operation_capture_test.m -o build/crypto_operation_capture_test && \
+		xcrun clang -fobjc-arc -Wno-deprecated-declarations -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_capture_bindings.c tests/crypto_operation_capture_test.m -o build/crypto_operation_capture_test && \
 		./build/crypto_operation_capture_test build/crypto-operation-test.conf; \
 	fi
 
@@ -82,7 +90,7 @@ test-app-settings:
 		mkdir -p build && \
 		xcrun clang -fobjc-arc -Wall -Wextra -Werror -Isrc/core -framework Foundation src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m daemon/idh_app_settings.m tests/app_settings_test.m -o build/app_settings_test && \
 		./build/app_settings_test build/app-settings-test.json && \
-		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_health.c src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m src/core/dh_capture_runtime.m src/core/dh_noise.m src/core/dh_spoof.m src/core/dh_app_settings_runtime.m tests/app_settings_runtime_test.m -o build/app_settings_runtime_test && \
+		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_health.c src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m src/core/dh_capture_runtime.m src/core/dh_capture_bindings.c src/core/dh_noise.m src/core/dh_spoof.m src/core/dh_app_settings_runtime.m tests/app_settings_runtime_test.m -o build/app_settings_runtime_test && \
 		./build/app_settings_runtime_test; \
 	fi
 .PHONY: test-operation-runtime test-unwind-recipes test-unwind-recipes-ios-build
@@ -105,7 +113,7 @@ test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime test
 HOOK_TEST_SRC := tests/hook_runtime_test.m src/core/dh_thunk.m src/core/dh_call_context.c src/core/dh_event.m src/core/dh_flow_swift.m src/core/dh_flow_dispatch.m \
     src/core/dh_hook_selftest.m src/core/dh_live_selftest.m src/core/dh_unwind.m src/trace/qbdi_live.m src/trace/qbdi_control.m src/trace/qbdi_control_selftest.mm src/core/dh_flow.m src/core/dh_flow_sources.m src/core/dh_flow_timers.m src/core/dh_flow_operations.m src/core/dh_flow_operation_selftest.m src/core/dh_flow_selftest.m src/core/dh_flow_cxx.mm \
     src/core/log_store.m src/core/dh_capture.c src/core/dh_noise.m src/core/dh_health.c src/core/dh_capability.c \
-    src/core/fishhook.c src/server/dh_log_json.m src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CLIENT_SRC)
+    src/core/fishhook.c src/core/dh_capture_bindings.c src/server/dh_log_json.m src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CLIENT_SRC)
 
 # 按扩展名区分 C / ObjC / ObjC++；全局 -ObjC 会把 C++ 异常 fixture 误编为 ObjC。
 
@@ -211,7 +219,7 @@ SRC     := src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CL
            src/core/dh_health.c \
            src/core/dh_capture.c \
            src/core/dh_capture_schema.m src/core/dh_app_settings_schema.m \
-           src/core/dh_capture_runtime.m \
+           src/core/dh_capture_runtime.m src/core/dh_capture_bindings.c \
            src/core/dh_app_settings_runtime.m \
            src/core/dh_capability.c \
            src/core/dh_thunk.m \

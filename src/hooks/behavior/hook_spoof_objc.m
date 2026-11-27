@@ -1,3 +1,4 @@
+#include "dh_capture_bindings.h"
 // hook_spoof_objc.m
 // 改机的 ObjC 层: fishhook 改不了 ObjC 方法, 这里用 runtime method swizzle。
 //   -[UIDevice systemVersion] / name / identifierForVendor
@@ -132,6 +133,12 @@ static BOOL swz_canOpenURL(id self, SEL _cmd, id url) {
 }
 
 void dh_install_spoof_objc_hooks(void) {
+    dh_capture_record_original("-[UIDevice systemVersion]",(void **)&orig_systemVersion);
+    dh_capture_record_original("-[UIDevice name]",(void **)&orig_deviceName);
+    dh_capture_record_original("-[UIDevice identifierForVendor]",(void **)&orig_idfv);
+    dh_capture_record_original("-[NSProcessInfo operatingSystemVersion]",(void **)&orig_osv);
+    dh_capture_record_original("-[ASIdentifierManager advertisingIdentifier]",(void **)&orig_idfa);
+    dh_capture_record_original("-[UIApplication canOpenURL:]",(void **)&orig_canOpenURL);
     BOOL a = NO, b = NO, c = NO, d = NO;
     // 设备伪装默认关闭时「不装」这些 swizzle —— App 的反注入检测会按 IMP 归属判断方法是否被换过
     // (实测中国移动 BCE 的 doSwizzlingHookCheck / methodsForMainImage 就是这类检查), 装了就会被打标记。

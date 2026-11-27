@@ -42,6 +42,9 @@ int main(int argc, char **argv) {
         unlink(argv[1]); dh_capture_init(); events = [NSMutableArray new];
         orig_CC_MD5 = CC_MD5; orig_CC_SHA256 = CC_SHA256;
         orig_CC_MD5_Init = CC_MD5_Init; orig_CC_MD5_Update = CC_MD5_Update; orig_CC_MD5_Final = CC_MD5_Final;
+        NSDictionary *bindings=DHDigestRuntimeBindings();assert(bindings.count==32);
+        for (NSNumber *flag in bindings.allValues) assert(CFGetTypeID((__bridge CFTypeRef)flag)==CFBooleanGetTypeID());
+        assert([bindings[@"CC_MD5"] boolValue] && [bindings[@"CC_SHA256"] boolValue] && ![bindings[@"CC_MD2"] boolValue]);
         unsigned char md5[CC_MD5_DIGEST_LENGTH], expectedMD5[CC_MD5_DIGEST_LENGTH];
         unsigned char sha[CC_SHA256_DIGEST_LENGTH], expectedSHA[CC_SHA256_DIGEST_LENGTH];
         hooked_CC_MD5("abc", 3, md5); CC_MD5("abc", 3, expectedMD5);

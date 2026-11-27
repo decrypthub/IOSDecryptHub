@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonCryptor.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -284,7 +285,7 @@ void dh_install_symmetric_hooks(void) {
         {"CCCryptorReset",          hooked_CCCryptorReset,          (void **)&orig_CCCryptorReset},
         {"CCCryptorRelease",        hooked_CCCryptorRelease,        (void **)&orig_CCCryptorRelease},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 安装后自检(fail-loud): orig 仍为 NULL 即没挂上. CommonCrypto 注入时必已加载.
     for (size_t k = 0; k < sizeof(r)/sizeof(r[0]); k++)

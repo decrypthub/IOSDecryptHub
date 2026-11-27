@@ -238,7 +238,7 @@ static NSMutableDictionary *mergeSettings(NSDictionary *base, NSDictionary *draf
     UIViewController *detail = [UIViewController new]; detail.title = item[@"title"];
     UITextView *text = [UITextView new]; text.editable = NO;
     text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; text.adjustsFontForContentSizeCategory = YES;
-    NSMutableString *body = [NSMutableString stringWithString:@"源码声明的绑定方法（不等同于已命中或已卸载）\n\n"];
+    NSMutableString *body = [NSMutableString stringWithString:@"声明方法；回执只确认原入口，不代表每个调用路径已覆盖或已命中。\n\n"];
     for (NSString *method in item[@"methods"]) [body appendFormat:@"%@\n", method];
     for (NSDictionary *process in _snapshot[@"processes"]) {
         [body appendFormat:@"\n进程 %@ · %@\n", process[@"pid"], [process[@"applied"] boolValue] ? @"配置已应用" : @"配置尚未确认"];

@@ -278,13 +278,8 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         agentInfo[@"appSettings"]=actual;
         NSString *applied=message[@"appSettingsRevision"];
         if ([applied isEqual:@"0"] || identifier(applied)) agentInfo[@"appSettingsRevision"]=applied;
-        NSDictionary *bindings=message[@"captureBindings"];
-        if ([bindings isKindOfClass:NSDictionary.class] && bindings.count<=256) {
-            NSMutableDictionary *checked=[NSMutableDictionary new];
-            for (id key in bindings) if (stringValue(key,200) && [bindings[key] isKindOfClass:NSNumber.class] &&
-                CFGetTypeID((__bridge CFTypeRef)bindings[key])==CFBooleanGetTypeID()) checked[key]=bindings[key];
-            agentInfo[@"captureBindings"]=checked;
-        }
+        NSDictionary *bindings=DHCaptureValidateBindings(message[@"captureBindings"]);
+        if(bindings)agentInfo[@"captureBindings"]=bindings;
     }
     _presence[generation]=agentInfo;
     if (!_agents[bundle] && _agents.count >= 32) [_agents removeObjectForKey:_agents.allKeys.firstObject];

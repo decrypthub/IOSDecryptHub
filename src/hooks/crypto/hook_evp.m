@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -390,7 +391,7 @@ void dh_install_evp_hooks(void) {
         {"EVP_CipherFinal_ex",    hooked_EVP_CipherFinal_ex,    (void **)&orig_EVP_CipherFinal_ex},
         {"EVP_CIPHER_CTX_ctrl",   hooked_EVP_CIPHER_CTX_ctrl,   (void **)&orig_EVP_CIPHER_CTX_ctrl},
     };
-    rebind_symbols(r, sizeof(r) / sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     // 不登记 dlsym 重定向(见 README): OpenSSL 3 provider 初始化会 dlsym 自身 EVP 符号.
     // 不 hook EVP_CIPHER_CTX_free: Mac 实测 fishhook 可能破坏相邻 CTX_new GOT 槽.
 }
