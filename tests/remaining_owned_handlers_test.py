@@ -71,16 +71,18 @@ prefix = prefix.replace("static int pausedCategories[9];", "")
 fixture = prefix + '\n#import <Security/Security.h>\n#import "' + str(root / "tests/owned_handler_input_fixture.h") + '"\n'
 fixture += '#import "' + str(root / "src/core/dh_capability_dispatch.h") + '"\n'
 fixture += '#import "' + str(root / "src/core/dh_capability_validation.h") + '"\n'
+fixture += 'static NSString *fixtureOwnedHome(void){return fixtureDocuments.stringByDeletingLastPathComponent;}\n'
+fixture += '#define NSHomeDirectory fixtureOwnedHome\n#import "' + str(root / "src/core/dh_files.m") + '"\n#undef NSHomeDirectory\n'
 fixture += function(event, "NSString *DHProcessGeneration(void)") + "\n"
 fixture += r'''
 static unsigned ownedReads,keychainQueries,dispatches;
 static BOOL queryPolicyValid=YES;
-static NSString *expectedExportDirectory;
+static NSString *expectedLogDirectory,*expectedExportDirectory;
 static NSArray<NSString *> *fixtureExportSearchPaths(NSSearchPathDirectory directory,NSSearchPathDomainMask domains,BOOL expand){
  (void)domains;(void)expand;
- if(directory!=NSDocumentDirectory || !expectedExportDirectory.length || ![fixtureDocuments.stringByResolvingSymlinksInPath isEqual:expectedExportDirectory])
+ if(directory!=NSDocumentDirectory || !expectedLogDirectory.length || ![fixtureDocuments.stringByResolvingSymlinksInPath isEqual:expectedLogDirectory])
   [NSException raise:@"REFUSED_NON_TEMP_EXPORT" format:@"export discovery is not the exact test-owned directory"];
- return @[expectedExportDirectory];
+ return @[expectedLogDirectory];
 }
 static int analysis_read_memory(uint64_t address,size_t size,uint8_t *buffer,size_t cap){
  IDHOwnedHandlerInput *value=IDHOwnedHandlerInput.sharedInstance;
@@ -116,13 +118,20 @@ fixture += webkit[start:webkit.index("static NSString *dh_wk_url_of", start)] + 
 fixture += "NSInteger dh_log_category_count(void){return 9;}\n"
 for signature in ["static NSDictionary *tool_ok(", "static NSDictionary *tool_err(", "static NSInteger category_from_string(",
                   "static DHNoiseBoard noise_board_from(", "static NSDictionary *tool_objc_dump_ivars(",
+                  "static NSError *dh_objc_export_io_error(", "static BOOL dh_objc_export_directory(",
+                  "static NSString *dh_objc_export_path(", "static BOOL dh_objc_export_write(",
+                  "static NSString *dh_objc_export_relative_path(",
                   "static NSDictionary *tool_objc_export_data(", "static NSDictionary *tool_list_keychain_items(",
                   "static NSDictionary *tool_set_pause(", "static NSDictionary *tool_clear_events(",
                   "static NSDictionary *tool_clear_noise(", "static NSDictionary *tool_set_webkit_probe(",
                   "static NSArray *operation_definitions(void)"]:
     if signature == "static NSDictionary *tool_objc_export_data(":
         fixture += "#define NSSearchPathForDirectoriesInDomains fixtureExportSearchPaths\n"
+    if signature == "static NSString *dh_objc_export_relative_path(":
+        fixture += "#define NSHomeDirectory fixtureOwnedHome\n"
     fixture += function(core, signature) + "\n"
+    if signature == "static NSString *dh_objc_export_relative_path(":
+        fixture += "#undef NSHomeDirectory\n"
     if signature == "static NSDictionary *tool_objc_export_data(":
         fixture += "#undef NSSearchPathForDirectoriesInDomains\n"
 selected = ["objc_dump_ivars", "objc_export_data", "list_keychain_items", "set_pause", "clear_events", "clear_noise", "set_webkit_probe"]
@@ -140,6 +149,16 @@ static NSDictionary *invoke(NSString *name,NSDictionary *args){
  NSDictionary *r=[DHCapabilityDispatcher execute:name arguments:args];
  [calls addObject:@{@"operation":name,@"arguments":args,@"result":r}];return r;
 }
+static BOOL ownedDownloadMatches(NSDictionary *reply,NSString *expectedPath,NSData *expectedBytes){
+ NSString *homePrefix=[fixtureOwnedHome() stringByAppendingString:@"/"];
+ if(![expectedPath hasPrefix:homePrefix])return NO;
+ NSString *relative=reply[@"data"][@"relativePath"];
+ if(![relative isEqual:[expectedPath substringFromIndex:homePrefix.length]])return NO;
+ NSString *resolved=dh_files_resolve_file(relative,NULL);struct stat actual,download;
+ if(!resolved || stat(expectedPath.fileSystemRepresentation,&actual) || stat(resolved.fileSystemRepresentation,&download) ||
+    actual.st_dev!=download.st_dev || actual.st_ino!=download.st_ino)return NO;
+ return [[NSData dataWithContentsOfFile:resolved] isEqual:expectedBytes];
+}
 static DHLogEntry *append(NSString *label,DHCategory cat){
  DHLogEntry *e=[DHLogEntry new];e.category=cat;e.algorithm=label;e.operation=@"fixture";
  e.timestamp=@"fixture";e.callStack=@"";e.input=[label dataUsingEncoding:NSUTF8StringEncoding];
@@ -148,16 +167,19 @@ static DHLogEntry *append(NSString *label,DHCategory cat){
 static NSMutableDictionary *probe(BOOL enabled){return [@{@"process_generation":DHProcessGeneration(),@"enabled":@(enabled),@"redact":@YES,@"allow":@[@"owned.invalid"],@"deny":@[]} mutableCopy];}
 int main(int argc,const char *argv[]){@autoreleasepool{
  if(argc!=2)return 64;NSString *base=@(argv[1]);fixtureDocuments=[base stringByAppendingPathComponent:@"Documents"];
- fixtureSupport=[base stringByAppendingPathComponent:@"Application Support"];fixtureBundle=@"owned.phase30.handlers";
+ fixtureSupport=[base stringByAppendingPathComponent:@"Library/Application Support"];fixtureBundle=@"owned.phase30.handlers";
  [[NSFileManager defaultManager] createDirectoryAtPath:fixtureDocuments withIntermediateDirectories:YES attributes:nil error:NULL];
  [[NSFileManager defaultManager] createDirectoryAtPath:fixtureSupport withIntermediateDirectories:YES attributes:nil error:NULL];
  // Fail before invoking any handler if either export path is not test-owned,
  // already exists (including a dangling symlink), or can alias real Documents.
- expectedExportDirectory=fixtureDocuments.stringByResolvingSymlinksInPath;
+ expectedLogDirectory=fixtureDocuments.stringByResolvingSymlinksInPath;
  NSString *resolvedBase=base.stringByResolvingSymlinksInPath;
  NSString *trustedPrefix=[[@"/tmp" stringByResolvingSymlinksInPath] stringByAppendingPathComponent:@"idh-phase30-handlers-"];
- if(![expectedExportDirectory isEqual:[resolvedBase stringByAppendingPathComponent:@"Documents"]] || ![resolvedBase hasPrefix:trustedPrefix]){fprintf(stderr,"REFUSED non-temporary export root: base=%s directory=%s trusted=%s\n",resolvedBase.UTF8String,expectedExportDirectory.UTF8String,trustedPrefix.UTF8String);return 65;}
- fixtureDocuments=expectedExportDirectory;
+ if(![expectedLogDirectory isEqual:[resolvedBase stringByAppendingPathComponent:@"Documents"]] || ![resolvedBase hasPrefix:trustedPrefix]){fprintf(stderr,"REFUSED non-temporary export root: base=%s directory=%s trusted=%s\n",resolvedBase.UTF8String,expectedLogDirectory.UTF8String,trustedPrefix.UTF8String);return 65;}
+ fixtureDocuments=expectedLogDirectory;
+ // b794 uses the already selected persistent root and actual process generation,
+ // not an independent NSSearchPath discovery inside the export handler.
+ expectedExportDirectory=[[expectedLogDirectory stringByAppendingPathComponent:@"exports"] stringByAppendingPathComponent:DHProcessGeneration()];
  NSString *expectedDataPath=[expectedExportDirectory stringByAppendingPathComponent:@"idh_phase30_owned_input_20261128.bin"];
  NSString *expectedLabelPath=[expectedExportDirectory stringByAppendingPathComponent:@"idh_phase30_owned_label_20261128.bin"];
  struct stat initialStat;errno=0;BOOL dataAbsent=lstat(expectedDataPath.fileSystemRepresentation,&initialStat)<0 && errno==ENOENT;
@@ -167,6 +189,8 @@ int main(int argc,const char *argv[]){@autoreleasepool{
  Method bundle=class_getInstanceMethod(NSBundle.class,@selector(bundleIdentifier));method_setImplementation(bundle,(IMP)fixtureBundleIdentifier);
  calls=[NSMutableArray new];checks=[NSMutableArray new];[IDHOwnedHandlerInput prepareFixture];
  IDHOwnedHandlerInput *object=IDHOwnedHandlerInput.sharedInstance;DHLogStore *store=DHLogStore.shared;
+ NSDictionary *persistence=store.pipelineStats[@"persistence"];
+ if(![persistence[@"directory"] isEqual:expectedLogDirectory] || [persistence[@"currentFailed"] boolValue]){fprintf(stderr,"REFUSED persistence outside exact writable test-owned root\n");return 65;}
  NSString *address=[NSString stringWithFormat:@"0x%llx",(unsigned long long)(uintptr_t)(__bridge void *)object];
  NSArray *names=@[@"objc_dump_ivars",@"objc_export_data",@"list_keychain_items",@"set_pause",@"clear_events",@"clear_noise",@"set_webkit_probe"];
  NSArray *valid=@[@{@"class":@"IDHOwnedHandlerInput",@"shared":@YES,@"max_bytes":@16},
@@ -184,10 +208,10 @@ int main(int argc,const char *argv[]){@autoreleasepool{
  check(@"owned live pointer accepted and byte cap clips value",[r[@"ok"] boolValue] && clipped);
  check(@"missing class returns operation error",[[invoke(@"objc_dump_ivars",@{@"class":@"__IDHNoSuchOwnedClass",@"shared":@YES}) objectForKey:@"ok"] isEqual:@NO]);
  check(@"low object address refused without memory read",![invoke(@"objc_dump_ivars",@{@"object":@"0x1",@"max_bytes":@16})[@"ok"] boolValue]);
- r=invoke(@"objc_export_data",valid[1]);NSString *path=r[@"data"][@"path"];NSData *bytes=[NSData dataWithContentsOfFile:path];
- check(@"owned NSData exported byte-for-byte to exact test directory",[r[@"ok"] boolValue] && [bytes isEqual:object->_payload] && [path.stringByDeletingLastPathComponent isEqual:fixtureDocuments] && [r[@"data"][@"head_hex"] isEqual:@"4944482d5033300041ff"]);
+ r=invoke(@"objc_export_data",valid[1]);NSString *path=r[@"data"][@"path"];NSData *bytes=[path isEqual:expectedDataPath]?[NSData dataWithContentsOfFile:path]:nil;
+ check(@"owned NSData exported byte-for-byte to exact test directory",[r[@"ok"] boolValue] && [bytes isEqual:object->_payload] && [path.stringByDeletingLastPathComponent isEqual:expectedExportDirectory] && [r[@"data"][@"head_hex"] isEqual:@"4944482d5033300041ff"] && ownedDownloadMatches(r,expectedDataPath,object->_payload));
  r=invoke(@"objc_export_data",@{@"object":address,@"ivar":@"_label",@"name":@"../idh_phase30_owned_label_20261128"});NSString *labelPath=r[@"data"][@"path"];
- check(@"owned NSString exported UTF8 and path is last component only",[r[@"ok"] boolValue] && [labelPath.stringByDeletingLastPathComponent isEqual:fixtureDocuments] && [labelPath.lastPathComponent isEqual:@"idh_phase30_owned_label_20261128.bin"] && [[NSData dataWithContentsOfFile:labelPath] isEqual:[object->_label dataUsingEncoding:NSUTF8StringEncoding]]);
+ check(@"owned NSString exported UTF8 and path is last component only",[r[@"ok"] boolValue] && [labelPath isEqual:expectedLabelPath] && [labelPath.stringByDeletingLastPathComponent isEqual:expectedExportDirectory] && [labelPath.lastPathComponent isEqual:@"idh_phase30_owned_label_20261128.bin"] && [[NSData dataWithContentsOfFile:labelPath] isEqual:[object->_label dataUsingEncoding:NSUTF8StringEncoding]] && ownedDownloadMatches(r,expectedLabelPath,[object->_label dataUsingEncoding:NSUTF8StringEncoding]));
  check(@"scalar ivar export rejected",![invoke(@"objc_export_data",@{@"class":@"IDHOwnedHandlerInput",@"shared":@YES,@"ivar":@"_counter"})[@"ok"] boolValue]);
  check(@"missing owned ivar returns structured KVC error",![invoke(@"objc_export_data",@{@"class":@"IDHOwnedHandlerInput",@"shared":@YES,@"ivar":@"_doesNotExist"})[@"ok"] boolValue]);
  r=invoke(@"list_keychain_items",@{@"limit":@1});
@@ -225,7 +249,7 @@ int main(int argc,const char *argv[]){@autoreleasepool{
  check(@"WebKit seventeenth rule rejected without partial mutation",![r[@"ok"] boolValue] && [dh_webkit_probe_snapshot() isEqual:saved]);
  changes=probe(NO);changes[@"allow"]=@[];r=invoke(@"set_webkit_probe",changes);check(@"WebKit initial task exactly restored",[r[@"ok"] boolValue] && [dh_webkit_probe_snapshot() isEqual:initial]);
  // Delete only the two exact test-owned exports after matching their bytes.
- NSData *dataBeforeDelete=[NSData dataWithContentsOfFile:path],*labelBeforeDelete=[NSData dataWithContentsOfFile:labelPath];
+ NSData *dataBeforeDelete=[path isEqual:expectedDataPath]?[NSData dataWithContentsOfFile:path]:nil,*labelBeforeDelete=[labelPath isEqual:expectedLabelPath]?[NSData dataWithContentsOfFile:labelPath]:nil;
  BOOL exactData=[path isEqual:expectedDataPath] && [dataBeforeDelete isEqual:object->_payload];
  BOOL exactLabel=[labelPath isEqual:expectedLabelPath] && [labelBeforeDelete isEqual:[object->_label dataUsingEncoding:NSUTF8StringEncoding]];
  check(@"cleanup refuses non-owned paths or changed export contents",exactData && exactLabel);
