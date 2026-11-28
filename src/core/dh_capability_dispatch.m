@@ -39,6 +39,10 @@
 #include "../trace/qbdi_control_selftest.h"
 #include <string.h>
 #include <math.h>
+#include <errno.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef DH_VERSION_STR
 #define DH_VERSION_STR "0.0.0"
@@ -781,9 +785,96 @@ static NSDictionary *tool_objc_dump_ivars(NSDictionary *args) {
         @"note": @"reads the ivar table directly (works when the SDK bypasses ObjC getters); values shown via KVC when available, raw_u64 always present",
     });
 }
-// objc_export_data —— 把对象上某个 NSData/NSString ivar 原样落盘到沙盒 Documents，
+// objc_export_data —— 把对象上某个 NSData/NSString ivar 原样落盘到已选持久目录的独立 exports/进程代，
 // 供 scp 拉出来做离线分析（密钥表、pwdTable、内嵌二进制这类几十 KB 的载荷，
 // 用 read_memory 分块读既慢又容易漏，落盘一次最省）。
+static NSError *dh_objc_export_io_error(NSString *stage, NSString *path, int code) {
+    return [NSError errorWithDomain:NSPOSIXErrorDomain code:code
+        userInfo:@{NSFilePathErrorKey:path ?: @"", NSLocalizedDescriptionKey:
+            [NSString stringWithFormat:@"%@: %@ (%s)", stage, path ?: @"", strerror(code)]}];
+}
+
+static BOOL dh_objc_export_directory(NSString *path, NSError **error) {
+    if (mkdir(path.fileSystemRepresentation, 0700) == 0) return YES;
+    int code = errno;
+    struct stat st;
+    // Never follow an exports/generation symlink into logs or another directory.
+    if (code == EEXIST && lstat(path.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) return YES;
+    if (error) *error = dh_objc_export_io_error(@"export directory unavailable", path, code);
+    return NO;
+}
+
+static NSString *dh_objc_export_path(NSString *fname, NSError **error) {
+    NSDictionary *persistence = DHLogStore.shared.pipelineStats[@"persistence"];
+    NSString *base = [persistence[@"directory"] isKindOfClass:NSString.class] ? persistence[@"directory"] : nil;
+    NSString *generation = DHProcessGeneration();
+    struct stat st;
+    if (!base.length || !base.isAbsolutePath) {
+        if (error) *error = dh_objc_export_io_error(@"selected persistence directory missing", base, ENOENT);
+        return nil;
+    }
+    // Do not rediscover/fallback/recreate a disappeared logger directory.
+    int status = stat(base.fileSystemRepresentation, &st);
+    if (status != 0 || !S_ISDIR(st.st_mode)) {
+        int code = status != 0 ? errno : ENOTDIR;
+        if (error) *error = dh_objc_export_io_error(@"selected persistence directory unavailable", base, code);
+        return nil;
+    }
+    if (!generation.length || ![[NSUUID alloc] initWithUUIDString:generation]) {
+        if (error) *error = dh_objc_export_io_error(@"process generation unavailable", base, EINVAL);
+        return nil;
+    }
+    NSString *exports = [base stringByAppendingPathComponent:@"exports"];
+    NSString *directory = [exports stringByAppendingPathComponent:generation];
+    if (!dh_objc_export_directory(exports, error) || !dh_objc_export_directory(directory, error)) return nil;
+    return [directory stringByAppendingPathComponent:fname];
+}
+
+static BOOL dh_objc_export_write(NSData *bytes, NSString *path, NSError **error) {
+    // NSDataWritingAtomic cannot express exclusive publication by itself. Keep
+    // its complete-file staging, then Darwin RENAME_EXCL atomically publishes
+    // that file without replacing an existing file, directory, or symlink.
+    NSString *pattern = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".idh-export-XXXXXX"];
+    char *owned = strdup(pattern.fileSystemRepresentation);
+    if (!owned) {
+        if (error) *error = dh_objc_export_io_error(@"export staging allocation failed", path, ENOMEM);
+        return NO;
+    }
+    if (!mkdtemp(owned)) {
+        int code = errno; free(owned);
+        if (error) *error = dh_objc_export_io_error(@"export staging failed", path, code);
+        return NO;
+    }
+    NSString *staging = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:owned length:strlen(owned)];
+    free(owned);
+    NSString *payload = [staging stringByAppendingPathComponent:@"payload"];
+    BOOL wrote = [bytes writeToFile:payload options:NSDataWritingAtomic error:error];
+    if (wrote && renamex_np(payload.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL) != 0) {
+        int code = errno;
+        if (error) *error = dh_objc_export_io_error(@"exclusive export publication failed", path, code);
+        wrote = NO;
+    }
+    // Only this call's private mkdtemp directory is removed, never the destination.
+    [[NSFileManager defaultManager] removeItemAtPath:staging error:NULL];
+    return wrote;
+}
+
+static NSString *dh_objc_export_relative_path(NSString *path) {
+    NSString *home = [NSHomeDirectory() stringByStandardizingPath];
+    NSString *absolute = [path stringByStandardizingPath];
+    NSString *prefix = [home stringByAppendingString:@"/"];
+    if (!home.length || ![absolute hasPrefix:prefix]) return nil;
+    NSString *relative = [absolute substringFromIndex:prefix.length];
+    // Reuse the real file-resource boundary, not a second allowlist. An explicit
+    // DH_LOG_DIR outside those roots still exports, but gets no fabricated URL.
+    NSString *resolved = dh_files_resolve_file(relative, NULL);
+    struct stat actual, downloadable;
+    if (!resolved || stat(path.fileSystemRepresentation, &actual) != 0 ||
+        stat(resolved.fileSystemRepresentation, &downloadable) != 0 ||
+        actual.st_dev != downloadable.st_dev || actual.st_ino != downloadable.st_ino) return nil;
+    return relative;
+}
+
 static NSDictionary *tool_objc_export_data(NSDictionary *args) {
     NSString *className = [args[@"class"] isKindOfClass:NSString.class] ? args[@"class"] : nil;
     NSString *objStr    = [args[@"object"] isKindOfClass:NSString.class] ? args[@"object"] : nil;
@@ -823,26 +914,34 @@ static NSDictionary *tool_objc_export_data(NSDictionary *args) {
     else if ([value isKindOfClass:[NSString class]]) bytes = [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
     else return tool_err([NSString stringWithFormat:@"%@ is %@, not NSData/NSString", ivarName, NSStringFromClass([value class])]);
 
-    // lastPathComponent: 挡住 name 里的 ../ 把文件写到 Documents 之外（仍在沙盒内，但没必要给这个口子）。
+    // lastPathComponent keeps a supplied ../ name inside this generation's exports.
     NSString *fname = [outName.length ? outName : [ivarName stringByReplacingOccurrencesOfString:@"_" withString:@""] lastPathComponent];
+    const char *filenameUTF8 = fname.UTF8String;
+    if (!fname.length || [@[@".", @"..", @"/"] containsObject:fname] ||
+        !filenameUTF8 || strlen(filenameUTF8) != [fname lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        return tool_err(@"invalid export filename");
     if (![fname.pathExtension length]) fname = [fname stringByAppendingPathExtension:@"bin"];
-    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *path = [dir stringByAppendingPathComponent:fname];
     NSError *err = nil;
-    if (![bytes writeToFile:path options:NSDataWritingAtomic error:&err])
+    NSString *path = dh_objc_export_path(fname, &err);
+    if (!path || !dh_objc_export_write(bytes, path, &err))
         return tool_err([NSString stringWithFormat:@"write failed: %@", err.localizedDescription]);
 
     // 前 64 字节 hex 便于立刻判断内容形态
     NSUInteger headLen = MIN(bytes.length, (NSUInteger)64);
     NSData *head = [bytes subdataWithRange:NSMakeRange(0, headLen)];
-    return tool_ok(@{
+    NSMutableDictionary *result = [@{
         @"class": @(class_getName(cls)),
         @"ivar": ivarName,
         @"path": path,
         @"bytes": @(bytes.length),
         @"head_hex": DHHexFromData(head),
-        @"note": @"file written inside the app sandbox Documents; pull it with scp/sftp for offline analysis",
-    });
+    } mutableCopy];
+    NSString *relative = dh_objc_export_relative_path(path);
+    if (relative) result[@"relativePath"] = relative;
+    result[@"note"] = relative
+        ? @"file atomically written without overwriting under the selected persistence directory's exports/process-generation; relativePath is verified by the existing file-resource resolver"
+        : @"file atomically written without overwriting under the selected persistence directory's exports/process-generation; absolute path only, no verified file-resource relativePath";
+    return tool_ok(result);
 }
 // objc_call —— 直接调用一个 ObjC 方法并返回结果。这是逆向里最缺的一环:
 // 有了它才能把「签名函数」当 oracle, 喂可控输入观察输出, 而不是靠猜输入组合。
@@ -2792,7 +2891,7 @@ static NSArray *operation_definitions(void) {
         },
         @{
             @"name": @"objc_export_data",
-            @"description": @"Write an object's NSData/NSString ivar to a file inside the app sandbox (Documents/), so a large binary payload (key table, embedded blob) can be pulled out with scp instead of read in 4KB chunks. class+shared:true reads +sharedInstance, or pass a live object address. Returns path, byte count and the first 64 bytes as hex. Write-only to the app's own Documents directory.",
+            @"description": @"Write an object's NSData/NSString ivar atomically without replacing an existing file, under exports/current-process-generation in the Agent's selected persistent directory. class+shared:true reads +sharedInstance, or pass a live object address. Returns actual path, byte count, first 64 bytes as hex, and relativePath only when verified by the existing sandbox file-resource resolver. Missing or unwritable persistent storage is an error; no alternate directory is selected by this operation.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
