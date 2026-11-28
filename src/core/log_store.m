@@ -45,6 +45,7 @@
     unsigned long long            _maxLogFileBytes;  // 仅 _queue 内写, _persist 内读
     _Atomic int64_t               _pendingEvents;    // 已派发但尚未处理的日志条数
     _Atomic uint64_t              _droppedEvents;    // 因积压主动丢弃的总条数
+    _Atomic uint64_t              _sequenceExhaustedDrops;
     _Atomic uint64_t              _droppedByCategory[DHCategoryOther + 1];
     NSMutableData                *_writeBuf;         // 落盘批量缓冲 (仅 _queue 内访问)
     NSMutableData                *_journalBuf;
@@ -528,9 +529,12 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
     size_t capacity = 0;
     ssize_t length;
     while ((length = getline(&line, &capacity, file)) >= 0) {
-        if (length == 0 || line[length - 1] != '\n') continue;
+        if (length == 0) continue;
         @autoreleasepool {
             @try {
+                // A complete JSON body at EOF still reserves its identity: the
+                // next append session's separator may finish that exact row.
+                // Partial/invalid JSON is ignored without changing its bytes.
                 NSData *data = [NSData dataWithBytesNoCopy:line length:(NSUInteger)length freeWhenDone:NO];
                 id row = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
                 uint64_t seq = 0;
@@ -717,8 +721,13 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 
 - (NSDictionary<NSString *, id> *)pipelineStats {
     __block NSDictionary *persistence;
-    if (dispatch_get_specific(&kLogQueueKey) == &kLogQueueKey) persistence = [self _persistenceStatsLocked];
-    else dispatch_sync(_queue, ^{ persistence = [self _persistenceStatsLocked]; });
+    __block BOOL sequenceExhausted;
+    dispatch_block_t snapshot = ^{
+        persistence = [self _persistenceStatsLocked];
+        sequenceExhausted = self->_seqCounter >= UINT64_MAX - 1;
+    };
+    if (dispatch_get_specific(&kLogQueueKey) == &kLogQueueKey) snapshot();
+    else dispatch_sync(_queue, snapshot);
     NSMutableDictionary *byCat = [NSMutableDictionary dictionary];
     for (NSInteger c = 0; c <= DHCategoryOther; c++) {
         uint64_t n = atomic_load_explicit(&_droppedByCategory[c], memory_order_relaxed);
@@ -733,6 +742,9 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         @"pending":           @(atomic_load_explicit(&_pendingEvents, memory_order_relaxed)),
         @"dropped":           @([self droppedEventCount]),
         @"droppedByCategory": byCat,
+        @"sequenceExhausted": @(sequenceExhausted),
+        @"sequenceError": sequenceExhausted ? @"sequence_exhausted" : NSNull.null,
+        @"sequenceExhaustedDrops": @(atomic_load_explicit(&_sequenceExhaustedDrops, memory_order_relaxed)),
         @"rss":               @(rss),
         @"journalBytes":      @(atomic_load_explicit(&_journalBytes, memory_order_relaxed)),
         @"journalMaxBytes":   @(_journalMaxBytes),
@@ -759,6 +771,21 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
     dispatch_async(_queue, boundary);
 }
 #endif
+
+// Queue-confined allocation. UINT64_MAX is the invalid/wrap sentinel rejected
+// by journal recovery. Finite capacity must fail visibly, never wrap or reset.
+- (BOOL)_assignSequenceLocked:(DHLogEntry *)entry category:(NSInteger)category {
+    if (_seqCounter >= UINT64_MAX - 1) {
+        uint64_t n = atomic_fetch_add_explicit(&_sequenceExhaustedDrops, 1, memory_order_relaxed) + 1;
+        atomic_fetch_add_explicit(&_droppedEvents, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&_droppedByCategory[category], 1, memory_order_relaxed);
+        if (n == 1 || n % 1000 == 0)
+            dh_diag_append(DH_DIAG_GENERAL, "ERROR", "sequence_exhausted: new event rejected; retained journal and sequence floor preserved");
+        return NO;
+    }
+    entry.seq = ++_seqCounter;
+    return YES;
+}
 
 - (void)append:(DHLogEntry *)entry {
 #if DH_DEVICE_SESSIONS
@@ -788,7 +815,7 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
     DHNoiseBoard board = dh_noise_board_for_category(ci);
     dispatch_async(_queue, ^{
         @try {
-            entry.seq = ++self->_seqCounter;
+            if (![self _assignSequenceLocked:entry category:ci]) return;
             // 噪点判定移到串行队列, 宿主线程只做捕获; 匹配失败也只是少一次降噪, 不影响正确性。
             BOOL noisy = dh_noise_enabled_for_board(board) && dh_noise_entry_matches_board(entry, board);
             NSMutableArray *b = noisy ? self->_noiseBuckets[board] : self->_buckets[ci];
@@ -868,7 +895,7 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
                 }
             }
             // 旧条目已被裁剪淘汰: 退化为追加一条完整记录。
-            newEntry.seq = ++self->_seqCounter;
+            if (![self _assignSequenceLocked:newEntry category:DHCategoryNetwork]) return;
 #if DH_DEVICE_SESSIONS
             dh_session_record(newEntry, YES);
 #endif
