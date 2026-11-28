@@ -1113,6 +1113,15 @@ static NSError *dh_persist_exception(NSException *exception) {
     return n;
 }
 
+- (void)clearMemoryEvents {
+    dispatch_async(_queue, ^{
+        for (int c = 0; c <= DHCategoryOther; c++) [self->_buckets[c] removeAllObjects];
+        memset(self->_categoryCounts, 0, sizeof(self->_categoryCounts));
+        // This is a view operation, not a history reset: do not reset _seqCounter,
+        // drop pending persistence buffers, close handles or remove any file.
+    });
+}
+
 - (void)clearAll {
     dispatch_async(_queue, ^{
         for (int c = 0; c <= DHCategoryOther; c++) [self->_buckets[c] removeAllObjects];

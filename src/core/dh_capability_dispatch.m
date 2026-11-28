@@ -2625,7 +2625,7 @@ static NSDictionary *tool_clear_events(NSDictionary *args) {
         [s clearCategory:c];
         return tool_ok(@{@"cleared": cat});
     }
-    [s clearAll];
+    [s clearMemoryEvents];
     return tool_ok(@{@"cleared": @"all"});
 }
 

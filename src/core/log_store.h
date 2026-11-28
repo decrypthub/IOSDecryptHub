@@ -89,6 +89,8 @@ static inline BOOL DHCategoryIsCryptoGroup(NSInteger category) {
 
 // 清空 (内存 + 文件)
 - (void)clearAll;
+// Clear the current event view only. Keep sequence IDs, pending writes and disk history.
+- (void)clearMemoryEvents;
 // 仅清某分类的内存日志 (0..7 或 -2 加密组 或 -3 系统组=文件+模块), 不动落盘文件
 - (void)clearCategory:(NSInteger)cat;
 
