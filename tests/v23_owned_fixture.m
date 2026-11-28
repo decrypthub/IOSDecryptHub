@@ -153,6 +153,20 @@ NSDictionary *IDHV23RunOwnedFixture(NSURLSession *session, NSURL *httpURL,
 static BOOL (*v23_original_trigger)(id, SEL, NSString *);
 static NSDictionary *v23_last_receipt;
 static BOOL v23_running;
+// ARC strong statics deliberately own these controlled inputs until process
+// exit. No leaked +1 object, temporary autorelease receiver, or user object.
+@interface IDHV23OwnedProbe : NSObject {
+@public
+    int _v23Count;
+    __strong NSString *_v23Label;
+    __strong NSData *_v23Data;
+}
+@end
+@implementation IDHV23OwnedProbe
+@end
+static IDHV23OwnedProbe *v23_owned_probe;
+static NSData *v23_owned_data;
+static const char v23_owned_data_bytes[] = "IDH_V23_OWNED_DATA_20261128\n";
 static BOOL v23_trigger(id receiver, SEL selector, NSString *key) {
     if (![key isEqualToString:@"v23_fixture"])
         return v23_original_trigger ? v23_original_trigger(receiver, selector, key) : NO;
@@ -182,14 +196,51 @@ static BOOL v23_trigger(id receiver, SEL selector, NSString *key) {
 + (BOOL)isRunning;
 + (NSString *)lastReceiptPath;
 + (NSString *)lastReceiptJSON;
++ (NSString *)initializeOwnedInputs;
++ (NSString *)ownedInputsJSON;
 @end
 @implementation IDHV23OwnedFixture
-+ (NSString *)fixtureVersion {return @"v23-owned-1";}
++ (NSString *)fixtureVersion {return @"v23-owned-2";}
 + (BOOL)isRunning {@synchronized(self){return v23_running;}}
 + (NSString *)lastReceiptPath {@synchronized(self){return v23_last_receipt[@"receiptPath"] ?: @"";}}
 + (NSString *)lastReceiptJSON {@synchronized(self){
     NSData *data=[NSJSONSerialization dataWithJSONObject:v23_last_receipt ?: @{} options:0 error:NULL];
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"{}";
+}}
++ (NSString *)initializeOwnedInputs {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @synchronized(self) {
+            v23_owned_probe=[IDHV23OwnedProbe new];
+            v23_owned_probe->_v23Count=230028;
+            v23_owned_probe->_v23Label=@"IDH_V23_OWNED_OBJECT_20261128";
+            v23_owned_data=[NSData dataWithBytes:v23_owned_data_bytes length:sizeof(v23_owned_data_bytes)-1];
+            v23_owned_probe->_v23Data=v23_owned_data;
+        }
+    });
+    return [self ownedInputsJSON];
+}
++ (NSString *)ownedInputsJSON {@synchronized(self){
+    NSString *(*generation)(void)=(NSString *(*)(void))dlsym(RTLD_DEFAULT,"DHProcessGeneration");
+    NSMutableDictionary *receipt=[@{@"schema":@1,@"fixtureVersion":[self fixtureVersion],
+        @"pid":@(getpid()),@"processGeneration":generation?(generation()?:@""):@"unavailable-host-runtime-fixture",
+        @"initialized":@(v23_owned_probe!=nil && v23_owned_data!=nil),
+        @"ownership":@"ARC strong static until this owned Demo process exits"} mutableCopy];
+    if(v23_owned_probe && v23_owned_data) {
+        NSMutableString *hex=[NSMutableString stringWithCapacity:v23_owned_data.length*2];
+        const unsigned char *bytes=v23_owned_data.bytes;
+        for(NSUInteger i=0;i<v23_owned_data.length;i++)[hex appendFormat:@"%02x",bytes[i]];
+        receipt[@"object"]=@{@"address":[NSString stringWithFormat:@"%p",(__bridge void *)v23_owned_probe],
+            @"class":NSStringFromClass(v23_owned_probe.class),
+            @"dataIvar":@"_v23Data",
+            @"expectedIvars":@{@"_v23Count":@230028,@"_v23Label":@"IDH_V23_OWNED_OBJECT_20261128"},
+            @"actualIvars":@{@"_v23Count":@(v23_owned_probe->_v23Count),@"_v23Label":v23_owned_probe->_v23Label}};
+        receipt[@"data"]=@{@"address":[NSString stringWithFormat:@"%p",(__bridge void *)v23_owned_data],
+            @"class":NSStringFromClass(v23_owned_data.class),@"length":@(v23_owned_data.length),
+            @"hex":hex,@"utf8":[[NSString alloc] initWithData:v23_owned_data encoding:NSUTF8StringEncoding]};
+    }
+    NSData *json=[NSJSONSerialization dataWithJSONObject:receipt options:0 error:NULL];
+    return [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] ?: @"{}";
 }}
 + (void)load {
     @autoreleasepool {
