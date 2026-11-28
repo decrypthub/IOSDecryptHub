@@ -175,10 +175,44 @@ enum {
 };
 
 static _Atomic uint8_t g_dh_fd_state[DH_NET_FD_MAX];
+static uint64_t g_dh_fd_epoch[DH_NET_FD_MAX];
+static pthread_mutex_t g_dh_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void dh_net_set_fd_state(int fd, uint8_t state) {
-    if (fd >= 0 && fd < DH_NET_FD_MAX)
+    if (fd >= 0 && fd < DH_NET_FD_MAX) {
+        pthread_mutex_lock(&g_dh_fd_lock);
+        ++g_dh_fd_epoch[fd];
         atomic_store_explicit(&g_dh_fd_state[fd], state, memory_order_relaxed);
+        pthread_mutex_unlock(&g_dh_fd_lock);
+    }
+}
+
+int dh_net_shared_fd_is_socket(int fd) {
+    int saved = errno, type = 0;
+    socklen_t length = sizeof(type);
+    int socketFD = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0;
+    errno = saved;
+    return socketFD;
+}
+
+uint64_t dh_net_shared_close_token(int fd) {
+    if (fd < 0 || fd >= DH_NET_FD_MAX) return 0;
+    pthread_mutex_lock(&g_dh_fd_lock);
+    uint64_t token = g_dh_fd_epoch[fd];
+    pthread_mutex_unlock(&g_dh_fd_lock);
+    return token;
+}
+
+void dh_net_observe_shared_close(int fd, uint64_t token, int result) {
+    if (result || fd < 0 || fd >= DH_NET_FD_MAX) return;
+    // Another thread may already have reused the fd after the real close.
+    // Retire only the generation captured before that call, not a new socket.
+    pthread_mutex_lock(&g_dh_fd_lock);
+    if (g_dh_fd_epoch[fd] == token) {
+        ++g_dh_fd_epoch[fd];
+        atomic_store_explicit(&g_dh_fd_state[fd], DH_NET_FD_UNKNOWN, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_dh_fd_lock);
 }
 
 void dh_net_mark_internal_fd(int fd) {
@@ -895,7 +929,6 @@ static NSString *dh_sni_from_client_hello(const uint8_t *b, size_t n) {
 }
 
 static int (*orig_dh_socket)(int, int, int) = NULL;
-static int (*orig_dh_close)(int) = NULL;
 static int (*orig_dh_accept)(int, struct sockaddr *, socklen_t *) = NULL;
 static int (*orig_dh_connect)(int, const struct sockaddr *, socklen_t) = NULL;
 static int (*orig_dh_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
@@ -905,8 +938,6 @@ static ssize_t (*orig_dh_sendmsg)(int, const struct msghdr *, int) = NULL;
 static ssize_t (*orig_dh_recv)(int, void *, size_t, int) = NULL;
 static ssize_t (*orig_dh_recvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *) = NULL;
 static ssize_t (*orig_dh_recvmsg)(int, struct msghdr *, int) = NULL;
-static ssize_t (*orig_dh_read)(int, void *, size_t) = NULL;
-static ssize_t (*orig_dh_write)(int, const void *, size_t) = NULL;
 
 static _Thread_local uint8_t g_dh_iov_buf[DH_NET_PAYLOAD_MAX];
 
@@ -928,12 +959,6 @@ static int hooked_dh_socket(int domain, int type, int protocol) {
     int fd = orig_dh_socket ? orig_dh_socket(domain, type, protocol) : -1;
     if (fd >= 0) dh_net_set_fd_state(fd, DH_NET_FD_SOCKET);
     return fd;
-}
-
-static int hooked_dh_close(int fd) {
-    int r = orig_dh_close ? orig_dh_close(fd) : -1;
-    if (r == 0) dh_net_set_fd_state(fd, DH_NET_FD_UNKNOWN);
-    return r;
 }
 
 static int hooked_dh_accept(int fd, struct sockaddr *addr, socklen_t *len) {
@@ -1026,28 +1051,23 @@ static ssize_t hooked_dh_recvmsg(int fd, struct msghdr *msg, int flags) {
     return r;
 }
 
-// read/write 是文件与 socket 共用入口。只在 socket()/accept() 明确登记过的 fd 上工作,
-// 文件 fd 直接跳过, 不把普通文件 I/O 变成网络事件。
-static ssize_t hooked_dh_read(int fd, void *buf, size_t len) {
-    ssize_t r = orig_dh_read ? orig_dh_read(fd, buf, len) : -1;
+// The shared owner already performed the real call and checked SO_TYPE.
+// Keep the original tracked/internal-fd boundary, without a second syscall.
+void dh_net_observe_shared_read(int fd, const void *buf, ssize_t r) {
     if (r > 0 && dh_net_is_external_socket_fd(fd))
         dh_net_capture_inbound(fd, buf, (size_t)r, @"SOCKET",
                                [NSString stringWithFormat:@"fd=%d", fd]);
-    return r;
 }
 
-static ssize_t hooked_dh_write(int fd, const void *buf, size_t len) {
-    ssize_t r = orig_dh_write ? orig_dh_write(fd, buf, len) : -1;
+void dh_net_observe_shared_write(int fd, const void *buf, ssize_t r) {
     if (r > 0 && dh_net_is_external_socket_fd(fd))
         dh_net_capture_outbound(fd, buf, (size_t)r, @"SOCKET", @"TLS",
                                 [NSString stringWithFormat:@"fd=%d", fd]);
-    return r;
 }
 
 static void install_socket_hooks(void) {
     struct rebinding r[] = {
         {"socket",     hooked_dh_socket,     (void **)&orig_dh_socket},
-        {"close",      hooked_dh_close,      (void **)&orig_dh_close},
         {"accept",     hooked_dh_accept,     (void **)&orig_dh_accept},
         {"connect",    hooked_dh_connect,    (void **)&orig_dh_connect},
         {"getaddrinfo",hooked_dh_getaddrinfo,(void **)&orig_dh_getaddrinfo},
@@ -1057,8 +1077,6 @@ static void install_socket_hooks(void) {
         {"recv",       hooked_dh_recv,       (void **)&orig_dh_recv},
         {"recvfrom",   hooked_dh_recvfrom,   (void **)&orig_dh_recvfrom},
         {"recvmsg",    hooked_dh_recvmsg,    (void **)&orig_dh_recvmsg},
-        {"read",       hooked_dh_read,       (void **)&orig_dh_read},
-        {"write",      hooked_dh_write,      (void **)&orig_dh_write},
     };
     DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     // 只把真正拿到原实现的符号登记为 dlsym 重定向。否则目标用 dlsym 拿到 wrapper
@@ -1066,18 +1084,15 @@ static void install_socket_hooks(void) {
     struct rebinding active[sizeof(r) / sizeof(r[0])];
     size_t nactive = 0;
     if (orig_dh_socket)     active[nactive++] = r[0];
-    if (orig_dh_close)      active[nactive++] = r[1];
-    if (orig_dh_accept)     active[nactive++] = r[2];
-    if (orig_dh_connect)    active[nactive++] = r[3];
-    if (orig_dh_getaddrinfo)active[nactive++] = r[4];
-    if (orig_dh_send)       active[nactive++] = r[5];
-    if (orig_dh_sendto)     active[nactive++] = r[6];
-    if (orig_dh_sendmsg)    active[nactive++] = r[7];
-    if (orig_dh_recv)       active[nactive++] = r[8];
-    if (orig_dh_recvfrom)   active[nactive++] = r[9];
-    if (orig_dh_recvmsg)    active[nactive++] = r[10];
-    if (orig_dh_read)       active[nactive++] = r[11];
-    if (orig_dh_write)      active[nactive++] = r[12];
+    if (orig_dh_accept)     active[nactive++] = r[1];
+    if (orig_dh_connect)    active[nactive++] = r[2];
+    if (orig_dh_getaddrinfo)active[nactive++] = r[3];
+    if (orig_dh_send)       active[nactive++] = r[4];
+    if (orig_dh_sendto)     active[nactive++] = r[5];
+    if (orig_dh_sendmsg)    active[nactive++] = r[6];
+    if (orig_dh_recv)       active[nactive++] = r[7];
+    if (orig_dh_recvfrom)   active[nactive++] = r[8];
+    if (orig_dh_recvmsg)    active[nactive++] = r[9];
     if (nactive) dh_dlsym_register_rebindings(active, nactive);
 }
 
