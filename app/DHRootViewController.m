@@ -6,6 +6,76 @@
 #import "../src/session/idh_session_ipc.h"
 #import "DHSettingsViewController.h"
 #import "DHAppEnumerator.h"
+#import <math.h>
+
+// Keep the same selection in both placements; the navigation bar cannot grow with accessibility text.
+@interface DHManagerAppFilterControl : UIControl
+@property(nonatomic) NSInteger selectedSegmentIndex;
+- (void)updateForTraitCollection:(UITraitCollection *)traits;
+@end
+@implementation DHManagerAppFilterControl {
+    NSArray<UIButton *> *_buttons;
+    UIStackView *_stack;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        NSMutableArray *buttons=[NSMutableArray array];
+        for (NSString *title in @[@"全部",@"已启用"]) {
+            UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
+            button.tag=buttons.count; [button setTitle:title forState:UIControlStateNormal];
+            button.accessibilityIdentifier=button.tag==0?@"manager.app-filter.all":@"manager.app-filter.enabled";
+            button.titleLabel.numberOfLines=0; button.titleLabel.textAlignment=NSTextAlignmentCenter;
+            button.titleLabel.adjustsFontForContentSizeCategory=YES;
+            button.tintColor=UIColor.labelColor; button.layer.cornerRadius=7;
+            [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active=YES;
+            [button.widthAnchor constraintGreaterThanOrEqualToConstant:44].active=YES;
+            [button addTarget:self action:@selector(selectFilter:) forControlEvents:UIControlEventTouchUpInside];
+            [buttons addObject:button];
+        }
+        _buttons=buttons; _stack=[[UIStackView alloc] initWithArrangedSubviews:_buttons];
+        _stack.spacing=4; _stack.alignment=UIStackViewAlignmentFill;
+        _stack.translatesAutoresizingMaskIntoConstraints=NO; [self addSubview:_stack];
+        [NSLayoutConstraint activateConstraints:@[[_stack.topAnchor constraintEqualToAnchor:self.topAnchor],[_stack.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],[_stack.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],[_stack.trailingAnchor constraintEqualToAnchor:self.trailingAnchor]]];
+        self.backgroundColor=UIColor.tertiarySystemFillColor; self.layer.cornerRadius=8;
+        [self updateForTraitCollection:self.traitCollection]; self.selectedSegmentIndex=0;
+    }
+    return self;
+}
+- (void)updateForTraitCollection:(UITraitCollection *)traits {
+    UILayoutConstraintAxis axis=UIContentSizeCategoryIsAccessibilityCategory(traits.preferredContentSizeCategory)?UILayoutConstraintAxisVertical:UILayoutConstraintAxisHorizontal;
+    UIFont *font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline compatibleWithTraitCollection:traits];
+    if (_stack.axis==axis && [_buttons.firstObject.titleLabel.font isEqual:font]) return;
+    _stack.axis=axis;
+    for (UIButton *button in _buttons) button.titleLabel.font=font;
+    [self invalidateIntrinsicContentSize];
+}
+- (void)setSelectedSegmentIndex:(NSInteger)index {
+    if (index<0 || index>=(NSInteger)_buttons.count) return;
+    _selectedSegmentIndex=index;
+    for (UIButton *button in _buttons) {
+        button.selected=button.tag==index;
+        button.backgroundColor=button.selected?UIColor.secondarySystemGroupedBackgroundColor:UIColor.clearColor;
+        button.accessibilityTraits=UIAccessibilityTraitButton|(button.selected?UIAccessibilityTraitSelected:0);
+    }
+}
+- (void)selectFilter:(UIButton *)sender {
+    if (self.selectedSegmentIndex==sender.tag) return;
+    self.selectedSegmentIndex=sender.tag; [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGFloat width=0,height=0;
+    for (UIButton *button in _buttons) {
+        CGSize title=[button.titleLabel sizeThatFits:CGSizeMake(MAX(1,size.width-24),CGFLOAT_MAX)];
+        CGFloat buttonWidth=MAX(44,ceil(title.width)+24),buttonHeight=MAX(44,ceil(title.height)+16);
+        if (_stack.axis==UILayoutConstraintAxisVertical) { width=MAX(width,buttonWidth); height+=buttonHeight; }
+        else { width+=buttonWidth; height=MAX(height,buttonHeight); }
+    }
+    if (_stack.axis==UILayoutConstraintAxisVertical) height+=_stack.spacing;
+    else width+=_stack.spacing;
+    return CGSizeMake(width,height);
+}
+- (CGSize)intrinsicContentSize { return [self sizeThatFits:CGSizeMake(CGFLOAT_MAX,CGFLOAT_MAX)]; }
+@end
 
 @interface DHRootViewController () <UISearchResultsUpdating>
 @end
@@ -15,7 +85,8 @@
     NSSet<NSString *> *_scope;
     NSDictionary *_agents;
     UISearchController *_search;
-    UISegmentedControl *_filter;
+    DHManagerAppFilterControl *_filter;
+    UIView *_filterHeader;
     dispatch_queue_t _requests;
     NSTimer *_timer;
     NSMutableSet<NSString *> *_saving;
@@ -32,10 +103,11 @@
     self.tableView.rowHeight=UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight=72;
     self.tableView.keyboardDismissMode=UIScrollViewKeyboardDismissModeOnDrag;
-    _filter=[[UISegmentedControl alloc] initWithItems:@[@"全部",@"已启用"]];
+    _filter=[DHManagerAppFilterControl new];
+    _filterHeader=[UIView new];
     _filter.selectedSegmentIndex=0;
     [_filter addTarget:self action:@selector(filterChanged) forControlEvents:UIControlEventValueChanged];
-    self.navigationItem.titleView=_filter;
+    [self updateFilterLayout];
     self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"gearshape"] style:UIBarButtonItemStylePlain target:self action:@selector(openSettings)];
     _search=[[UISearchController alloc] initWithSearchResultsController:nil];
     _search.searchResultsUpdater=self; _search.obscuresBackgroundDuringPresentation=NO;
@@ -44,6 +116,31 @@
     self.definesPresentationContext=YES;
     self.refreshControl=[UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(refresh) forControlEvents:UIControlEventValueChanged];
+}
+- (void)updateFilterLayout {
+    [_filter updateForTraitCollection:self.traitCollection];
+    if (UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory)) {
+        self.navigationItem.titleView=nil;
+        if (_filter.superview!=_filterHeader) [_filterHeader addSubview:_filter];
+        CGFloat width=CGRectGetWidth(self.tableView.bounds);
+        CGSize size=[_filter sizeThatFits:CGSizeMake(MAX(44,width-32),CGFLOAT_MAX)];
+        _filter.frame=CGRectMake(16,8,MAX(44,width-32),size.height);
+        CGRect frame=CGRectMake(0,0,width,size.height+16);
+        if (self.tableView.tableHeaderView!=_filterHeader || !CGRectEqualToRect(_filterHeader.frame,frame)) {
+            _filterHeader.frame=frame; self.tableView.tableHeaderView=_filterHeader;
+        }
+    } else {
+        if (self.tableView.tableHeaderView==_filterHeader) self.tableView.tableHeaderView=nil;
+        if (self.navigationItem.titleView!=_filter) {
+            [_filter removeFromSuperview]; self.navigationItem.titleView=_filter;
+        }
+        [_filter sizeToFit];
+    }
+}
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; [self updateFilterLayout]; }
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) [self updateFilterLayout];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated]; [self refresh];
