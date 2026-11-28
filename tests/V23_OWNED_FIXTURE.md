@@ -33,7 +33,7 @@ python -B "$ROOT/tests/test_v23_evidence.py"
 
 1. 在既有授权手机连接上核对精确 OS App / 当前 Agent / pid / generation。先保存完整 schema2 设置及当前 Demo 可执行文件、Info、签名与 entitlements、哈希。**不要运行 `device_install.sh`**，它还包含 scope/启动副作用；不要装产品新包来做这个测试。
 2. 由主执行者按当前实际 App 路径，仅替换自有 Demo 可执行文件：使用相应已链接架构，离线沿用原 entitlement 签名，不扩大权限、不改 Info。启动是对该自有 Demo 的显式操作；不会保留旧 process generation。必须重新绑定实际的新 pid/generation，并确认 Agent 仍是被验收的当前包。
-3. 可用生产 `objc_call` 读取自有类：`{"class":"IDHV23OwnedFixture","selector":"fixtureVersion","class_method":true,"args":[]}` 应返回 `v23-owned-1`。该操作仍遵循现客户端对 `objc_call` 的显式确认机制。
+3. 可用生产 `objc_call` 读取自有类：`{"class":"IDHV23OwnedFixture","selector":"fixtureVersion","class_method":true,"args":[]}` 当前追加版应返回 `v23-owned-2`（原1b0665编译证据是 `v23-owned-1`，保留不改）。该操作仍遵循现客户端对 `objc_call` 的显式确认机制。
 4. 保存 baseline 完整文档。`capture.groups.NETWORK.enabled=true`；`NETWORK_HTTP`、`NETWORK_SOCKET`、`NETWORK_SEND`、`NETWORK_RECEIVE` 叶子均 true；FILE_OPEN/FILE_WRITE/FILE_READ 各父项与同名叶子均 true。其它字段不变。若原配置不满足，先记录精确准备差异；结束后还须额外恢复真正原配置，不能遗忘原值。
 5. 取得 phase `anchorSeq`，明确执行 `uiopen --url 'dhtest://v23_fixture'`。它只在自己的新 `NSTemporaryDirectory()/idh_v23_<UUID>/` 写入文件与 `RECEIPT.json`；不会写、rename 或删除 `iosdh_test.txt`。不连接公网，不改设置。UDP socket 两端仅为该次 fixture 所有。
 6. 每次触发前 `lastReceiptJSON` 清空；`isRunning` 为 true 时拒绝第二次重入。通过同一自有类的 class selector `isRunning` 等待结束，读取 `lastReceiptJSON` 或 `lastReceiptPath`，保存实际返回及 JSON 原文。若 URL 缺失、I/O 失败或 generation 不符直接保留失败。**无自然 fd 复用只记前提未成立**；可在同一设置下显式再触发新 token，最多五次，每次 receipt 都保留，禁止用 dup2 抢 fd。
@@ -62,3 +62,38 @@ manifest 顶层：`schema:1`，`identity:{deviceId,bundleId,pid,processGeneratio
 `file` 可绝对路径，或相对于 manifest；`pointer` 是显式 JSON Pointer（例如 `/data/settings`），缺省为空指向整份 JSON。checker 不猜嵌套封套、不静默兼容旧协议。
 
 通过只返回 `PASS_EVIDENCE_CHECKS_ONLY`；物理来源、安装及设备绑定仍须主执行者的原始传输/哈希账本支撑。缺输入、漏页、错代、恢复不全、Socket 正向缺失或共享清理异常均拒绝。
+
+## 追加：供真实 objc_dump_ivars / objc_export_data 使用的长期自有输入
+
+只链接到自有 Demo 的 `IDHV23OwnedFixture` 现有两个新 class selector：
+
+```json
+{"class":"IDHV23OwnedFixture","selector":"initializeOwnedInputs","class_method":true,"args":[]}
+{"class":"IDHV23OwnedFixture","selector":"ownedInputsJSON","class_method":true,"args":[]}
+```
+
+第一个是显式、一次性内存初始化（不需要先运行 v23_fixture），并返回 JSON 字符串；第二个只读返回同一组输入。初始化前只读快照为 `initialized:false`，不暴露临时地址。仍走既有 `objc_call` 的客户端确认与进程代围栏；没有 Agent 测试 API。
+
+- 自定义 `IDHV23OwnedProbe` 的 `_v23Count=230028`，强 NSString `_v23Label=IDH_V23_OWNED_OBJECT_20261128`，强 NSData `_v23Data` 指向下述相同数据对象。
+- 固定非敏感数据为 ASCII `IDH_V23_OWNED_DATA_20261128\n`，**28 bytes**，hex `4944485f5632335f4f574e45445f444154415f32303236313132380a`。
+- JSON 的 `object.address`、`data.address` 为这两个实际活对象地址；同时返回实际 PID、Agent `DHProcessGeneration`、expected/actual ivar、NSData class/length/hex/utf8。必须与当前选中 Agent 身份重新核对，不能重用旧进程地址。
+- 两个对象由 ARC strong static 保留到本 Demo 进程退出；不是靠泄漏或刚返回即释放的 autorelease。Mac 专用新增测试排空初始 autoreleasepool，再施加1000个独立池，弱引用仍存活、地址不变，直接读取已知 ivar 和相同 NSData/KVC 逐字节通过；它只测新输入生命周期，不重跑原 V23 门禁，也不冒充 iOS RPC 验收。
+
+取得并保留该 JSON 后，只把 `object.address` 送入：
+
+```json
+{"object":"OWNED_PROBE_ADDRESS","max_bytes":128}
+{"object":"OWNED_PROBE_ADDRESS","ivar":"_v23Data","name":"idh_v23_owned_UNIQUE_UUID.bin"}
+```
+
+第一份是 `objc_dump_ivars` 参数，必须看到已知 `_v23Count`、`_v23Label`、`_v23Data`；第二份是 `objc_export_data` 参数。当前生产 export 是读对象的指定 ivar，**不是**把 NSData 对象地址本身当有 ivar 的宿主。主执行者先确认唯一输出名不存在，避免该 handler 的 atomic write 覆盖任何旧文件；其返回 bytes/head_hex 和下载全文均须与28字节哨兵逐字节相同。
+
+生产 export 仍写实际 Documents，若该环境 Documents 不可写/缺失，保留真实失败，不能通过临时建目录、换到别人的对象或夹具自己写文件制造 RPC 通过。此追加不改生产存储路径。
+
+```powershell
+python -B "$ROOT/tests/run_v23_owned_fixture.py" --probe-inputs-only --ssh-host "$HOST" --ssh-key "$KEY" --output "$EVIDENCE_DIRECTORY"
+```
+
+新增结果独占 `owned-probe-compile-NN/`，只跑新输入生命周期与双架构链接。原 compile-attempt01–04、1b0665、V23 SKIP 和 fd 复用前提失败均保留。初次新输入测试有一条 stdout 的长度硬编码打印笔误（26B，实际 sizeof/assert/数据为28B），原输出保留，后续新 label 使用实际长度打印。
+
+清理：等公开 dump/export 操作及原始文件取回完成，恢复真正原设置和原 Demo，退出该测试进程即释放强静态输入；不提供可中途释放、导致旧地址悬空的 reset API。只按本次已核验输出路径删除新增 marker 导出文件，不读 Keychain、不读用户对象、不清事件历史。
