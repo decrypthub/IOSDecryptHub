@@ -69,7 +69,7 @@ static const int64_t  kSoftPendingLimit  = 1024;
 static const int64_t  kHardPendingLimit  = 4096;
 static const NSUInteger kFlushBufferBytes = 64 * 1024;     // 落盘批量阈值
 static const int64_t  kFlushIntervalMs   = 150;             // 最长 150ms 落盘一次, 兼顾崩溃取证
-// 结构化事件日志 (重启回载): 只记非噪点事件, 8MB/段、2 个备份, 回载时只读最后 2MB 尾部。
+// 结构化事件日志: 8MB/段、2 个备份。事件回载有界; 序号高水位独立扫描所有保留段。
 static const unsigned long long kDefaultJournalMaxBytes = 8ULL * 1024 * 1024;
 static const int          kJournalRotatedBackups = 2;
 static const NSUInteger   kJournalTailBytes       = 512 * 1024;   // 只回载最近约 1~2 百条, 保证启动不卡
@@ -477,7 +477,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
     return n ? n.unsignedLongLongValue : 0;
 }
 
-// 只读文件尾部, 且丢弃可能被截断的第一行; 回载成本与文件大小无关。
+// 事件回载只读文件尾部, 且丢弃可能被截断的第一行。
 - (NSData *)_readTailOfFile:(NSString *)path maxBytes:(NSUInteger)maxBytes {
     NSError *error = nil;
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingFromURL:[NSURL fileURLWithPath:path] error:&error];
@@ -498,6 +498,46 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         data = (i < n) ? [data subdataWithRange:NSMakeRange(i + 1, n - i - 1)] : [NSData data];
     }
     return data;
+}
+
+// Network completions may append old seq values after newer events. The tail
+// (and even the newest segment) therefore cannot establish the sequence floor.
+// Scan one complete JSONL row at a time without decoding blobs or retaining
+// events, independently of replay limits and persistent visibility marks.
+- (uint64_t)_journalHighWaterAtPath:(NSString *)path {
+    FILE *file = fopen(path.fileSystemRepresentation, "r");
+    if (!file) {
+        [self _recordPersistenceFailure:@"journal" detail:dh_persist_error(@"journal.high-water-open", path,
+            [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil])];
+        return 0;
+    }
+    uint64_t highWater = 0;
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    while ((length = getline(&line, &capacity, file)) >= 0) {
+        if (length == 0 || line[length - 1] != '\n') continue;
+        @autoreleasepool {
+            @try {
+                NSData *data = [NSData dataWithBytesNoCopy:line length:(NSUInteger)length freeWhenDone:NO];
+                id row = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                NSNumber *seq = [row isKindOfClass:NSDictionary.class] ? row[@"s"] : nil;
+                if ([seq isKindOfClass:NSNumber.class]) highWater = MAX(highWater, seq.unsignedLongLongValue);
+            } @catch (__unused NSException *ex) {
+                // A malformed row must not hide subsequent valid records.
+            }
+        }
+    }
+    if (ferror(file)) {
+        [self _recordPersistenceFailure:@"journal" detail:dh_persist_error(@"journal.high-water-read", path,
+            [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil])];
+    }
+    free(line);
+    if (fclose(file) != 0) {
+        [self _recordPersistenceFailure:@"journal" detail:dh_persist_error(@"journal.high-water-close", path,
+            [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil])];
+    }
+    return highWater;
 }
 
 - (void)_parseJournalData:(NSData *)data into:(NSMutableDictionary<NSNumber *, DHLogEntry *> *)bySeq highWater:(uint64_t *)highWater {
@@ -533,15 +573,16 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableDictionary<NSNumber *, DHLogEntry *> *bySeq = [NSMutableDictionary dictionary];
     uint64_t highWater = 0;
-    // 由新到旧读: 最近的事件最重要, 达到上限就不再读旧段。
+    // Event replay is bounded, but the sequence floor must include every retained segment.
     int saved = dh_in_hook; dh_in_hook = 1;   // 回载读文件不能被 file hook 再记录/递归
     @try {
         for (int seg = 0; seg <= kJournalRotatedBackups; seg++) {
             NSString *path = [self _journalSegPath:seg];
             if (![fm fileExistsAtPath:path]) continue;
+            highWater = MAX(highWater, [self _journalHighWaterAtPath:path]);
+            if (bySeq.count >= kJournalRestoreMaxEvents) continue;
             NSData *tail = [self _readTailOfFile:path maxBytes:kJournalTailBytes];
             [self _parseJournalData:tail into:bySeq highWater:&highWater];
-            if (bySeq.count >= kJournalRestoreMaxEvents) break;
         }
     } @catch (__unused NSException *ex) {
         [bySeq removeAllObjects];
