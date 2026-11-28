@@ -6,9 +6,9 @@
 #include "../src/hooks/behavior/hook_network.m"
 #define IDH_V23_NO_AUTOINSTALL 1
 #define IDHV23_OPEN hooked_open
-#define IDHV23_WRITE hooked_dh_write
-#define IDHV23_READ hooked_dh_read
-#define IDHV23_CLOSE hooked_dh_close
+#define IDHV23_WRITE hooked_write
+#define IDHV23_READ hooked_read
+#define IDHV23_CLOSE hooked_close
 #define IDHV23_SOCKET hooked_dh_socket
 #define IDHV23_CONNECT hooked_dh_connect
 #include "v23_owned_fixture.m"
@@ -43,7 +43,6 @@ static void v23_bind_chain(void) {
     orig_open=open;orig_write=write;orig_read=read;orig_close=close;
     orig_pread=pread;orig_mmap=mmap;orig_unlink=unlink;orig_rename=rename;
     orig_dh_socket=socket;orig_dh_connect=connect;
-    orig_dh_write=hooked_write;orig_dh_read=hooked_read;orig_dh_close=hooked_close;
     install_urlsession_hook();
 }
 static void v23_save_sample(NSString *name, unsigned sample, NSDictionary *receipt, NSString *directory) {
