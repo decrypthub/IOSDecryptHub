@@ -3,6 +3,7 @@
 #include <libunwind.h>
 #include <ptrauth.h>
 #include <string.h>
+#include <stddef.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -42,11 +43,20 @@ int dh_unwind_recipe_available(void) {
     return 0;
 #endif
 }
+static uint64_t procedure_address(const unw_proc_info_t *info,size_t offset) {
+    // Older system libunwind writes unsigned words; newer SDKs qualify these
+    // fields with address-diverse IA PAC. Copy the representation, not a typed
+    // field load which would authenticate the older ABI and trap on arm64e.
+    // Only numeric range metadata is stripped: never called/dereferenced, and
+    // never used to change the cursor, its CFI, or libunwind's stop/error result.
+    unw_word_t value;memcpy(&value,(const unsigned char *)info+offset,sizeof(value));
+    return (uint64_t)ptrauth_strip((void *)(uintptr_t)value,ptrauth_key_process_independent_code);
+}
 int dh_unwind_bounds(uint64_t pc,uint64_t *start,uint64_t *end) {
     if (!dh_unwind_available()) return 0;
     unw_context_t context;unw_cursor_t cursor;unw_proc_info_t info;
     if (captureContext(&context) || initializeCursor(&cursor,&context) || setRegister(&cursor,UNW_REG_IP,pc) || getProcedure(&cursor,&info)) return 0;
-    *start=info.start_ip;*end=info.end_ip;return *start<=pc && pc<*end;
+    *start=procedure_address(&info,offsetof(unw_proc_info_t,start_ip));*end=procedure_address(&info,offsetof(unw_proc_info_t,end_ip));return *start<=pc && pc<*end;
 }
 
 static uint64_t code(uint64_t value) {
@@ -185,7 +195,7 @@ static void walk_cursor(unw_cursor_t *cursor,DHRawStack *out) {
         // 缺少展开信息不是正常线程根，不把它误报为完整栈。
         unw_proc_info_t info;
         if ((out->error=getProcedure(cursor,&info))) {out->stopReason=DH_UNWIND_NO_PROCEDURE;return;}
-        out->procedureStart=info.start_ip;out->procedureEnd=info.end_ip;
+        out->procedureStart=procedure_address(&info,offsetof(unw_proc_info_t,start_ip));out->procedureEnd=procedure_address(&info,offsetof(unw_proc_info_t,end_ip));
         int step=stepCursor(cursor);
         out->stepResult=step;
         if (!step) {out->complete=1;out->stopReason=DH_UNWIND_METADATA_STOP;return;}
