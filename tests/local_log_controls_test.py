@@ -27,6 +27,7 @@ def extract(text, signature):
 enums = header[header.index("typedef NS_ENUM"):header.index("// 单条日志")]
 optional = extract(http, "static BOOL parse_local_category(") if "static BOOL parse_local_category(" in http else ""
 methods = extract(store, "- (NSArray<DHLogEntry *> *)_categorySliceLocked:") + extract(store, "- (void)clearCategory:")
+methods += extract(store, "- (void)clearMemoryEvents {") + extract(store, "- (void)clearMemoryEventsForCategory:")
 functions = optional + extract(http, "static void handle_clear(") + extract(http, "static void handle_pause(")
 functions += extract(mcp, "static NSInteger category_from_string(")
 functions += extract(mcp, "static NSDictionary *tool_set_pause(") + extract(mcp, "static NSDictionary *tool_clear_events(")
@@ -35,6 +36,7 @@ source_text = r'''
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #include <sys/time.h>
+#include <string.h>
 ''' + enums + r'''
 #define dispatch_async(q,...) (__VA_ARGS__)()
 @interface DHLogEntry : NSObject
@@ -54,6 +56,8 @@ static id shared;
 - (void)setPaused:(BOOL)paused forCategory:(DHCategory)category;
 - (void)clearAll;
 - (void)clearCategory:(NSInteger)cat;
+- (void)clearMemoryEvents;
+- (void)clearMemoryEventsForCategory:(NSInteger)category;
 - (void)_saveClearMarksLocked;
 - (NSArray *)_mergedAllLocked;
 @end
@@ -89,7 +93,9 @@ int main(void){@autoreleasepool{
  s=reset();r=tool_set_pause(@{@"paused":@1});BOOL badMcpBool=[r[@"isError"] boolValue] && !s.paused;
  s=reset();r=tool_set_pause(@{@"category":@"other",@"paused":@YES});BOOL valid=!([r[@"isError"] boolValue]) && [s.pausedCategories containsObject:@8];
  r=tool_clear_events(@{@"category":@"other"});valid &= !([r[@"isError"] boolValue]) && [s _mergedAllLocked].count==8 && s->_buckets[0].count==1;
- NSDictionary *facts=@{@"category8VisibleInCryptoOtherGroup":@(kdfRead),@"pauseAndResumeUseSameFiveCategories":@(pause),@"clearAndReadUseSameFiveCategories":@(clear),@"fileSystemNetworkKeychainPreserved":@(other),@"invalidHttpClearCannotDelete":@(badHttpClear),@"invalidHttpPauseCannotChangeState":@(badHttpPause),@"invalidHttpFlagCannotChangeState":@(badHttpBool),@"invalidMcpCategoryCannotClearAll":@(badMcpClear),@"invalidMcpCategoryCannotPauseAll":@(badMcpCategory),@"numericMcpFlagRejected":@(badMcpBool),@"validCanonicalMcpStillWorks":@(valid)};
+ BOOL categoryMemoryOnly=!s.markWrites && s->_clearMarks.count==0;
+ s=reset();r=tool_clear_events(@{});BOOL allMemoryOnly=!([r[@"isError"] boolValue]) && [s _mergedAllLocked].count==0 && !s.markWrites && !s.writes && s->_clearMarks.count==0;
+ NSDictionary *facts=@{@"category8VisibleInCryptoOtherGroup":@(kdfRead),@"pauseAndResumeUseSameFiveCategories":@(pause),@"clearAndReadUseSameFiveCategories":@(clear),@"fileSystemNetworkKeychainPreserved":@(other),@"invalidHttpClearCannotDelete":@(badHttpClear),@"invalidHttpPauseCannotChangeState":@(badHttpPause),@"invalidHttpFlagCannotChangeState":@(badHttpBool),@"invalidMcpCategoryCannotClearAll":@(badMcpClear),@"invalidMcpCategoryCannotPauseAll":@(badMcpCategory),@"numericMcpFlagRejected":@(badMcpBool),@"validCanonicalMcpStillWorks":@(valid),@"domainCategoryClearDoesNotWritePersistentMarks":@(categoryMemoryOnly),@"domainDefaultClearIsMemoryOnly":@(allMemoryOnly)};
  NSData *b=[NSJSONSerialization dataWithJSONObject:facts options:NSJSONWritingSortedKeys error:NULL];fwrite(b.bytes,1,b.length,stdout);putchar(10);for(NSNumber *v in facts.allValues)if(!v.boolValue)return 1;return 0;
 }}
 '''
