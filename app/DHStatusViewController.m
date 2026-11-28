@@ -22,9 +22,13 @@ static NSArray<NSString *> *deviceLANAddresses(void) {
     return [[addresses allObjects] sortedArrayUsingSelector:@selector(compare:)];
 }
 
+@interface DHStatusViewController () <UIDocumentPickerDelegate>
+@end
+
 @implementation DHStatusViewController {
     NSDictionary *_status;NSArray<NSString *> *_addresses;NSString *_error;
     dispatch_queue_t _requests;NSTimer *_timer;BOOL _loading;BOOL _working;BOOL _loaded;
+    NSURL *_diagnosticURL;UIDocumentPickerViewController *_diagnosticPicker;NSString *_diagnosticMessage;
 }
 - (instancetype)init {
     if((self=[super initWithStyle:UITableViewStyleInsetGrouped])){
@@ -97,7 +101,7 @@ static NSArray<NSString *> *deviceLANAddresses(void) {
         else cell.detailTextLabel.text=_error?@"未确认":[NSString stringWithFormat:@"%lu",(unsigned long)[_status[@"agents"] count]];
     }else{
         if(path.row==0){cell.textLabel.text=@"设备记录通道";UISwitch *toggle=[UISwitch new];toggle.on=[_status[@"modeEnabled"] boolValue];toggle.enabled=_status&&!_error&&!_working;toggle.accessibilityLabel=@"设备记录通道";[toggle addTarget:self action:@selector(toggleMode:) forControlEvents:UIControlEventValueChanged];cell.accessoryView=toggle;}
-        else{cell.textLabel.text=@"导出状态诊断";cell.detailTextLabel.text=@"仅连接状态与引擎身份，不包含采集内容";if(_status){cell.selectionStyle=UITableViewCellSelectionStyleDefault;cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;}}
+        else{cell.textLabel.text=@"导出状态诊断";cell.detailTextLabel.text=_diagnosticMessage?:@"仅连接状态与引擎身份，不包含采集内容";if(_status&&!_diagnosticURL){cell.selectionStyle=UITableViewCellSelectionStyleDefault;cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;}}
     }
     return cell;
 }
@@ -110,19 +114,60 @@ static NSArray<NSString *> *deviceLANAddresses(void) {
     [alert addAction:[UIAlertAction actionWithTitle:@"允许" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[self perform:@{@"action":@"set_remote_listen",@"enabled":@YES}];}]];
     [self presentViewController:alert animated:YES completion:nil];
 }
+- (void)showDiagnosticExportError:(NSString *)message {
+    _diagnosticMessage=message?:@"无法完成状态诊断导出";[self.tableView reloadData];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"状态诊断导出未完成" message:_diagnosticMessage preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)exportDiagnostics {
+    if(!_status||_diagnosticURL)return;
+    NSDictionary *report=@{@"deviceStatus":_status,@"readError":_error?:@"",@"installedVersion":DHReadEngineMeta()[@"version"]?:@"unknown"};
+    if(![NSJSONSerialization isValidJSONObject:report]){[self showDiagnosticExportError:@"状态快照无法编码为JSON，请刷新后重试"];return;}
+    NSError *error=nil;
+    NSData *data=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:&error];
+    if(!data){[self showDiagnosticExportError:[NSString stringWithFormat:@"无法编码状态诊断：%@",error.localizedDescription?:@"未知错误"]];return;}
+    NSString *temporary=NSTemporaryDirectory();
+    if(!temporary.length||!temporary.isAbsolutePath){[self showDiagnosticExportError:@"无法获取本应用的临时目录，请稍后重试"];return;}
+    NSURL *url=[NSURL fileURLWithPath:[temporary stringByAppendingPathComponent:[NSString stringWithFormat:@"IDH-device-status-%@.json",NSUUID.UUID.UUIDString]]];
+    if(![data writeToURL:url options:NSDataWritingAtomic error:&error]){
+        [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+        [self showDiagnosticExportError:[NSString stringWithFormat:@"无法写入状态诊断文件：%@",error.localizedDescription?:@"未知错误"]];return;
+    }
+    // This action exports one JSON file; it does not enumerate unrelated share
+    // activities (the independently observed crash was in AirDrop icon loading).
+    UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForExportingURLs:@[url] asCopy:YES];
+    picker.delegate=self;_diagnosticURL=url;_diagnosticPicker=picker;
+    _diagnosticMessage=@"请选择状态诊断文件的保存位置";[self.tableView reloadData];
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)finishDiagnosticExportForPicker:(UIDocumentPickerViewController *)picker urls:(NSArray<NSURL *> *)urls cancelled:(BOOL)cancelled {
+    if(picker!=_diagnosticPicker)return;
+    NSURL *source=_diagnosticURL;_diagnosticURL=nil;_diagnosticPicker=nil;
+    NSError *error=nil;
+    BOOL cleaned=!source||[NSFileManager.defaultManager removeItemAtURL:source error:&error];
+    if(!cleaned&&[error.domain isEqual:NSCocoaErrorDomain]&&error.code==NSFileNoSuchFileError)cleaned=YES;
+    if(!cleaned){
+        NSString *state=cancelled?@"已取消导出":urls.count?@"文件已导出":@"未收到文件保存结果";
+        [self showDiagnosticExportError:[NSString stringWithFormat:@"%@，但本次临时文件清理失败：%@",state,error.localizedDescription?:@"未知错误"]];return;
+    }
+    if(!cancelled&&!urls.count){[self showDiagnosticExportError:@"未收到文件保存结果，请重试"];return;}
+    _diagnosticMessage=cancelled?@"已取消状态诊断导出":@"状态诊断已导出到所选位置";
+    [self.tableView reloadData];UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,_diagnosticMessage);
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if(controller!=_diagnosticPicker)return;
+    [controller dismissViewControllerAnimated:YES completion:^{[self finishDiagnosticExportForPicker:controller urls:urls cancelled:NO];}];
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    if(controller!=_diagnosticPicker)return;
+    [controller dismissViewControllerAnimated:YES completion:^{[self finishDiagnosticExportForPicker:controller urls:@[] cancelled:YES];}];
+}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path{
     [tableView deselectRowAtIndexPath:path animated:YES];
     if(path.section==0&&path.row==2&&!_error&&[_status[@"remoteListen"] boolValue]&&[_status[@"apiStatus"] isEqual:@"listening"]&&_addresses.count){
         UIPasteboard.generalPasteboard.string=[_addresses componentsJoinedByString:@"\n"];
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,@"设备连接地址已复制");
-    }else if(path.section==2&&path.row==1&&_status){
-        NSDictionary *report=@{@"deviceStatus":_status,@"readError":_error?:@"",@"installedVersion":DHReadEngineMeta()[@"version"]?:@"unknown"};
-        NSData *data=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:NULL];
-        NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"IDH-device-status-%@.json",NSUUID.UUID.UUIDString]]];
-        if(!data||![data writeToURL:url options:NSDataWritingAtomic error:NULL])return;
-        UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-        share.popoverPresentationController.sourceView=[tableView cellForRowAtIndexPath:path];
-        [self presentViewController:share animated:YES completion:nil];
-    }
+    }else if(path.section==2&&path.row==1&&_status)[self exportDiagnostics];
 }
 @end
