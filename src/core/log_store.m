@@ -598,7 +598,12 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
             highWater = MAX(highWater, [self _journalHighWaterAtPath:path]);
             if (bySeq.count >= kJournalRestoreMaxEvents) continue;
             NSData *tail = [self _readTailOfFile:path maxBytes:kJournalTailBytes];
-            [self _parseJournalData:tail into:bySeq highWater:&highWater];
+            NSMutableDictionary<NSNumber *, DHLogEntry *> *segment = [NSMutableDictionary dictionary];
+            [self _parseJournalData:tail into:segment highWater:&highWater];
+            // Within one segment the last response wins. Across segments the
+            // newer one was read first and must not be overwritten by an older
+            // request/response with the same identity.
+            for (NSNumber *seq in segment) if (!bySeq[seq]) bySeq[seq] = segment[seq];
         }
     } @catch (__unused NSException *ex) {
         [bySeq removeAllObjects];
