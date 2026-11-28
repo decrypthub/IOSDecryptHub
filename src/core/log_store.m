@@ -242,15 +242,27 @@ static NSData *dh_journal_line(DHLogEntry *e) {
     return out;
 }
 
+static BOOL dh_journal_sequence(id row, uint64_t *value) {
+    if (![row isKindOfClass:NSDictionary.class]) return NO;
+    id number = row[@"s"];
+    if (![number isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)number) == CFBooleanGetTypeID()) return NO;
+    uint64_t seq = [number unsignedLongLongValue];
+    // Reject negative/fractional/overflowed values, including the wrap sentinel.
+    if (seq == 0 || seq == UINT64_MAX || [number compare:@(seq)] != NSOrderedSame) return NO;
+    if (value) *value = seq;
+    return YES;
+}
+
 static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
+    uint64_t seq = 0;
+    if (!dh_journal_sequence(m, &seq)) return nil;
     if (![m isKindOfClass:[NSDictionary class]]) return nil;
-    NSNumber *s = m[@"s"];
-    if (![s isKindOfClass:[NSNumber class]]) return nil;
     DHLogEntry *e = [DHLogEntry new];
     e.restoredFromJournal = YES;
     e.eventContext = [m[@"ec"] isKindOfClass:NSDictionary.class] ? m[@"ec"] : nil;
     e.eventPayload = [m[@"ep"] isKindOfClass:NSDictionary.class] ? m[@"ep"] : nil;
-    e.seq = s.unsignedLongLongValue;
+    e.seq = seq;
     NSInteger c = [m[@"c"] isKindOfClass:[NSNumber class]] ? [m[@"c"] integerValue] : DHCategoryOther;
     if (c < 0 || c > DHCategoryOther) c = DHCategoryOther;
     e.category = (DHCategory)c;
@@ -521,8 +533,8 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
             @try {
                 NSData *data = [NSData dataWithBytesNoCopy:line length:(NSUInteger)length freeWhenDone:NO];
                 id row = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                NSNumber *seq = [row isKindOfClass:NSDictionary.class] ? row[@"s"] : nil;
-                if ([seq isKindOfClass:NSNumber.class]) highWater = MAX(highWater, seq.unsignedLongLongValue);
+                uint64_t seq = 0;
+                if (dh_journal_sequence(row, &seq)) highWater = MAX(highWater, seq);
             } @catch (__unused NSException *ex) {
                 // A malformed row must not hide subsequent valid records.
             }
@@ -629,7 +641,13 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 - (void)_journalOpenLocked {
     unsigned long long bytes = 0;
     _journalFH = [self _openAppendPath:_journalPath surface:@"journal" bytes:&bytes];
-    if (_journalFH) atomic_store_explicit(&_journalBytes, bytes, memory_order_relaxed);
+    if (_journalFH) {
+        atomic_store_explicit(&_journalBytes, bytes, memory_order_relaxed);
+        // Keep every preexisting byte, including a crash-truncated final row.
+        // Separate this new append session so that row cannot swallow its first
+        // valid event. Blank JSONL rows are already ignored by both readers.
+        [_journalBuf replaceBytesInRange:NSMakeRange(0, 0) withBytes:"\n" length:1];
+    }
 }
 
 - (void)_journalRotateLocked {
