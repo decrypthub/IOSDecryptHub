@@ -1,3 +1,11 @@
+# 2026-11-28 phase30 补验与限定交付
+
+生产源冻结9753f192；CLI8c99f6f。两机build03完整包及相同受控输入已实测：V23、当前进程28B导出/真实源下载、memory-only清空与重启恢复、各9原生场景；独立盲验发现诊断导出退出，返修后两机取消/保存/最大字号取消已观察。原始失败不改写，源码/SDK/物理与SKIP严格分开。
+
+详见[本轮验证与限制](PHASE30_VERIFICATION_2026-11-28.md)。RootHide整文件/CodeDirectory有精确平台转换限制，包回滚20/21而非21/21，不宣称所有签名摘要有效或所有Hook零失败。真实USB、真实WebKit页面和当前PC预览/缩放不冒充通过。本轮不发布main/Release/APT/PyPI，不操作ADH。
+
+以下是之前阶段的历史记录；不能覆盖上述候选来源与限定结果。
+
 # 2026-11-28 能力解耦候选2.0.0 / CLI1.0.0 收尾
 
 当前产品代码native aae26f28、CLI77593664已集成在feat/idh-ux-overnight-20261127独立工作树；不是主仓main/公开版本。两台授权iPhone均装同批2.0.0整包，合同3/IPC3/device API1/settings schema2匹配；main和正式发布未动。
