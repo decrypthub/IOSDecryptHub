@@ -2622,7 +2622,7 @@ static NSDictionary *tool_clear_events(NSDictionary *args) {
     if ([cat isKindOfClass:NSString.class] && ![cat isEqualToString:@"all"]) {
         NSInteger c = category_from_string(cat);
         if (c < 0) return tool_err([NSString stringWithFormat:@"invalid category: %@", cat]);
-        [s clearCategory:c];
+        [s clearMemoryEventsForCategory:c];
         return tool_ok(@{@"cleared": cat});
     }
     [s clearMemoryEvents];

@@ -500,7 +500,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
     return data;
 }
 
-- (void)_parseJournalData:(NSData *)data into:(NSMutableDictionary<NSNumber *, DHLogEntry *> *)bySeq {
+- (void)_parseJournalData:(NSData *)data into:(NSMutableDictionary<NSNumber *, DHLogEntry *> *)bySeq highWater:(uint64_t *)highWater {
     if (!data.length) return;
     const uint8_t *b = data.bytes;
     NSUInteger n = data.length, start = 0;
@@ -512,6 +512,8 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
                 NSDictionary *m = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
                 DHLogEntry *e = dh_entry_from_journal(m);
                 if (e) {
+                    // Visibility filters must not make a valid persisted sequence reusable.
+                    if (highWater && e.seq > *highWater) *highWater = e.seq;
                     uint64_t mark = [self _clearMarkForCategory:e.category];
                     if (mark != 0 && e.timestampMs != 0 && e.timestampMs <= mark) {
                         // 用户已清过该类, 重启后不复活旧事件
@@ -530,6 +532,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
 - (void)_restoreFromJournal {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableDictionary<NSNumber *, DHLogEntry *> *bySeq = [NSMutableDictionary dictionary];
+    uint64_t highWater = 0;
     // 由新到旧读: 最近的事件最重要, 达到上限就不再读旧段。
     int saved = dh_in_hook; dh_in_hook = 1;   // 回载读文件不能被 file hook 再记录/递归
     @try {
@@ -537,7 +540,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
             NSString *path = [self _journalSegPath:seg];
             if (![fm fileExistsAtPath:path]) continue;
             NSData *tail = [self _readTailOfFile:path maxBytes:kJournalTailBytes];
-            [self _parseJournalData:tail into:bySeq];
+            [self _parseJournalData:tail into:bySeq highWater:&highWater];
             if (bySeq.count >= kJournalRestoreMaxEvents) break;
         }
     } @catch (__unused NSException *ex) {
@@ -546,6 +549,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
     } @finally {
         dh_in_hook = saved;
     }
+    _seqCounter = MAX(_seqCounter, highWater);
     if (bySeq.count == 0) return;
 
     NSArray<DHLogEntry *> *all = [bySeq.allValues sortedArrayUsingComparator:^NSComparisonResult(DHLogEntry *a, DHLogEntry *b) {
@@ -564,7 +568,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
     }
 
     NSUInteger restored = 0;
-    uint64_t maxSeq = 0;
+    uint64_t maxSeq = highWater;
     for (int c = 0; c <= DHCategoryOther; c++) {
         _buckets[c] = perCat[c];
         _categoryCounts[c] = perCat[c].count;
@@ -572,7 +576,7 @@ static DHLogEntry *dh_entry_from_journal(NSDictionary *m) {
         DHLogEntry *last = [perCat[c] lastObject];
         if (last && last.seq > maxSeq) maxSeq = last.seq;
     }
-    _seqCounter = maxSeq;
+    _seqCounter = MAX(_seqCounter, maxSeq);
     atomic_store_explicit(&_restoredEvents, restored, memory_order_relaxed);
     if (restored > 0) {
         NSString *msg = [NSString stringWithFormat:@"journal 回载完成: %lu 条事件 (max seq %llu)",
@@ -1114,11 +1118,21 @@ static NSError *dh_persist_exception(NSException *exception) {
 }
 
 - (void)clearMemoryEvents {
+    [self clearMemoryEventsForCategory:-1];
+}
+
+- (void)clearMemoryEventsForCategory:(NSInteger)category {
+    if (category < -1 || category > DHCategoryOther) return;
     dispatch_async(_queue, ^{
-        for (int c = 0; c <= DHCategoryOther; c++) [self->_buckets[c] removeAllObjects];
-        memset(self->_categoryCounts, 0, sizeof(self->_categoryCounts));
+        if (category == -1) {
+            for (int c = 0; c <= DHCategoryOther; c++) [self->_buckets[c] removeAllObjects];
+            memset(self->_categoryCounts, 0, sizeof(self->_categoryCounts));
+        } else {
+            [self->_buckets[category] removeAllObjects];
+            self->_categoryCounts[category] = 0;
+        }
         // This is a view operation, not a history reset: do not reset _seqCounter,
-        // drop pending persistence buffers, close handles or remove any file.
+        // drop pending buffers, write durable clear marks, close handles or remove files.
     });
 }
 
