@@ -73,16 +73,50 @@ typedef struct nlist nlist_t;
 #if defined(__arm64e__)
 #include <ptrauth.h>
 #define DH_PAC_STRIP(ptr)       ptrauth_strip((ptr), ptrauth_key_asia)
-#define DH_PAC_SIGN_DATA(ptr)   ptrauth_sign_unauthenticated((ptr), ptrauth_key_asia, 0)
-#define DH_PAC_SIGN_DATA_D(ptr, div) \
-    ptrauth_sign_unauthenticated((ptr), ptrauth_key_asia, (div))
 #define DH_IS_ARM64E 1
 #else
 #define DH_PAC_STRIP(ptr)       (ptr)
-#define DH_PAC_SIGN_DATA(ptr)   (ptr)
-#define DH_PAC_SIGN_DATA_D(ptr, div) (ptr)
 #define DH_IS_ARM64E 0
 #endif
+
+// The rebinding API exchanges C function pointers (IA, discriminator zero),
+// while an import slot may have a different PAC schema. Normalize only these
+// explicit function-pointer writes; indirect calls/returns retain their PAC.
+static inline void *dh_pac_original(void *value, bool authenticated, uint8_t key) {
+#if DH_IS_ARM64E
+  void *raw;
+  switch (authenticated ? key : 0) {
+    case 1: raw = ptrauth_strip(value, ptrauth_key_asib); break;
+    case 2: raw = ptrauth_strip(value, ptrauth_key_asda); break;
+    case 3: raw = ptrauth_strip(value, ptrauth_key_asdb); break;
+    default: raw = ptrauth_strip(value, ptrauth_key_asia); break;
+  }
+  return ptrauth_sign_unauthenticated(raw, ptrauth_key_function_pointer, 0);
+#else
+  (void)authenticated; (void)key;
+  return value;
+#endif
+}
+
+static inline void *dh_pac_slot_value(void *replacement, void **slot,
+                                     bool authenticated, bool address_diversity,
+                                     uint16_t diversity, uint8_t key) {
+#if DH_IS_ARM64E
+  void *raw = ptrauth_strip(replacement, ptrauth_key_function_pointer);
+  if (!authenticated) return raw;
+  uintptr_t discriminator = address_diversity
+      ? ptrauth_blend_discriminator(slot, diversity) : diversity;
+  switch (key) {
+    case 1: return ptrauth_sign_unauthenticated(raw, ptrauth_key_asib, discriminator);
+    case 2: return ptrauth_sign_unauthenticated(raw, ptrauth_key_asda, discriminator);
+    case 3: return ptrauth_sign_unauthenticated(raw, ptrauth_key_asdb, discriminator);
+    default: return ptrauth_sign_unauthenticated(raw, ptrauth_key_asia, discriminator);
+  }
+#else
+  (void)slot; (void)authenticated; (void)address_diversity; (void)diversity; (void)key;
+  return replacement;
+#endif
+}
 
 struct rebindings_entry {
   struct rebinding *rebindings;
@@ -123,6 +157,8 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            uint32_t *indirect_symtab) {
   uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
   void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
+  // arm64e __auth_got stubs use BRAA target, slot-address (IA, diversity 0).
+  bool authenticated = DH_IS_ARM64E && !strcmp(section->sectname, "__auth_got");
 
   for (uint i = 0; i < section->size / sizeof(void *); i++) {
     uint32_t symtab_index = indirect_symbol_indices[i];
@@ -140,13 +176,13 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
             strcmp(&symbol_name[1], cur->rebindings[j].name) == 0) {
           if (cur->rebindings[j].replaced != NULL &&
               DH_PAC_STRIP(indirect_symbol_bindings[i]) != DH_PAC_STRIP(cur->rebindings[j].replacement)) {
-            *(cur->rebindings[j].replaced) = DH_PAC_STRIP(indirect_symbol_bindings[i]);
+            *(cur->rebindings[j].replaced) = dh_pac_original(indirect_symbol_bindings[i], authenticated, 0);
           }
           kern_return_t err = vm_protect (mach_task_self (),
               (uintptr_t)indirect_symbol_bindings, section->size, 0,
               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
           if (err == KERN_SUCCESS) {
-            indirect_symbol_bindings[i] = cur->rebindings[j].replacement;
+            indirect_symbol_bindings[i] = dh_pac_slot_value(cur->rebindings[j].replacement, &indirect_symbol_bindings[i], authenticated, true, 0, 0);
           } else {
             dh_health_hook_fail(DH_DIAG_GENERAL, cur->rebindings[j].name);
           }
@@ -292,6 +328,7 @@ static void rebind_chained_segment(
       bool is_bind = false;
       uint16_t next_stride = 0;
       bool is_auth = false;
+      bool address_diversity = false;
       uint16_t diversity = 0;
       uint8_t key = 0;
 
@@ -323,6 +360,7 @@ static void rebind_chained_segment(
                 next_stride = ab24.next * 8;
                 diversity = ab24.diversity;
                 key = ab24.key;
+                address_diversity = ab24.addrDiv;
               } else {
                 struct dyld_chained_ptr_arm64e_auth_bind ab;
                 memcpy(&ab, &raw, sizeof(ab));
@@ -330,6 +368,7 @@ static void rebind_chained_segment(
                 next_stride = ab.next * 8;
                 diversity = ab.diversity;
                 key = ab.key;
+                address_diversity = ab.addrDiv;
               }
             } else {
               if (pointer_format == DYLD_CHAINED_PTR_ARM64E_USERLAND24) {
@@ -373,36 +412,12 @@ static void rebind_chained_segment(
 
           // 保存原始指针
           if (rb->replaced != NULL && DH_PAC_STRIP(old_value) != DH_PAC_STRIP(rb->replacement)) {
-#if DH_IS_ARM64E
-            *(rb->replaced) = DH_PAC_STRIP(old_value);
-#else
-            *(rb->replaced) = old_value;
-#endif
+            *(rb->replaced) = dh_pac_original(old_value, is_auth, key);
           }
 
           // 根据认证状态签名替换指针
-          void *new_value;
-#if DH_IS_ARM64E
-          if (is_auth) {
-            // 使用与原始条目相同的 key 和 diversity 签名
-            // key 0 = IA (Instruction A), 1 = IB, 2 = DA, 3 = DB
-            // GOT 条目通常用 DA (key=2) 或 IA (key=0)
-            if (key == 2) {
-              new_value = ptrauth_sign_unauthenticated(
-                  rb->replacement, ptrauth_key_asda, diversity);
-            } else {
-              new_value = ptrauth_sign_unauthenticated(
-                  rb->replacement, ptrauth_key_asia, diversity);
-            }
-          } else {
-            new_value = rb->replacement;
-          }
-#else
-          (void)is_auth;
-          (void)diversity;
-          (void)key;
-          new_value = rb->replacement;
-#endif
+          void *new_value = dh_pac_slot_value(rb->replacement, slot, is_auth,
+                                              address_diversity, diversity, key);
 
           if (!safe_write_pointer(slot, new_value, sizeof(void *))) {
             dh_health_hook_fail(DH_DIAG_GENERAL, rb->name);
