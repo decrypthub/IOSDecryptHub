@@ -72,11 +72,12 @@ static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t sta
     IDHSessionWriteFrame(fd, response);
 }
 
-static dispatch_source_t serve(int fd, void (^handler)(int)) {
-    fcntl(fd, F_SETFL, O_NONBLOCK);
+static dispatch_source_t serve(int fd, dispatch_semaphore_t sharedWorkers, void (^handler)(int)) {
+    if(fcntl(fd, F_SETFL, O_NONBLOCK)!=0){close(fd);return nil;}
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    dispatch_semaphore_t workers = dispatch_semaphore_create(8);
+    dispatch_semaphore_t workers = sharedWorkers ?: dispatch_semaphore_create(8);
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
+    if(!source){close(fd);return nil;}
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     dispatch_source_set_event_handler(source, ^{
         int client = accept(fd, NULL, NULL);
@@ -125,7 +126,12 @@ int main(void) {
         int fd = unixListener();
         if (fd < 0) { NSLog(@"idhjd: local listener failed: %s", strerror(errno)); return 1; }
         dispatch_queue_t state = dispatch_queue_create("com.iosdecrypthub.session.state", DISPATCH_QUEUE_SERIAL);
-        dispatch_source_t local = serve(fd, ^(int client) { handleLocal(client, service, state); });
+        dispatch_semaphore_t localWorkers=dispatch_semaphore_create(8);
+        IDHConfigureContainerTransport(^dispatch_source_t(int listener) {
+            return serve(listener,localWorkers,^(int client) { handleLocal(client,service,state); });
+        });
+        dispatch_source_t local = serve(fd, localWorkers, ^(int client) { handleLocal(client, service, state); });
+        if(!local)return 1;
         __block dispatch_source_t http;
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, state);
         dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
@@ -135,7 +141,7 @@ int main(void) {
                 IDHRefreshContainerTransport([service enabledAgentBundles]);
                 if (!http) {
                     int listener = httpListener();
-                    if (listener >= 0) http = serve(listener, ^(int client) { IDHSessionHandleHTTP(client, service, state); });
+                    if (listener >= 0) http = serve(listener, nil, ^(int client) { IDHSessionHandleHTTP(client, service, state); });
                     service.apiStatus = http ? @"listening" : (errno == EADDRINUSE ? @"port_busy" : @"listen_failed");
                 }
             }
