@@ -218,7 +218,9 @@ static IDHLanABRun *gRun;
     BOOL off = [self.config[@"phase"] isEqual:@"A"];
     for (NSDictionary *entry in self.checks) {
         NSDictionary *c = entry[@"components"];
-        if (![c[@"complete"] boolValue] || (off ? ([c[@"loaderHits"] count] || [c[@"agentHits"] count]) : ![c[@"agentHits"] count])) return NO;
+        if (![c[@"complete"] boolValue] || ![c[@"loaderHits"] count] || (off ? [c[@"agentHits"] count] != 0 : ![c[@"agentHits"] count])) return NO;
+        for (NSDictionary *hit in c[@"loaderHits"]) if (![self.config[@"componentUUIDs"][@"loader"] containsObject:hit[@"uuid"]]) return NO;
+        for (NSDictionary *hit in c[@"agentHits"]) if (![self.config[@"componentUUIDs"][@"agent"] containsObject:hit[@"uuid"]]) return NO;
     }
     return YES;
 }
@@ -226,7 +228,7 @@ static IDHLanABRun *gRun;
     self.queue = dispatch_queue_create("org.decrypthub.host.lan-ab", DISPATCH_QUEUE_SERIAL);
     self.snapshots = [NSMutableArray array]; self.checks = [NSMutableArray array];
     self.foregroundEvents = [NSMutableArray array]; self.observers = [NSMutableArray array];
-    self.result = [@{@"schema":@1, @"kind":@"IDH_LAN_AB_HOST", @"config":self.config, @"identity":ABIdentity(),
+    self.result = [@{@"schema":@1, @"kind":@"IDH_LAN_AB_HOST", @"controlModel":@"STATIC_LOADER_DAEMON_SCOPE", @"config":self.config, @"identity":ABIdentity(),
         @"startedUTC":ABUTC(), @"foregroundBefore":@(UIApplication.sharedApplication.applicationState == UIApplicationStateActive),
         @"networkCounterScope":@"This diagnostic only; not an OS-wide/network-stack counter",
         @"explicitURLTasksStarted":@0, @"explicitSocketCallsStarted":@0} mutableCopy];
@@ -382,7 +384,7 @@ static IDHLanABRun *gRun;
 - (void)viewDidLoad {
     [super viewDidLoad]; self.view.backgroundColor = UIColor.systemBackgroundColor;
     UILabel *title = [UILabel new]; title.numberOfLines = 0;
-    title.text = @"LAN A/B (new Host installation only)\n15s passive path window, then optional one LAN GET. No auto-load or automatic network request. Paste complete config; no permission changes.";
+    title.text = @"LAN A/B (A: Loader-only; B: Agent enabled)\n15s passive path window, then optional one LAN GET. Daemon controls Agent; Host never self-loads. No automatic network request or permission changes.";
     self.input = [UITextView new]; self.input.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     self.input.text = @"{\"schema\":1,\"phase\":\"A\",\"token\":\"REPLACE_TOKEN\",\"durationSeconds\":15,\"manifestSHA256\":\"REPLACE_MANIFEST_SHA256\",\"componentUUIDs\":{\"loader\":[],\"agent\":[]}}";
     self.input.layer.borderWidth = 1; self.input.layer.borderColor = UIColor.separatorColor.CGColor;

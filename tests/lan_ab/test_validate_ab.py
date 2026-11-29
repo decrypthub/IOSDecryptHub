@@ -36,7 +36,7 @@ def fixture():
             'lanURL': 'http://192.168.200.1:12345/READ_ONLY_SYNTHETIC'}
         identity = {'bundleID': 'com.taisuii.cryptotesthost', 'executablePath': BASE, 'home': '/SYNTHETIC/container',
                     'pid': pid, 'uid': 501, 'euid': 501, 'processStart': str(pid) + '.000000', 'diagnosticBuild': True}
-        images = [{'path': BASE, 'uuid': MAIN, 'address': '0x100000000'}]
+        images = [{'path': BASE, 'uuid': MAIN, 'address': '0x100000000'}, {'path': '/SYNTHETIC/IOSDecryptHubLoader.dylib', 'uuid': LOADER, 'address': '0x180000000'}]
         if phase == 'B': images.append({'path': '/SYNTHETIC/decrypt_helper.dylib', 'uuid': AGENT, 'address': '0x200000000'})
         snapshots, checks = [], []
         for stage in v.STAGES:
@@ -46,7 +46,7 @@ def fixture():
             checks.append({'stage': stage, 'components': {'complete': True, 'loaderHits': found['loader'], 'agentHits': found['agent']}})
         callback = {'monoNs': 2_000_000_000, 'status': 'unsatisfied', 'reason': 'wifiDenied', 'interfaces': []}
         monitor = {'callbacks': [callback], 'dropped': 0, 'late': 0, 'cancelled': True, 'startMonoNs': 999_000_000}
-        run = {'schema': 1, 'kind': 'IDH_LAN_AB_HOST', 'config': config, 'identity': identity,
+        run = {'schema': 1, 'kind': 'IDH_LAN_AB_HOST', 'controlModel': 'STATIC_LOADER_DAEMON_SCOPE', 'config': config, 'identity': identity,
             'identityAfter': copy.deepcopy(identity), 'foregroundBefore': True, 'foregroundAfter': True,
             'foregroundEvents': [], 'qualified': True, 'exportOK': True, 'startMonoNs': 1_000_000_000,
             'endMonoNs': 16_000_000_000, 'cancellationTimeout': False,
@@ -58,9 +58,9 @@ def fixture():
         runs[phase] = run
         phases[phase] = {'receiptSHA256': H, 'launch': {'backend': 'SPRINGBOARD_ICON', 'coldStartObserved': True,
             'previousPIDExited': True, 'pid': pid, 'processStart': identity['processStart'], 'receiptSHA256': H},
-            'control': {'mechanism': 'per_app_injection_exclusion_verified', 'supportedAndVerified': True,
+            'control': {'mechanism': 'static_loader_daemon_scope_verified', 'supportedAndVerified': True,
                         'noGlobalInjectionChange': True, 'hostSelfLoadDisabled': True, 'receiptSHA256': H,
-                        'noIDHComponentsFromColdStart': phase == 'A', 'agentPresentFromColdStart': phase == 'B'}}
+                        'loaderOnlyNoAgentFromColdStart': phase == 'A', 'agentPresentFromColdStart': phase == 'B'}}
     ledger = {'schema': 1, 'scope': 'NEW_HOST_INSTALLATION_ONLY', 'installations': {stage: copy.deepcopy(installation) for stage in ('beforeA', 'beforeB', 'afterB')},
         'phases': phases, 'noInstallResignReRegisterOrPermissionChangeBetweenAB': True, 'otherAppsAndScopesUnchanged': True,
         'originalBackup': {'appArchiveSHA256': H, 'signedBinarySHA256': H, 'dataManifestSHA256': H, 'restoreOnDisposableCopyVerified': True},
@@ -89,9 +89,9 @@ class ABTests(unittest.TestCase):
             m['callbacks'][0].update(status='satisfied', reason='notAvailable')
         self.assertEqual(v.qualify_pair(*args)['pathPattern'], 'ONLY_B_PERSISTENT_WIFI_DENIED_CORRELATION')
 
-    def test_loader_present_rejects_A_even_if_native_claims_qualified(self):
+    def test_loader_absent_rejects_A_even_if_native_claims_qualified(self):
         def mutate(a, b, l, m, mh, hashes):
-            a['snapshots'][0]['snapshot']['items'].append({'path': '/renamed/something.dylib', 'uuid': LOADER})
+            a['snapshots'][0]['snapshot']['items'] = a['snapshots'][0]['snapshot']['items'][:1]
         self.assert_rejected(mutate, 'OFF REJECTED')
 
     def test_loader_basename_rejects_A_even_if_UUID_unknown(self):
@@ -110,16 +110,16 @@ class ABTests(unittest.TestCase):
         self.assert_rejected(mutate, 'ON REJECTED')
 
     def test_scope_off_not_clean_OFF(self):
-        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='scope_off'), 'full-OFF/ON')
+        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='scope_off'), 'Loader-only/Agent-ON')
 
     def test_pause_not_clean_OFF(self):
-        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='set_pause'), 'full-OFF/ON')
+        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='set_pause'), 'Loader-only/Agent-ON')
 
     def test_objc_call_helper_not_clean_OFF(self):
-        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='objc_call'), 'full-OFF/ON')
+        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='objc_call'), 'Loader-only/Agent-ON')
 
     def test_unhook_not_clean_OFF(self):
-        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='unhook'), 'full-OFF/ON')
+        self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(mechanism='unhook'), 'Loader-only/Agent-ON')
 
     def test_global_disable_changes_other_Apps(self):
         self.assert_rejected(lambda a,b,l,*_: l['phases']['A']['control'].update(noGlobalInjectionChange=False))

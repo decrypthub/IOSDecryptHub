@@ -6,9 +6,13 @@ if [[ "${1:-}" == "--help" ]]; then
   printf '%s\n' 'Usage: build_host.sh ACTUAL_BASELINE_INFO_PLIST FRESH_EXTERNAL_OUTPUT_DIR' 'Output is a staging binary, not a signed/registered deployable App. Parent must decide placement/signing separately after preserving original bundle and data.'
   exit 0
 fi
-[[ $# == 2 ]] || { echo 'Expected baseline Info.plist and fresh output directory' >&2; exit 2; }
+[[ $# == 2 || $# == 3 ]] || { echo 'Expected baseline Info.plist and fresh output directory' >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
-INFO="$1"; OUT="$2"
+INFO="$1"; OUT="$2"; MODE="${3:-diagnostic}"
+[[ "$MODE" == diagnostic || "$MODE" == normal ]] || { echo "Mode must be diagnostic or normal" >&2; exit 2; }
+DIAG=1; [[ "$MODE" == diagnostic ]] || DIAG=0
+ARCH="${IDH_HOST_ARCH:-arm64}"
+[[ "$ARCH" == arm64 || "$ARCH" == arm64e ]] || { echo "Invalid host architecture" >&2; exit 2; }
 [[ -f "$INFO" && ! -e "$OUT" ]] || { echo 'Info missing or output already exists; nothing overwritten' >&2; exit 2; }
 command -v xcrun >/dev/null || { echo 'SKIP: iPhoneOS SDK/xcrun unavailable; native build NOT RUN' >&2; exit 77; }
 command -v python3 >/dev/null || { echo 'python3 required' >&2; exit 2; }
@@ -24,7 +28,7 @@ SDK="$(xcrun --sdk iphoneos --show-sdk-path)"; CC="$(xcrun --find clang)"
 mkdir "$OUT"
 cp "$INFO" "$OUT/Info.plist"
 set -x
-"$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 -fobjc-arc -fblocks -ObjC -O1 -DIDH_AB_DIAGNOSTICS=1 \
+"$CC" -arch "$ARCH" -isysroot "$SDK" -miphoneos-version-min=15.0 -fobjc-arc -fblocks -ObjC -O1 -DIDH_AB_DIAGNOSTICS="$DIAG" \
   -framework UIKit -framework Foundation -framework Security -framework AdSupport -framework WebKit -framework Network \
   "$HERE/../../sim_uitest/main.m" "$HERE/IDHLanABProbe.m" -o "$OUT/CryptoTestHost"
 set +x

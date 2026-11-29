@@ -18,7 +18,7 @@ ROLES = ("loader", "agent")
 STAGES = ("beforePassive", "afterPassive", "afterRequest")
 IDENTITY_KEYS = ("bundleID", "executablePath", "home", "uid", "euid", "pid", "processStart")
 INSTALL_KEYS = ("deviceIdentitySHA256", "appBundlePath", "executablePath", "realExecutablePath", "binarySHA256", "mainLCUUID", "codeDirectoryIdentifier", "applicationIdentifier", "teamIdentifier", "entitlementsSHA256", "infoPlistSHA256", "launchServicesRegistrationSHA256", "dataContainerPath", "networkEnvironmentID", "networkSettingsSHA256")
-EXCLUSIONS = {"per_app_injection_exclusion_verified", "new_architecture_per_app_agent_control_no_global_loader"}
+EXCLUSIONS = {"static_loader_daemon_scope_verified"}
 
 
 def sha(data):
@@ -114,7 +114,7 @@ def run_errors(run, phase, manifest, manifest_sha, install):
     e += [label + v for v in config_errors(c)]
     if c.get("phase") != phase or c.get("manifestSHA256") != manifest_sha or c.get("componentUUIDs") != manifest.get("componentUUIDs"):
         e.append(label + "phase/manifest mismatch")
-    if run.get("schema") != 1 or run.get("kind") != "IDH_LAN_AB_HOST":
+    if run.get("schema") != 1 or run.get("kind") != "IDH_LAN_AB_HOST" or run.get("controlModel") != "STATIC_LOADER_DAEMON_SCOPE":
         e.append(label + "wrong receipt kind")
     if run.get("qualified") is not True or run.get("exportOK") is not True:
         e.append(label + "native receipt unqualified/export incomplete")
@@ -164,9 +164,13 @@ def run_errors(run, phase, manifest, manifest_sha, install):
         if (reported.get("complete") != s.get("complete") or reported.get("loaderHits") != observed["loader"]
                 or reported.get("agentHits") != observed["agent"]):
             e.append(label + "native component check disagrees with raw images")
-        if phase == "A" and (observed["loader"] or observed["agent"]):
-            e.append(label + "OFF REJECTED: Loader/Agent present (scope off/pause is not full OFF)")
-        if phase == "B" and not observed["agent"]:
+        if phase == "A" and (not observed["loader"] or observed["agent"]):
+            e.append(label + "OFF REJECTED: phase A requires known Loader present and no Agent")
+        if any(v["uuid"] not in manifest["componentUUIDs"]["loader"] for v in observed["loader"]):
+            e.append(label + "OFF REJECTED: unknown Loader UUID")
+        if any(v["uuid"] not in manifest["componentUUIDs"]["agent"] for v in observed["agent"]):
+            e.append(label + "ON REJECTED: unknown Agent UUID")
+        if phase == "B" and (not observed["loader"] or not observed["agent"]):
             e.append(label + "ON REJECTED: no known Agent UUID present")
     request = run.get("request", {})
     if (not valid_lan_url(c.get("lanURL")) or request.get("state") != "COMPLETED" or request.get("method") != "GET"
@@ -217,9 +221,9 @@ def _qualify_pair(a, b, ledger, manifest, manifest_sha, receipt_hashes):
         if (control.get("mechanism") not in EXCLUSIONS or control.get("supportedAndVerified") is not True
                 or control.get("noGlobalInjectionChange") is not True or control.get("hostSelfLoadDisabled") is not True
                 or not SHA.fullmatch(str(control.get("receiptSHA256", "")))):
-            e.append(phase + ": real per-App full-OFF/ON control proof required, not scope/pause/unhook/objc_call")
-        if phase == "A" and control.get("noIDHComponentsFromColdStart") is not True:
-            e.append("A: absence from cold start not externally established")
+            e.append(phase + ": verified daemon scope Loader-only/Agent-ON control proof required, not pause/unhook/objc_call")
+        if phase == "A" and control.get("loaderOnlyNoAgentFromColdStart") is not True:
+            e.append("A: Loader-only/no-Agent from cold start not externally established")
         if phase == "B" and control.get("agentPresentFromColdStart") is not True:
             e.append("B: late attach is not a cold-start ON control")
         e += run_errors(run, phase, manifest, manifest_sha, base)

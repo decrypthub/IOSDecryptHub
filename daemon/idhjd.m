@@ -153,9 +153,6 @@ int main(void) {
         // RootHide Manager's home is mobile inside the installed bootstrap.
         NSString *scope = idh_scope_preferences_path();
         if(!scope.length)return 1;
-        NSDictionary *projection = idh_scope_filter_reconcile();
-        if (![projection[@"ok"] boolValue])
-            NSLog(@"idhjd: injection projection unavailable (history/control remain available): %@",projection);
         IDHSessionService *service = [[IDHSessionService alloc] initWithManagerExecutable:@(canonical)
                                                                       scopePreferences:scope];
         if (!service) return 1;

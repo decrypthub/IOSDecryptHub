@@ -702,8 +702,6 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     if ([action isEqualToString:@"set_mode"]) {
         NSNumber *enabled = integerValue(message[@"enabled"], 1);
         if (!enabled) return failure(@"invalid_mode");
-        NSDictionary *projection = idh_scope_filter_reconcile();
-        if (![projection[@"ok"] boolValue]) return projection;
         if (enabled.boolValue) {
             if (![[NSData data] writeToFile:IDHSessionModePath options:NSDataWritingAtomic error:NULL])
                 return failure(@"storage_error");

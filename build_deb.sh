@@ -145,7 +145,7 @@ compile_session_daemon() {
         -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" -DDH_VERSION_STR=\"${VERSION}\" -DIDH_MIN_SUPPORTED_IOS=\"${MIN_IOS}\" -framework Foundation -framework Security -lsqlite3 \
         "$SCRIPT_DIR/daemon/idhjd.m" "$SCRIPT_DIR/daemon/idh_session_store.m" \
         "$SCRIPT_DIR/daemon/idh_session_service.m" "$SCRIPT_DIR/daemon/idh_session_http.m" \
-        "$SCRIPT_DIR/daemon/idh_device_apps.m" "$SCRIPT_DIR/daemon/idh_scope_filter.m" "$SCRIPT_DIR/daemon/idh_device_api.m" \
+        "$SCRIPT_DIR/daemon/idh_device_apps.m" "$SCRIPT_DIR/daemon/idh_device_api.m" \
         "$SCRIPT_DIR/daemon/idh_app_settings.m" "$SCRIPT_DIR/src/core/dh_capture_schema.m" "$SCRIPT_DIR/src/core/dh_app_settings_schema.m" \
         "$SCRIPT_DIR/src/session/idh_session_ipc.m" "$SCRIPT_DIR/src/session/idh_mach_transport.c" -o "$OUT"
 }
@@ -558,9 +558,9 @@ POSTRM
 import plistlib,sys
 with open(sys.argv[1], 'rb') as f: loader = plistlib.load(f)
 with open(sys.argv[2], 'rb') as f: daemon = plistlib.load(f)
-assert loader == {'Filter': {'Bundles': ['::IDH_DISABLED_NO_SCOPED_APP::']}}, 'package must start with an explicit no-target filter; daemon projects the saved scope'
+assert loader == {'Filter': {'Bundles': ['com.apple.UIKit']}}, 'static lightweight Loader registration required; daemon authorizes the full Agent'
 assert daemon.get('MachServices') == {'cy:com.decrypthub.idhjd.ipc.v4': True}, 'authenticated Mach endpoint missing or mismatched'
-print('PASS scoped Loader default and authenticated Mach service package contract')
+print('PASS static lightweight Loader and authenticated Mach service package contract')
 PY_FILTER_CONTRACT
 
     grep -q '<string>com.iosdecrypthub.updated</string>' \

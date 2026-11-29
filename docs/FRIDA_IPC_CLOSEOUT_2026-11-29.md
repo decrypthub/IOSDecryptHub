@@ -1,3 +1,9 @@
+# 2026-11-30 用户确认：静态轻量 Loader + daemon 动态授权（当前候选）
+
+未选中的 App 允许加载轻量 Loader，但不得加载完整 Agent 或启用采集。包中的 UIKit Filter 只在安装时写入；daemon 不再投影或改写 TweakInject。只有 daemon 管理的现有配置是范围真源，Loader 经认证 Mach 请求获准后才异步在主队列 dlopen 完整 Agent。关闭现有进程不等于热卸载，冷启动以当前范围判定。保留身份、scope/mode、构建协议、进程代际及新任务入队/交付检查。删除本轮引入的动态 Filter 投影及无用构建输入，不添加权限或旧协议兼容。USB、ADH、公开发布不动。
+
+以下为变更前历史阶段记录，不代表当前方案或最终验收。原字节及失败证据另有保留；最终结果见同一 revision4 验证账本。
+
 # 当前候选：无路径认证 IPC 与可排除 Loader（2026-11-29）
 
 以下为 2026-11-29 23:17 的阶段记录；后续结果以同一 revision4 的 VERIFICATION 补充为准。这是原 revision4 的增量候选，不是公开 Release。HTTPBodyStream/WebSocket 原修复继续保留；不涉及 USB 或 ADH。

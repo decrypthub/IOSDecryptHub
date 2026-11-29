@@ -250,9 +250,9 @@ static NSDictionary *dh_selfcheck(void) {
     return out;
 }
 
-static NSString *gPluginLoad = @"pending";
+static NSString *gPluginLoad = @"daemon-controlled";
 #if !IDH_AB_DIAGNOSTICS
-static void dh_ensure_plugin(void);
+// No independent self-load entry.
 #endif
 static void dh_write_status(void) {
     @autoreleasepool {
@@ -299,7 +299,7 @@ static void dh_write_status(void) {
 #if !IDH_AB_DIAGNOSTICS
 __attribute__((constructor))
 static void dh_status_boot_probe(void) {
-    dh_ensure_plugin();
+    // No constructor-side self-loading; use the installed Loader.
     dh_write_status();
 }
 #endif
@@ -1060,42 +1060,12 @@ static NSString *chk_device_info(void) {
 }
 @end
 
-#if !IDH_AB_DIAGNOSTICS
-static void dh_ensure_plugin(void) {
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "decrypt_helper")) {
-            gPluginLoad = @"already";
-            return;
-        }
-    }
-    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithObjects:
-        @"/var/jb/usr/lib/IOSDecryptHub/decrypt_helper.dylib",
-        @"/usr/lib/IOSDecryptHub/decrypt_helper.dylib", nil];
-    NSString *dir = [[NSBundle mainBundle] executablePath].stringByDeletingLastPathComponent;
-    for (int i = 0; i < 8 && dir.length > 1; i++) {
-        [paths addObject:[dir stringByAppendingPathComponent:@"usr/lib/IOSDecryptHub/decrypt_helper.dylib"]];
-        dir = dir.stringByDeletingLastPathComponent;
-    }
-    NSMutableString *last = [NSMutableString string];
-    for (NSString *path in paths) {
-        if (dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL)) {
-            gPluginLoad = @"ok";
-            return;
-        }
-        const char *err = dlerror();
-        [last appendFormat:@"%s | %@", err ?: "?", path];
-    }
-    gPluginLoad = last.length ? last : @"not-found";
-}
 
-#endif
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
 #if !IDH_AB_DIAGNOSTICS
-        dh_ensure_plugin();
+        // Agent loading is exclusively controlled by the installed Loader + daemon scope.
 #endif
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

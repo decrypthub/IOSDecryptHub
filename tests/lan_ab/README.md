@@ -1,3 +1,11 @@
+# 2026-11-30 当前方案一：Loader-only / Agent-ON
+
+用户已明确允许未选 App 只加载轻量 Loader。当前 A 必须在三个原始 dyld/UUID 快照中有已知 Loader 且无任何 IDH Agent；B 必须有已知 Loader 和 Agent。controlModel=STATIC_LOADER_DAEMON_SCOPE，scope 由认证 daemon 决策，Host 不主动加载。此 A 绝不叫“完全无 IDH”。外部 ledger 的机制是 static_loader_daemon_scope_verified，A 的证明字段是 loaderOnlyNoAgentFromColdStart。必须用同一新签名安装、正常桌面图标冷启动、相同 LAN 输入；不得在 A/B 之间重签/重装/改网络权限。历史 pure-OFF receipts 不按本模型重解释。
+
+build_host.sh INFO FRESH_OUTPUT [diagnostic|normal] 可只构建独立诊断 UI 或正常测试 UI；两者均无自行加载 Agent。默认 arm64，IDH_HOST_ARCH 可显式为 arm64e。仍不签名、不安装、不改权限；实际 signed entitlements 与旧 App 等价后才部署。
+
+以下是此前严格 full-OFF 方案的历史设计与限制（不代表当前模型）；仍保留备份、数据保护、原始快照和外部事实不能伪造的要求。
+
 # 新 Host 同安装 A/B 诊断补丁（隔离提案，尚未 iPhoneOS 编译/安装）
 
 ## 边界与实现结果
