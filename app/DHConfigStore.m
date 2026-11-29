@@ -43,91 +43,14 @@ static NSString *_Nullable dh_existing_engine_dir(void) {
     return nil;
 }
 
-static NSString *_Nullable dh_config_path(void) {
-    // 以引擎目录为准：插件装上后目录一定在，名单文件可能还没建。
-    // 旧逻辑要求 plist 已存在，且相对路径少了 usr/lib/，roothide 上 /var/jb
-    // 又不存在，于是写到 <jbroot>/IOSDecryptHub/config/（父目录不存在）并失败。
-    NSString *dir = dh_existing_engine_dir();
-    if (dir) {
-        return [dir stringByAppendingPathComponent:@"config/enabledBundles.plist"];
-    }
-    NSMutableArray<NSString *> *paths = [NSMutableArray array];
-    NSString *root = DHBootstrapRoot();
-    if (root) {
-        [paths addObject:[root stringByAppendingPathComponent:DH_CONFIG_REL]];
-    }
-    [paths addObject:@"/var/jb/usr/lib/IOSDecryptHub/config/enabledBundles.plist"];
-    return paths.firstObject;
-}
 
-// roothide: 绝对 /var/mobile 会被容器重定向；NSHomeDirectory() 才是 App 与
-// daemon 共享的真实 /var/mobile。loader prefs 也必须走这个路径，否则 daemon
-// 读不到 App 写入的 updaterRequest。
-static NSString *dh_loader_prefs_path(void) {
-    return [NSHomeDirectory() stringByAppendingPathComponent:
-        @"Library/Preferences/com.iosdecrypthub.loader.plist"];
-}
 
-static NSSet<NSString *> *_Nullable dh_bundles_from_dict(NSDictionary *domain) {
-    id value = domain[DH_KEY_BUNDLES];
-    if ([value isKindOfClass:[NSArray class]]) return [NSSet setWithArray:value];
-    return nil;
-}
 
-NSSet<NSString *> *DHReadEnabledBundles(void) {
-    @try {
-        NSSet *fromHome = dh_bundles_from_dict(
-            [NSDictionary dictionaryWithContentsOfFile:dh_loader_prefs_path()]);
-        if (fromHome) return fromHome;
 
-        NSSet *fromPrefs = dh_bundles_from_dict(
-            [NSDictionary dictionaryWithContentsOfFile:DH_LOADER_PREFS]);
-        if (fromPrefs) return fromPrefs;
 
-        CFPreferencesAppSynchronize((__bridge CFStringRef)DH_DOMAIN_LOADER);
-        CFPropertyListRef raw = CFPreferencesCopyAppValue(
-            (__bridge CFStringRef)DH_KEY_BUNDLES,
-            (__bridge CFStringRef)DH_DOMAIN_LOADER);
-        id value = CFBridgingRelease(raw);
-        if ([value isKindOfClass:[NSArray class]]) return [NSSet setWithArray:value];
 
-        NSSet *fromJb = dh_bundles_from_dict(
-            [NSDictionary dictionaryWithContentsOfFile:dh_config_path()]);
-        if (fromJb) return fromJb;
-    } @catch (__unused NSException *e) {
-    }
-    return [NSSet set];
-}
 
-static void dh_sync_cfprefs(NSArray<NSString *> *values) {
-    CFPreferencesSetValue((__bridge CFStringRef)DH_KEY_BUNDLES,
-        (__bridge CFPropertyListRef)values,
-        (__bridge CFStringRef)DH_DOMAIN_LOADER,
-        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSynchronize((__bridge CFStringRef)DH_DOMAIN_LOADER,
-        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-}
-
-static BOOL dh_try_write_jb_config(NSData *data) {
-    NSString *path = dh_config_path();
-    if (path.length == 0 || !data) return NO;
-    NSString *dir = [path stringByDeletingLastPathComponent];
-    NSError *error = nil;
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-        withIntermediateDirectories:YES
-                         attributes:@{ NSFilePosixPermissions: @0777 }
-                              error:&error];
-    if (![data writeToFile:path options:NSDataWritingAtomic error:&error]) return NO;
-    [[NSFileManager defaultManager] setAttributes:@{
-        NSFilePosixPermissions: @0666,
-        NSFileProtectionKey: NSFileProtectionNone,
-    } ofItemAtPath:path error:nil];
-    return YES;
-}
-
-// 更新请求多路投递。roothide 下 App 的绝对 /var/mobile 会被容器重定向，
-// 必须用 NSHomeDirectory() 拼接才能落到 daemon 能读到的真实路径；同时把请求
-// 挂到 loader prefs 的 updaterRequest 键，借用 daemon 已监听的通道触发。
+// 更新请求仅写独立的request通道；不读改写注入范围的单真源。
 static BOOL dh_write_request_dict(NSDictionary *req) {
     BOOL ok = NO;
     NSString *home = NSHomeDirectory();
@@ -154,70 +77,10 @@ static BOOL dh_write_request_dict(NSDictionary *req) {
         } @catch (__unused NSException *e) {
         }
     }
-    @try {
-        NSString *loaderPath = dh_loader_prefs_path();
-        NSMutableDictionary *prefs =
-            [[NSDictionary dictionaryWithContentsOfFile:loaderPath] mutableCopy]
-                ?: [NSMutableDictionary dictionary];
-        prefs[@"updaterRequest"] = req;
-        if ([prefs writeToFile:loaderPath atomically:YES]) {
-            ok = YES;
-            [[NSFileManager defaultManager] setAttributes:@{
-                NSFilePosixPermissions: @0644,
-                NSFileProtectionKey: NSFileProtectionNone,
-            } ofItemAtPath:loaderPath error:nil];
-        }
-    } @catch (__unused NSException *e) {
-    }
     return ok;
 }
 
-static void dh_request_set_enabled(NSArray<NSString *> *values) {
-    NSDictionary *req = @{
-        @"action": DH_REQ_SET_ENABLED,
-        DH_KEY_BUNDLES: values ?: @[],
-        @"time": @([[NSDate date] timeIntervalSince1970]),
-    };
-    (void)dh_write_request_dict(req);
-}
 
-BOOL DHWriteEnabledBundles(NSSet<NSString *> *bundleIDs, NSError **outError) {
-    NSArray *values = [[bundleIDs allObjects] sortedArrayUsingSelector:@selector(compare:)];
-    NSString *loaderPath = dh_loader_prefs_path();
-    // 保留 updaterRequest 等其它键，避免开关 App 时把待处理的更新请求清掉。
-    NSMutableDictionary *plist =
-        [[NSDictionary dictionaryWithContentsOfFile:loaderPath] mutableCopy]
-            ?: [NSMutableDictionary dictionary];
-    plist[DH_KEY_BUNDLES] = values;
-    @try {
-        NSError *error = nil;
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist
-            format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
-        if (!data) {
-            if (outError) *outError = error;
-            return NO;
-        }
-        // prefs 是管理器自己的权威副本；沙盒目标读不到它，还要再写 jb 配置。
-        if (![data writeToFile:loaderPath options:NSDataWritingAtomic error:&error]) {
-            if (outError) *outError = error;
-            return NO;
-        }
-        [[NSFileManager defaultManager] setAttributes:@{
-            NSFilePosixPermissions: @0644,
-            NSFileProtectionKey: NSFileProtectionNone,
-        } ofItemAtPath:loaderPath error:nil];
-        dh_sync_cfprefs(values);
-        (void)dh_try_write_jb_config(data);
-        dh_request_set_enabled(values);
-        return YES;
-    } @catch (NSException *e) {
-        if (outError) {
-            *outError = [NSError errorWithDomain:@"DHManager" code:-12 userInfo:
-                @{NSLocalizedDescriptionKey: e.reason ?: @"写入异常"}];
-        }
-        return NO;
-    }
-}
 
 NSDictionary *DHReadEngineMeta(void) {
     NSString *dir = dh_existing_engine_dir();

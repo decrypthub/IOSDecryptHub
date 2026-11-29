@@ -12,7 +12,7 @@ NSDictionary *idh_apps_list(void);
 NSString *idh_scope_preferences_path(void);
 NSArray<NSString *> *idh_scope_read(void);
 
-// {add:[],remove:[]} 合并写入：prefs plist(保留 updaterRequest 等键) + jb config 双写。
+// {add:[],remove:[]} 仅写当前领域prefs单真源，保留其它键；不导入/同步旧镜像。
 // com.apple.* 拒写（loader 本就跳过）。返回 @{@"ok", @"scope"} 或 @{@"ok":@NO,@"error"}
 NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove);
 

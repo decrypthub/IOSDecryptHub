@@ -116,7 +116,15 @@ def reconcile(receipt: dict, events: list[dict], server: list[dict]) -> dict:
         check(key + ":real_outcome", len(found) == 1 and payload(found[0])["requestBody"].get("outcome") == outcome, captures=len(found))
 
     ws = receipt.get("websocket", {})
-    ws_events = [x for x in events if x.get("algorithm") == "WS" and token_of(payload(x).get("source", {}).get("url", "")) == token and payload(x).get("source", {}).get("taskIdentifier") == ws.get("taskIdentifier")]
+    owned_ws = [x for x in events if x.get("algorithm") == "WS" and token_of(payload(x).get("source", {}).get("url", "")) == token]
+    message_ids = [payload(x).get("messageId") for x in owned_ws]
+    ids_valid = bool(message_ids) and all(type(value) is int and value > 0 for value in message_ids)
+    ids_valid = ids_valid and len(message_ids) == len(set(message_ids))
+    check("ws_unique_positive_message_ids", ids_valid, messages=len(message_ids))
+    # Device queries may return descending seq while host fixtures append in
+    # completion order. The producer's unique messageId is the explicit order;
+    # do not zip an unspecified response-array order to the request sequence.
+    ws_events = sorted([x for x in owned_ws if payload(x).get("source", {}).get("taskIdentifier") == ws.get("taskIdentifier")], key=lambda x: payload(x)["messageId"]) if ids_valid else []
     expected = [("text", "IDH_OWNED_WS_中文".encode()), ("binary", bytes([0, 1, 255]) + b"IDH"), ("text", b""), ("binary", b""), ("binary", bytes(range(256)) * 128)]
     server_messages = [x for x in owned_server if x.get("kind") == "ws-message" and urlsplit(x.get("path", "")).path == "/ws"]
     check("ws_actual_server_messages", len(server_messages) == 5 and all(x.get("messageType") == kind and x.get("length") == len(data) and x.get("sha256") == digest(data) for x, (kind, data) in zip(server_messages, expected)), messages=len(server_messages))

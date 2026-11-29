@@ -15,18 +15,14 @@
 //   请求: DH_REQUEST_PATH
 //         (mobile 可写，daemon 读；launchd 用 WatchPaths 监听它；内容不可信，
 //          daemon 只取有限 action；check 查询规范 APT 源，安装交给包管理器)
-//         action: check / restart / stop / set-enabled / none
+//         action: check / restart / stop / none
 //         兼容接收旧 install / rollback，但明确拒绝并提示使用包管理器
 //         bundle:  可选，restart / stop 要操作的 App（bundle id）
 //                  restart = 结束进程并尽量重新打开；stop = 只结束进程
-//         enabledBundles: set-enabled 时的完整名单（字符串数组；内容不可信，daemon 只收 NSString）
+// 注入范围由idhjd领域服务管理，updater request不承载名单。
 
-#define DH_DOMAIN_LOADER  @"com.iosdecrypthub.loader"
 #define DH_KEY_BUNDLES    @"enabledBundles"
 
-// 相对 bootstrap 根目录。旧值少了 usr/lib/，App 会写到 <jbroot>/IOSDecryptHub/...，
-// 开关表现为「写入启用名单失败」。
-#define DH_CONFIG_REL     @"usr/lib/IOSDecryptHub/config/enabledBundles.plist"
 #define DH_ENGINE_NAME    @"decrypt_helper.dylib"
 #define DH_VERSION_FILE   @"version.plist"
 #define DH_STATE_FILE     @"state.plist"
@@ -50,5 +46,4 @@
 #define DH_REQ_ROLLBACK   @"rollback"
 #define DH_REQ_RESTART    @"restart"
 #define DH_REQ_STOP       @"stop"
-#define DH_REQ_SET_ENABLED @"set-enabled"
 #define DH_REQ_NONE       @"none"

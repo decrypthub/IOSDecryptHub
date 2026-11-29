@@ -8,21 +8,6 @@ DIR=$(dirname "$0")
 JBROOT=$(cd "$DIR/../../.." 2>/dev/null && pwd)
 DAEMON="$DIR/IOSDecryptHubUpdated"
 
-# 沙盒目标读不到 /var/mobile/.../loader.plist；jb 这份才是注入门。
-# rootHide 上签过名的 daemon 写 /usr/lib 是 EPERM，这里用 /bin/sh 拷。
-sync_enabled() {
-    PREFS="/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
-    CFGDIR="$DIR/config"
-    CFG="$CFGDIR/enabledBundles.plist"
-    mkdir -p "$CFGDIR" 2>/dev/null || true
-    if [ -f "$PREFS" ]; then
-        cp "$PREFS" "$CFG" 2>/dev/null || true
-        chmod 0666 "$CFG" 2>/dev/null || true
-        chmod 0777 "$CFGDIR" 2>/dev/null || true
-        chown mobile:mobile "$CFGDIR" "$CFG" 2>/dev/null || true
-    fi
-}
-
 sync_request() {
     REQ_REAL="/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist"
     for REQ_SRC in \
@@ -54,10 +39,8 @@ sync_state() {
     chmod 0644 "$DST" 2>/dev/null || true
 }
 
-sync_enabled
 sync_request
 
 # 整包由 dpkg 管理；不执行旧 staging 引擎覆盖或交换备份。
 "$DAEMON"
 sync_state
-sync_enabled

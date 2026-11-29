@@ -276,8 +276,6 @@ CTRL
     cp "$ENGINE_DYLIB" "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/decrypt_helper.dylib"
     cp "$SWIFT_FIXTURE_OUT" "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/IDHSwiftFixtures.dylib"
     cp "$CONTROL_FIXTURE_DIR/IDHControlFixtures.dylib" "$CONTROL_FIXTURE_DIR/IDHControlNativeFixtures.dylib" "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/"
-    cp "$SCRIPT_DIR/enabledBundles.default.plist" \
-        "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/enabledBundles.default.plist"
     cp "$DAEMON_OUT" "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/$DAEMON_BIN"
     cp "$SCRIPT_DIR/daemon/updated.sh" "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/updated.sh"
     cp "$SESSION_OUT" "$SCRIPT_DIR/daemon/sessiond.sh" "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/"
@@ -330,41 +328,15 @@ VP
 #!/bin/sh
 set -e
 CONFIG_DIR="${PREFIX}/usr/lib/IOSDecryptHub/config"
-CONFIG_PATH="\$CONFIG_DIR/enabledBundles.plist"
-DEFAULT_PATH="${PREFIX}/usr/lib/IOSDecryptHub/enabledBundles.default.plist"
-LEGACY_PATH="/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
+# Scope belongs to idhjd's current preferences path. Never synchronize, import,
+# chmod or delete any existing scope/old preferences during package installation.
+# This directory is retained only for the independent updater request channel.
 mkdir -p "\$CONFIG_DIR"
-LOADER_PREFS="/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
-# 沙盒目标读 jb 这份。默认以 prefs(管理器 UI 写的) 为准; 但如果 jb 侧配置比 prefs 新,
-# 说明有人直接改了 jb 文件(运维/脚本), 就反向同步回 prefs —— 否则手动加的 App 会被静默还原。
-if [ -f "\$LOADER_PREFS" ]; then
-    if [ -f "\$CONFIG_PATH" ] && [ "\$CONFIG_PATH" -nt "\$LOADER_PREFS" ]; then
-        cp "\$CONFIG_PATH" "\$LOADER_PREFS"
-    else
-        cp "\$LOADER_PREFS" "\$CONFIG_PATH"
-    fi
-elif [ ! -f "\$CONFIG_PATH" ]; then
-    if [ -f "\$LEGACY_PATH" ]; then
-        cp "\$LEGACY_PATH" "\$CONFIG_PATH"
-    else
-        cp "\$DEFAULT_PATH" "\$CONFIG_PATH"
-    fi
-fi
-chown mobile:mobile "\$CONFIG_DIR" "\$CONFIG_PATH" 2>/dev/null || true
+chown mobile:mobile "\$CONFIG_DIR" 2>/dev/null || true
 chmod 0777 "\$CONFIG_DIR"
-chmod 0666 "\$CONFIG_PATH"
 mkdir -p /var/mobile/Library/Caches/com.iosdecrypthub
 chown mobile:mobile /var/mobile/Library/Caches/com.iosdecrypthub 2>/dev/null || true
 chmod 0777 /var/mobile/Library/Caches/com.iosdecrypthub
-# 设备上还没有 prefs 时，从 jb 拷一份给管理器当初始名单。
-if [ ! -f "\$LOADER_PREFS" ] && [ -f "\$CONFIG_PATH" ]; then
-    cp "\$CONFIG_PATH" "\$LOADER_PREFS"
-fi
-if [ -f "\$LOADER_PREFS" ]; then
-    chown mobile:mobile "\$LOADER_PREFS" 2>/dev/null || true
-    chmod 0644 "\$LOADER_PREFS"
-fi
-rm -f /var/mobile/Library/Preferences/com.iosdecrypthub.enabledBundles.plist
 ENGINE_DIR="${PREFIX}/usr/lib/IOSDecryptHub"
 # 引擎与 updater 由 root 专属管理（daemon 写，App 只读）
 chown root:wheel "\$ENGINE_DIR" "\$ENGINE_DIR"/decrypt_helper.dylib* "\$ENGINE_DIR"/$DAEMON_BIN "\$ENGINE_DIR"/version.plist 2>/dev/null || true
@@ -412,7 +384,6 @@ printf '%s\n' \
     '</array>' \
     '<key>WatchPaths</key><array>' \
     '<string>/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist</string>' \
-    '<string>/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist</string>' \
     '<string>/var/mobile/Library/Caches/com.iosdecrypthub/updater.request.plist</string>' \
     "<string>${PREFIX}/usr/lib/IOSDecryptHub/config/updater.request.plist</string>" \
     '</array>' \
@@ -518,11 +489,6 @@ POSTRM
             *"./var/jb/"*) error "roothide 包不得包含固定 /var/jb 前缀" ;;
         esac
     fi
-
-    case "$PACKAGE_CONTENTS" in
-        *"/usr/lib/IOSDecryptHub/enabledBundles.default.plist"*) ;;
-        *) error "$VARIANT 缺少内置门控配置模板" ;;
-    esac
 
     case "$PACKAGE_CONTENTS" in
         *"/usr/lib/IOSDecryptHub/decrypt_helper.dylib"*) ;;
