@@ -16,7 +16,6 @@
 
 #import "idh_session_store.h"
 #import "idh_device_apps.h"
-#import "idh_container_transport.h"
 #import "idh_app_settings.h"
 #import "../src/core/dh_capture_schema.h"
 #import "../src/core/dh_app_settings_schema.h"
@@ -695,7 +694,6 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
             if (unlink(IDHSessionModePath.fileSystemRepresentation) && errno != ENOENT) return failure(@"storage_error");
             [_agents removeAllObjects];
         }
-        IDHRefreshContainerTransport([self enabledAgentBundles]);
         return @{@"ok": @YES};
     }
     if ([action isEqualToString:@"read"])

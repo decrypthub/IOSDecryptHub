@@ -2,7 +2,6 @@
 // idhjd 是注入范围唯一写者；Manager/CLI/Loader通过同一领域服务读取和变更。
 
 #import "idh_device_apps.h"
-#import "idh_container_transport.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <dlfcn.h>
@@ -153,7 +152,6 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
     prefs[DH_KEY_BUNDLES] = scope;
     if (![prefs writeToFile:idh_scope_preferences_path() atomically:YES])
         return @{@"ok": @NO, @"error": @"prefs_write_failed"};
-    IDHRefreshContainerTransport(IDHSessionModeEnabled()?scope:@[]);
     return @{@"ok": @YES, @"scope": scope};
 }
 
