@@ -342,6 +342,9 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSDictionary *identity = [self processIdentity:arguments];
     if (![identity[@"ok"] boolValue]) return identity;
     NSString *generation = identity[@"processGeneration"];
+    // Scope controls new work, not the lifetime of an already resident image.
+    if (!IDHSessionModeEnabled() || !scopeContains(_scopePath, identity[@"bundleId"]))
+        return failure(@"scope_or_mode_disabled");
     // Keep the original ordinary-operation serialization, but reserve a
     // separate bounded lane for wait_events so a long poll cannot freeze reads.
     if (_forwards.count >= 64) return failure(@"busy");
@@ -365,6 +368,18 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 }
 
 - (NSDictionary *)pendingCallForGeneration:(NSString *)generation {
+    NSString *bundle = _presence[generation][@"bundleId"];
+    if (!bundle || !IDHSessionModeEnabled() || !scopeContains(_scopePath, bundle)) {
+        // Recheck at delivery too: an admitted but not delivered call can race
+        // scope revocation. Do not pretend an already executing call was undone.
+        for (IDHForward *call in _forwards.allValues) {
+            if (![call.generation isEqual:generation] || call.delivered || call.result) continue;
+            call.delivered = YES;
+            call.result = IDHCapabilityError(@"scope_or_mode_disabled", nil);
+            dispatch_semaphore_signal(call.semaphore);
+        }
+        return nil;
+    }
     for (IDHForward *call in _forwards.allValues) {
         if (![call.generation isEqual:generation] || call.delivered) continue;
         call.delivered = YES;
