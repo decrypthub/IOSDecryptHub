@@ -4,6 +4,9 @@ import argparse,subprocess,sys,tempfile
 parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parent.parent);args=parser.parse_args();root=args.root.resolve()
 if sys.platform!='darwin':print('SKIP: scope runtime fixture requires macOS Foundation');raise SystemExit(77)
 source=(root/'daemon/idh_device_apps.m').read_text('utf8')
+assert 'IDHRefreshContainerTransport' not in source and 'idh_scope_filter' not in source
+import plistlib
+assert plistlib.loads((root/'Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.UIKit']}}
 def function(needle):
  start=source.index(needle);brace=source.index('{',start);depth=0;quoted=False;escaped=False
  for i in range(brace,len(source)):
@@ -23,12 +26,12 @@ fixture=r'''
 #import <Foundation/Foundation.h>
 #import "ROOT/src/dh_shared.h"
 static NSString *currentPath,*mirrorPath;
-static NSArray *published;
+
 NSString *idh_scope_preferences_path(void){return currentPath;}
-NSString *idh_config_path(void){return mirrorPath;}
-NSArray *idh_config_candidates(void){return @[mirrorPath];}
-BOOL IDHSessionModeEnabled(void){return YES;}
-void IDHRefreshContainerTransport(NSArray *scope){published=scope;}
+
+
+
+
 READ
 VALID
 APPLY
@@ -50,8 +53,8 @@ int main(int argc,const char *argv[]){@autoreleasepool{
  check([good[@"ok"] boolValue]&&[result[@"enabledBundles"] isEqual:@[@"org.owned.current",@"org.owned.add"]]&&[result[@"ownedOtherKey"] isEqual:@"KEEP"],"explicit_mutation_updates_only_current_scope_preserves_other_keys");
  check([mirror isEqual:[NSData dataWithContentsOfFile:mirrorPath]],"explicit_mutation_never_rewrites_old_mirror");
  check(!good[@"configMirror"],"no_dead_mirror_success_field");
- check([published isEqual:result[@"enabledBundles"]],"current_scope_is_only_published_domain_state");
- printf("SUMMARY scope_single_truth pass=%u fail=%u seams=current_path,mirror_path,transport_publish\n",passed,failed);return failed?1:0;
+ check([idh_scope_read() isEqual:result[@"enabledBundles"]],"current_scope_reply_equals_authoritative_preferences");
+ printf("SUMMARY scope_single_truth pass=%u fail=%u seams=current_path,mirror_sentinel_only; no retired transport publisher\n",passed,failed);return failed?1:0;
 }}
 '''.replace('ROOT',str(root)).replace('READ',function('NSArray *idh_scope_read(')).replace('VALID',function('static BOOL idh_valid_bundle(')).replace('APPLY',function('NSDictionary *idh_scope_apply('))
 with tempfile.TemporaryDirectory(prefix='idh-scope-truth-') as work:

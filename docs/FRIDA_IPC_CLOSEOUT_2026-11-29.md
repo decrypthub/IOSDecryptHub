@@ -2,6 +2,14 @@
 
 未选中的 App 允许加载轻量 Loader，但不得加载完整 Agent 或启用采集。包中的 UIKit Filter 只在安装时写入；daemon 不再投影或改写 TweakInject。只有 daemon 管理的现有配置是范围真源，Loader 经认证 Mach 请求获准后才异步在主队列 dlopen 完整 Agent。关闭现有进程不等于热卸载，冷启动以当前范围判定。保留身份、scope/mode、构建协议、进程代际及新任务入队/交付检查。删除本轮引入的动态 Filter 投影及无用构建输入，不添加权限或旧协议兼容。USB、ADH、公开发布不动。
 
+## 方案一阶段观测（static1，同一新诊断 Host）
+
+RootHide 普通 UID501/UUID 容器：新 PID 自动接入、自有43B文件完全一致并捕获，MD5正确，错 generation 与 scope OFF 拒绝，原两个 fixture 文件恢复，7项检查通过。两平台完整包均已安装，三份既有配置在安装前后逐SHA一致。
+
+192：同一签名二进制、Info、权利集合、安装与网络权限，正常桌面图标分别冷启动。A 三阶段原始快照均已知Loader存在、Agent不存在；B Loader和Agent存在；两个15秒monitor满足，A/B App GET均200/error0，独立Mac服务收到两条对应token请求。此为Loader-only/Agent-ON，不称完全无IDH，亦不单独归因历史wifiDenied的具体系统策略。此次B未复现原先启动卡顿。最终同版整包回归/回滚结果仍以外部revision4字面账本为准。
+
+CLI非法null ID已从实际转发请求修为-32600且零设备调用；隔离恢复旧模块重现失败，再应用通过，CLI全套544通过。scope主机fixture的旧transport_publish断言已退休并按实际单真源行为修正；8项实际Foundation方法检查通过，不计作真机证据。
+
 以下为变更前历史阶段记录，不代表当前方案或最终验收。原字节及失败证据另有保留；最终结果见同一 revision4 验证账本。
 
 # 当前候选：无路径认证 IPC 与可排除 Loader（2026-11-29）
