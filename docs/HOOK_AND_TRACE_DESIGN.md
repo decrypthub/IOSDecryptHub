@@ -1,5 +1,14 @@
 # Hook、事件与 Trace 技术设计
 
+**2026-11-29 现状校注**：下文仍是设计目标，但多处未按本文落地或已被实现超出，阅读时按此校准：
+
+- **统一 HookRegistry 未按本文落地**：内置加解密/文件/网络等采集族由 fishhook constructor 直装（`src/core/main.m` 的 `dh_install_all_hooks`），不经 `dh_thunk` 注册表；thunk 表只管运行时动态安装的 hook。§5.1 的「所有内置 Hook 均登记到同一注册表」未实现。
+- **Inline 后端实为自扩 Dobby**：§5.2 首选验证的 ElleKit 适配器未采用（ElleKit 只作注入 loader——deb 的 `Depends: ellekit`，不做 hook 后端）；实际后端是自扩 API 的 Dobby（`vendor/dobby`），QBDI 用于指令 Trace。这是经显式验证后的选型结果，不是静默换机制。
+- **hits 之外的设计计数未实现**：§5.1 的 filtered/sampledOut/budgetRejected/emitted/ringDropped/transportDropped 在代码中无对应实现。
+- **事件环按条数分类桶而非 4 MiB 字节上限**：§7.3 的「每进程 4 MiB 字节上限」未落地；实际是 `log_store` 按条数分类桶（默认每类 2000 条，`kDefaultMaxPerCategory`）。
+- **fishhook 族命中线程无单条复制预算**：内置采集族命中线程全量复制输入（如 `hook_symmetric.m` 直接 `dataWithBytes:length:` 全量拷贝），无 §7.3 的单条内存窗口预算；限制只在落盘侧（单段 blob 64 KiB 截断）与 thunk 捕获上限（`DH_THUNK_CAPTURE_MAX 8192`）。§7.3「所有预算在复制之前生效」对内置族不成立。
+- **GCD/Swift/控制流 trace 已超出本文三层设计**：GCD/NSOperation/Swift Task/Timer/private dispatch 入口与 native 控制流 trace 已在专项文档实现并双机验收（见 [FLOW_STATE_AND_GCD.md](FLOW_STATE_AND_GCD.md)、[NATIVE_CONTROL_TRACE.md](NATIVE_CONTROL_TRACE.md)、[PRIVATE_DISPATCH_ENTRY.md](PRIVATE_DISPATCH_ENTRY.md)、[LIVE_CONTEXT_TRACE.md](LIVE_CONTEXT_TRACE.md)），实际能力边界以各专项文档与 PROGRESS.md 为准，不以本文 §6 表格为准。
+
 2026-11-16 实施校注：现有 `src/` 研发线 1.28.36 已在 rootless / RootHide 完成 Inline/PAC、真实调用现场 QBDI 和同步 native 栈展开验证。当前实现和限制见 [PROGRESS.md](PROGRESS.md)、[真实现场协议](LIVE_CONTEXT_TRACE.md) 与 [1.28.35 后端快照](ROOTHIDE_NATIVE_BACKENDS.md)；下文仍是新版架构设计，ElleKit 适配器及全部统一注册表规划不因此视为完成。
 
 2026-10-25。状态：技术设计，尚未实现。产品与运行拓扑以 [PRODUCT_ARCHITECTURE.md](./PRODUCT_ARCHITECTURE.md) 为准：daemon 位于手机，PC 可选。

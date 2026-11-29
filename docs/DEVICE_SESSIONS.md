@@ -50,7 +50,15 @@ RootHide 上 `/private/var/db/idhjd-v1` 在根 shell 里是另一个视图：实
 | `POST /api/apps/clear` | 真正删除该 App 在设备上的事件记录 |
 | `POST /api/mcp` | 同一能力的 MCP 入口 |
 
+上表之外还有三条边角路由（2026-11-29 校注）：
+
+- `GET /` 与 `GET /index.html`：设备面板外壳（编译进二进制的 Web 资源）。
+- `GET /api/sessions`：**兼容 shim**——把 `app_stats` 按 App 汇总伪造成旧「sessions」列表返回（`sessionId` 就是 bundleId），服务仍认得 `list_sessions` 这个内部名。单场会话协议（`read_session_events`、按场淘汰）已退役，不要按 shim 的返回形状恢复旧设计；Manager 应用行的「会话」页仍走旧协议，是已知坏状态，不能当作可用入口。
+- `GET/POST /api/session-settings`：三项限额的读写（带 revision 冲突协议），但限额无消费方、不生效，见「事件存储」一节。
+
 MCP 工具包括 `list_installed_apps`、`read_app_events`、`clear_app_events`、`get_injection_scope`、`set_injection_scope`、`relaunch_app` 和 `get_process_identity`。`read_app_events` 不传游标时读最新一页；`after` 用于增量轮询，`before` 用于向历史翻页，`limit` 最大 500。电脑端对会改变设备状态的工具必须保留显式确认门。
+
+**未知工具转发（2026-11-29 校注）**：`tools/call` 遇到不在上面清单里的工具名时不会报错，而是经 `forwardTool` 转发进进程内 Agent——调用方必须在 arguments 里带 `bundleId`（多进程同包名时还要 `processGeneration`）选择目标进程，超时 15 秒。这意味着经 `idhjd` 实际可用的 MCP 工具大于 `tools/list` 清单：进程内 Agent 的全部分析/Hook/文件工具（见 `MCP_INTEGRATION.md`）都能借这条路到达，只是不经 `tools/list` 暴露。转发失败（无在线进程、多进程未指定、Agent 超时）如实返回错误。
 
 进程工具代理的路径形状是 `/api/apps/<bundle>/tools/<工具路径>`；其中 `<工具路径>` 对应进程内 `/api/<工具路径>`。当前只放行原版文件、符号和 Dump：`files`、`files/preview`、`files/download`、`symbols`、`symbols/images`、`dump/images`、`dump/status`、`dump/download`、`dump/image`，以及 `POST dump`。代理按 bundle 选择唯一在线进程；多进程同包名时明确失败，不用第一个进程猜测。二进制下载经代理流式转发，不把 IPA 或文件整体读入 `idhjd` 内存。
 
@@ -59,6 +67,8 @@ MCP 工具包括 `list_installed_apps`、`read_app_events`、`clear_app_events`�
 事件不再按一次性 session 淘汰。`idhjd` 在 SQLite 中按 `bundle_id` 写入 `app_events`，并维护 `app_stats` 汇总；同一 App 跨重启和跨进程代保持连续时间线。事件摘要可携带算法、操作、详情、输入输出长度和前缀字节；没有原始字节时不能补造。
 
 按 App 清理是真实删除，不是「清空显示」。需要删除前应让用户确认范围。设备端存储配额按 App 裁剪最旧记录，裁剪丢失和读取分页是两件事。
+
+**2026-11-29 校注——配额的实际形态**：裁剪硬编码为每 App 最多 20000 条（`idh_session_service.m` 的 `maxStoredEventsPerApp`），超出裁最旧。`/api/session-settings` 的三项限额（`maxRecords` / `maxBytes` / `recordSeconds`）虽已持久化且带 revision 冲突协议，但**没有任何消费方**——写入成功不代表生效，实际裁剪不受它控制。不要把 session-settings 的返回成功当作限额已应用。
 
 ## 注入范围与重启
 

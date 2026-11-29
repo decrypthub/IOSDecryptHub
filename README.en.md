@@ -10,9 +10,9 @@ The Manager enables or disables injection per app and shows both saved policy an
 
 The injected dylib remains an internal build artifact. Users do not download, compile, select or update it separately. Package managers such as Sileo / Zebra perform complete-package updates.
 
-**Source and released packages have different versions.** Main contains 1.28.28 development code, including Inline Hook, QBDI Trace and runtime-operation work; see [Progress](./docs/PROGRESS.md) for validation and limitations. This repository consolidation does not publish a new 1.28.x package. The persistent analysis service, Manager redesign and scope architecture remain roadmap items.
+**Source and released packages have different versions.** Main tracks post-1.28.52 development code, including Inline Hook, QBDI Trace, control-flow tracing and the resident `idhjd` device service; see [Progress](./docs/PROGRESS.md) for validation and limitations. The SwiftUI Manager redesign and the versioned scope architecture remain roadmap items.
 
-The existing [v1.27.6 complete packages](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v1.27.6) have moved here with identical bytes. The website and APT source remain [ios.decrypthub.com](https://ios.decrypthub.com/), with the same package ID and signing trust. Older releases remain available. Submit jailbreak issues to [this repository](https://github.com/decrypthub/IOSDecryptHub/issues).
+The current release is [v1.28.52](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v1.28.52) with complete rootless / RootHide packages, verified on both jailbreak environments and distributed through the signed APT source [ios.decrypthub.com](https://ios.decrypthub.com/) (package ID `com.iosdecrypthub`; rootless is `iphoneos-arm64`, RootHide is `iphoneos-arm64e`). The historical [v1.27.6 complete packages](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v1.27.6) moved here with identical bytes, and older releases remain available. Submit jailbreak issues to [this repository](https://github.com/decrypthub/IOSDecryptHub/issues).
 
 For a fresh macOS checkout, prepare the iOS analysis libraries before building complete packages (Xcode and network access are required):
 

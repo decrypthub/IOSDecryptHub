@@ -10,7 +10,7 @@
 
 [v1.28.52 完整包](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v1.28.52) 提供 Rootless 与 RootHide 两种架构。添加 [签名 APT 源](https://ios.decrypthub.com/) 并在 Sileo 或 Zebra 安装 IOSDecryptHub。Manager、Loader、daemon、Agent 与资源随整包更新。
 
-在 Manager 为应用开启注入后，启动或手动重启应用。应用行的「会话」页可启用设备会话，查看应用退出后保留的摘要。配对后的 PC 可使用 [idh-cli 0.8.0](https://pypi.org/project/ios-decrypt-hub/0.8.0/) 查询记录。见[设备会话说明](./docs/DEVICE_SESSIONS.md)。
+在 Manager 为应用开启注入后，启动或手动重启应用。在「设备」页打开「会话模式」后，命中摘要按 App 连续归档，应用退出后记录保留。设备服务默认只绑回环、无配对流程；PC 经 USB 转发或在「设备」页打开「局域网连接」后，可使用 [idh-cli 0.8.0](https://pypi.org/project/ios-decrypt-hub/0.8.0/) 查询记录。见[设备会话说明](./docs/DEVICE_SESSIONS.md)。注意：应用行菜单的「会话」页仍走已退役的旧 session 协议，是已知坏状态，请以上述路径为准。
 
 源码和问题反馈：[本仓 Issues](https://github.com/decrypthub/IOSDecryptHub/issues)。巨魔设备请使用 [巨魔版下载与说明](https://github.com/decrypthub/IOSDecryptHubTrollStore)。
 
@@ -30,13 +30,13 @@ make deb           # 一次构建 rootless 和 RootHide 完整包
 
 Dobby/QBDI 的静态库属于本机构建产物，不纳入 Git。源码签出后须先构建这两个依赖；CI 同样先准备依赖再执行原有更新策略和整包验证，不把缺库当作引擎编译回归。arm64e 支持范围与限制见各自 `vendor/` 说明。
 
-无需单独编译或从巨魔项目复制 dylib。v1.27.6 已通过 Mac 回归和双环境整包编译、包内容与签名检查；尚未在手机上验收安装、升级或包管理器跳转。详见 [当前进度](./docs/PROGRESS.md)；此前正式基线的核验记录见 [基线核验报告](./docs/BASELINE_AUDIT_2026-10-26.md)。
+无需单独编译或从巨魔项目复制 dylib。v1.27.6 当时已通过 Mac 回归和双环境整包编译、包内容与签名检查（该版本未在手机上验收）；其后 1.28.50 / 1.28.52 已在 rootless / RootHide 双机完成真机验收并正式发布、经 APT 源分发。详见 [当前进度](./docs/PROGRESS.md)；此前正式基线的核验记录见 [基线核验报告](./docs/BASELINE_AUDIT_2026-10-26.md)。
 
 ## 设计与实施
 
 - [产品架构、整包与实施顺序](./docs/PRODUCT_ARCHITECTURE.md)
 - [手机 Manager 页面与交互](./docs/MANAGER_UI.md)
-- [设备会话与只读 MCP](./docs/DEVICE_SESSIONS.md)
+- [设备会话与 MCP](./docs/DEVICE_SESSIONS.md)
 - [Hook / ABI / 事件 / Trace 技术设计](./docs/HOOK_AND_TRACE_DESIGN.md)
 - [项目当前进度](./docs/PROGRESS.md)
 - [开发边界](./AGENTS.md)

@@ -2,7 +2,17 @@
 
 > 2026-11-16 仓库归属更新：越狱版正式主仓为 `decrypthub/IOSDecryptHub`，承接原 IOSDecryptHubJB 全部开发历史；巨魔版为 `decrypthub/IOSDecryptHubTrollStore`。下文带日期的旧仓归属、`legacy-public` 与“旧公开仓不覆盖”描述保留为迁移历史，不再代表当前开发入口。产品边界与验收要求不变，详见 [仓库整合说明](./REPOSITORY_CONSOLIDATION_2026-11-16.md)。
 
-日期：2026-10-25。状态：架构与产品交付设计，尚未实现新版守护程序 / Manager / 整包构建。
+> **2026-11-29 现状校注**：下文 §1–§9 的产品边界、scope 设计、SwiftUI Manager 与 J0–J5 阶段仍是设计目标，但以下现状与设计不一致，阅读时按此校准（设计目标不变，现状如此）：
+>
+> - **scope 未按 §4 落地**：现实是 `enabledBundles` 裸字符串数组 plist，无 `schemaVersion / revision / globalEnabled / families` 字段；写者有三方（Manager 直写 prefs `app/DHConfigStore.m`、idhjd 的 `idh_scope_apply`、v1 updater 的 `dh_do_set_enabled`），原子写存在但无 revision/冲突协议。`session-settings` 的三项限额（maxRecords/maxBytes/recordSeconds）已持久化带 revision 但**无消费方**——实际裁剪按硬编码每 App 20000 条裁最旧。
+> - **双 daemon 并存**：同一 deb 同时含 v1 一次性 updater（`com.iosdecrypthub.updated.plist`，`RunAtLoad=false`，承担 12h 更新检查、jb config 镜像与 Manager 的 restart/stop/set-enabled 请求通道）和常驻 `idhjd`（`com.iosdecrypthub.sessions.plist`，RunAtLoad/KeepAlive，HTTP 8088 回环 + unix socket，设备会话/应用目录/事件 SQLite/REST/MCP/tools 代理）。
+> - **APT 源已上线**：源确定为 `https://ios.decrypthub.com`，包 ID `com.iosdecrypthub`（硬编码于 `src/dh_package_update.h`）；索引生成与发布链路不在本仓，`repo/` 只存签名公钥。
+> - **Manager 现为 2-tab UIKit**：底栏只有「设备 / 应用」两个 tab，不是 §5 设计的 SwiftUI 三 tab；设置从应用页齿轮 push；应用详情/逐应用能力配置未实现；历史版本页数据源是 GitHub Releases API 而非 APT。
+> - **引擎采集族未迁入统一注册表**：内置采集族由 fishhook constructor 直装（`src/core/main.m`），不进 `dh_thunk` 注册表（该表只管动态 hook）；Inline 后端实际是自扩 API 的 Dobby，首选的 ElleKit 未采用（ElleKit 只作注入 loader）。
+> - **协议 manifest 未落地**：`idhjd` 自报 service version 硬编码 `"1"`、MCP serverInfo version `"1"`，与包版本无关联；§6 的「一处版本真相生成协议 manifest」未实现。
+> - **测试 fixture 随 deb 分发**：Swift / control 测试 fixture 目前打进正式 deb 的 `/usr/lib/IOSDecryptHub`（`build_deb.sh`）。
+
+日期：2026-10-25。状态：架构与产品交付设计；常驻服务 idhjd、整包构建与 APT 源已部分落地（见上方校注与 §10），SwiftUI Manager、版本化 scope 与统一 HookRegistry 仍未实现。
 
 ## 1. 最终产品边界
 
@@ -116,7 +126,7 @@ rootless / RootHide 使用各自工具链、包架构和路径解析；不能只
 
 APT 发布要求：
 
-1. 使用本产品唯一规范源地址（正式域名尚未配置，不臆造、不复用其它产品源）。
+1. 使用本产品唯一规范源地址。**现状（2026-11-29）**：源已确定为 `https://ios.decrypthub.com`，包 ID `com.iosdecrypthub`（沿用旧源兼容，硬编码于 `src/dh_package_update.h`），1.28.50 起正式包已经该源分发；索引生成与发布链路不在本仓，`repo/` 只存签名公钥，`scripts/publish_release.sh` 是单 dylib 遗产发布器而非整包发布闭环。
 2. 生成 deb、`Packages` / `Packages.gz`、`Release` 与校验信息；签名按正式源和客户端支持配置。
 3. 先上传并校验 deb，再发布引用它们的索引，保留旧包和明确的回退版本。
 4. Manager 可检查并展示包管理器候选更新，引导打开 Sileo / Zebra 完成交易；不从宿主 App 下载/覆盖 dylib，不让 daemon 私下并发执行另一套升级器。
@@ -135,7 +145,7 @@ Web / MCP 对外保持设备 `8088` 与 `/api/mcp` 的产品习惯，stdio 网�
 
 ## 8. 工程结构与迁移
 
-目标目录与已有组件的迁移方向（现有 `app/` 为正式 UIKit Manager，现有 `daemon/` 为一次性 updater；未实现部分不建立空壳冒充交付）：
+目标目录与已有组件的迁移方向（现有 `app/` 为正式 UIKit Manager；现有 `daemon/` 同时含一次性 updater 与常驻 `idhjd`，二者同包并存——updater 负责 12h 更新检查、jb config 镜像和 Manager 的 restart/stop/set-enabled 请求通道，`idhjd` 负责设备会话、应用目录、事件存储与 HTTP/MCP，分工见 [DEVICE_SESSIONS.md](./DEVICE_SESSIONS.md)；未实现部分不建立空壳冒充交付）：
 
 ```text
 manager/       手机 SwiftUI App
@@ -169,7 +179,16 @@ J0/J1 优先解决“安装整包、打开应用开关就能采集”的手机�
 
 ## 10. 当前事实
 
+**2026-11-29 现状**（详细验收证据见 [PROGRESS.md](./PROGRESS.md)）：
+
+- 正式包已发布并经 APT 分发：1.28.50（2026-11-18）与 1.28.52（2026-11-20）先后发布，`https://ios.decrypthub.com` 源已上线 rootless / RootHide 两种架构，沿用原包 ID、公钥与历史包。APT 索引生成与发布链路在仓外维护。
+- 常驻 `idhjd` 已落地并双机验收：设备会话、按 App 连续归档（SQLite `app_events` / `app_stats`）、注入范围管理、进程工具代理与 relaunch 已于 2026-11-25 前后在 rootless / RootHide 双端真机验收；事件存储、分页与传输信任口径见 [DEVICE_SESSIONS.md](./DEVICE_SESSIONS.md)。「新常驻 daemon 尚未实现」的旧表述不再成立。
+- 但 §1–§9 的多项目标仍未落地：scope 仍是裸 `enabledBundles` 数组（无 schemaVersion/revision/冲突协议，三方写者并存）；Manager 仍是 2-tab UIKit（设备/应用），非 SwiftUI 三 tab，应用详情与逐应用能力配置未实现；内置采集族未迁入统一 HookRegistry；协议 manifest 未落地（idhjd 自报 version 硬编码 `"1"`）；v1 一次性 updater 与 `idhjd` 双 daemon 同包并存，未合并为单一服务中心。
+- Inline Hook、QBDI 指令 Trace、GCD/NSOperation/Swift Task/Timer 关联与 native 控制流跟踪已在 `src/` 研发线实现并经双机验收（1.28.36–1.28.50 各版本，见 PROGRESS.md 与各专项文档），这部分超出本文 J3–J5 的原始分期设想；hits 之外的统一计数（ringDropped/budgetRejected 等）与预算体系仍未按 §7 设计落地。
+- 双 daemon 分工的现实：updater 承担 12h 更新检查、jb config 镜像和 Manager 的 restart/stop/set-enabled 请求通道；`idhjd` 承担设备会话与数据中心。Manager 的部分请求仍走 updater 通道而非 `idhjd`。
+
+**历史句（2026-10-25/26 基线校正时点，保留作迁移证据，不代表当前状态）**：
+
 - 已建立独立项目并校正到正式 a94a396 的完整 v1 基线，恢复 app/、daemon/、Loader 与 make deb；已核对 Android 的 Manager / scope / daemon 结构。
-- 已在 Mac 经 SSH 验证完整 make deb，rootless / RootHide 包内组件、架构、依赖与布局检查通过；测试包未发布、未安装手机。
-- 本工作树尚未完成新常驻 daemon、Manager 改造、scope IPC、整包迁移与 Inline / Trace；现有公开 v1 已有管理器、一次性 updater、整包与源说明，必须区分新旧状态。本次未安装手机、未发布 deb、未部署源。
-- 已知旧公开 README 声明源 `https://ios.decrypthub.com`、包 ID `com.iosdecrypthub`。新包需先核对线上索引、签名与存量安装再设计接管；本轮未改变旧源或更新服务。
+- 已在 Mac 经 SSH 验证完整 make deb，rootless / RootHide 包内组件、架构、依赖与布局检查通过（当时测试包未发布、未安装手机；此后 1.28.50/1.28.52 已发布并双机验收）。
+- 当时已知旧公开 README 声明源 `https://ios.decrypthub.com`、包 ID `com.iosdecrypthub`；该源此后已由本产品接管并上线，不再是「未接管」状态。

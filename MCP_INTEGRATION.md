@@ -8,14 +8,17 @@
 
 ## 传输与协议
 
-- **传输**：MCP Streamable HTTP，端点 `POST /api/mcp`，复用现有 8088 HTTP 服务（不额外占端口）。
+- **传输**：MCP Streamable HTTP，端点 `POST /api/mcp`，由注入进程内的 HTTP 服务承载（不额外占端口）。
+- **端口（2026-11-29 校注）**：本文成文时进程内服务固定 8088；现按变体区分——rootless / RootHide 越狱包（`DH_DEVICE_SESSIONS`）的 8088 已让给设备服务 `idhjd`，进程内服务从 **8089 向 8108** 扫端口；dev / 巨魔变体仍从 8088 开始。实际端口以进程内 `/api/stats` 的 `port` 或 `idhjd` 心跳登记为准。
+- **绑定（2026-11-29 校注）**：越狱包默认只绑 `127.0.0.1`；`idhjd` 状态目录里建 `listen-remote` 标记并重启目标 App 后才监听局域网。PC 侧可用 `ssh -L 8089:127.0.0.1:8089 root@<设备>` 转发。巨魔版没有守护进程，端口就是产品入口，仍监听局域网。详见 [设备会话说明](docs/DEVICE_SESSIONS.md)。
+- **经 idhjd 转发（2026-11-29 校注）**：`idhjd`（8088，默认也只绑回环）自己的 MCP 只列 7 个设备工具，但 `tools/call` 遇到未知工具名会经 `forwardTool` 转发进进程内 Agent——arguments 里带 `bundleId`（多进程同包名时加 `processGeneration`）即可经 8088 调用本文全部进程内工具，只是它们不出现在 `idhjd` 的 `tools/list` 里。
 - **协议**：JSON-RPC 2.0，支持 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`。
 - **内容协商**：`Accept: text/event-stream` 时以单帧 SSE 返回，否则 `application/json`。
 - **会话**：`initialize` 应答下发 `Mcp-Session-Id` 头，客户端后续请求回带。
 - **协议版本**：支持 `2024-11-05` / `2025-03-26` / `2025-06-18`，`initialize` 回显客户端请求的版本（不支持则回 `2024-11-05`）。
 - `GET /api/mcp` 不提供服务端主动推流，按规范返回 `405 Allow: POST`。
 
-> ⚠️ 与本项目其它端点一致：MCP 服务**无认证**，仅供可信网络调试。
+> ⚠️ 与本项目其它端点一致：MCP 服务**无认证**，仅供可信网络调试。越狱包默认的回环绑定是主要防线；建 `listen-remote` 标记等同显式把未鉴权接口放给同网段。
 
 ## 工具
 
@@ -85,9 +88,11 @@
 
 ## 调用示例
 
+下文 `<host>:<port>` 指**进程内服务**的实际地址：dev / 巨魔变体通常是 `<设备IP>:8088`；rootless / RootHide 越狱包是 8089..8108 中实际扫到的端口，且默认只绑回环——PC 上一般先 `ssh -L 8089:127.0.0.1:8089 root@<设备>` 转发后用 `127.0.0.1:8089`，或建 `listen-remote` 标记后用设备 IP。直接打 `idhjd` 的 8088 拿到的是设备级工具清单（见上文「经 idhjd 转发」）。
+
 初始化握手：
 ```bash
-curl -X POST http://<ip>:8088/api/mcp -H "Content-Type: application/json" \
+curl -X POST http://<host>:<port>/api/mcp -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize",
        "params":{"protocolVersion":"2025-06-18","capabilities":{},
                  "clientInfo":{"name":"my-client","version":"1"}}}'
@@ -95,13 +100,13 @@ curl -X POST http://<ip>:8088/api/mcp -H "Content-Type: application/json" \
 
 发现工具：
 ```bash
-curl -X POST http://<ip>:8088/api/mcp -H "Content-Type: application/json" \
+curl -X POST http://<host>:<port>/api/mcp -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
 
 反汇编字节：
 ```bash
-curl -X POST http://<ip>:8088/api/mcp -H "Content-Type: application/json" \
+curl -X POST http://<host>:<port>/api/mcp -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call",
        "params":{"name":"disassemble",
                  "arguments":{"bytes":"fd7bbfa9 fd030091 c0035fd6","arch":"arm64"}}}'
@@ -119,7 +124,7 @@ curl -X POST http://<ip>:8088/api/mcp -H "Content-Type: application/json" \
 
 分析进程内某函数（先用 `get_macho_info` 拿 `load_address`，再喂给 `analyze_function`）：
 ```bash
-curl -X POST http://<ip>:8088/api/mcp -H "Content-Type: application/json" \
+curl -X POST http://<host>:<port>/api/mcp -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call",
        "params":{"name":"analyze_function",
                  "arguments":{"address":"0x1029ac000","size":64,"arch":"arm64"}}}'
