@@ -21,6 +21,7 @@ int rebind_symbols(struct rebinding r[],size_t n){(void)r;(void)n;return 0;}
 void dh_dlsym_register_rebindings(const struct rebinding *r,size_t n){(void)r;(void)n;}
 void dh_health_hook_fail(int board,const char *name){fprintf(stderr,"hook_fail %d %s\n",board,name);}
 void dh_diag_append(int board,const char *level,const char *message){(void)board;(void)level;(void)message;}
+#include "network_no_inline_fixture.inc"
 static NSString *hex(NSData *data){NSMutableString *s=[NSMutableString new];for(NSUInteger i=0;i<data.length;i++)[s appendFormat:@"%02x",((uint8_t*)data.bytes)[i]];return s;}
 int main(int argc,const char **argv){@autoreleasepool{
     if(argc!=3){fprintf(stderr,"usage: network_capture_lan_runtime_test HTTP_BASE_URL OUTPUT_JSON\n");return 64;}

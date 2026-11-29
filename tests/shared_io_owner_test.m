@@ -8,6 +8,7 @@
 #include "../src/hooks/behavior/hook_file.m"
 #undef DH_BOARD
 #include "../src/hooks/behavior/hook_network.m"
+#include "network_no_inline_fixture.inc"
 #define IDH_V23_NO_AUTOINSTALL 1
 #include "v23_owned_fixture.m"
 

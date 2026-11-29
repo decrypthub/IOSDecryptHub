@@ -4,6 +4,7 @@
 #include "../src/hooks/behavior/hook_file.m"
 #undef DH_BOARD
 #include "../src/hooks/behavior/hook_network.m"
+#include "network_no_inline_fixture.inc"
 #define IDH_V23_NO_AUTOINSTALL 1
 #define IDHV23_OPEN hooked_open
 #define IDHV23_WRITE hooked_write

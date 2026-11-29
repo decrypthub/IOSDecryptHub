@@ -2,6 +2,13 @@
 // pre-open, pre-read, seek, schedule, change a delegate, or reconstruct its bytes.
 #include "dh_network_stream_state.h"
 #import <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include "dh_thunk.h"
+
+#define DH_NET_STREAM_PUBLIC_ENTRY_ADAPTERS 1
+static int g_dh_net_cf_read_entry = -4, g_dh_net_cf_buffer_entry = -4;
+static char g_dh_net_cf_read_reason[192] = "not installed";
+static char g_dh_net_cf_buffer_reason[192] = "not installed";
 
 #define DH_NET_STREAM_PREVIEW_MAX (16 * 1024)
 #define DH_NET_STREAM_ATTEMPTS_MAX 4
@@ -243,7 +250,11 @@ static NSDictionary *dh_net_stream_snapshot(DHNetStreamBody *body, NSData **pref
             @"nilStreamRequests": @(body.nilStreamRequests),
             @"attemptsDropped": @(body.totalAttempts > rows.count ? body.totalAttempts - rows.count : 0), @"selectedAttempt": @(latestKnown ? last.number : 0),
             @"prefixLimitPerAttempt": @(DH_NET_STREAM_PREVIEW_MAX), @"attempts": rows,
-            @"coverage": @"NSInputStream.read:maxLength: / imported CFReadStreamRead and CFReadStreamGetBuffer; unobserved private readers are not empty bodies"};
+            @"cfReadEntryInline": @(g_dh_net_cf_read_entry >= 0), @"cfReadEntryAdapter": @(g_dh_net_cf_read_entry),
+            @"cfReadEntryError": @(g_dh_net_cf_read_reason),
+            @"cfGetBufferEntryInline": @(g_dh_net_cf_buffer_entry >= 0), @"cfGetBufferEntryAdapter": @(g_dh_net_cf_buffer_entry),
+            @"cfGetBufferEntryError": @(g_dh_net_cf_buffer_reason),
+            @"coverage": @"NSInputStream.read:maxLength:; public CFReadStreamRead/GetBuffer entry when entryInline=true, otherwise imported slots only; unobserved readers are not empty bodies"};
     }
 }
 static void dh_net_stream_finish(DHNetStreamBody *body, NSError *error) {
@@ -255,6 +266,10 @@ static void dh_net_stream_finish(DHNetStreamBody *body, NSError *error) {
 }
 static CFIndex (*orig_dh_CFReadStreamRead)(CFReadStreamRef, UInt8 *, CFIndex);
 static const UInt8 *(*orig_dh_CFReadStreamGetBuffer)(CFReadStreamRef, CFIndex, CFIndex *);
+// Only the typed registry may publish these trampolines. Import-slot rebinding
+// and dlsym redirection must never overwrite them with the patched public entry.
+static CFIndex (*orig_dh_CFReadStreamReadEntry)(CFReadStreamRef, UInt8 *, CFIndex);
+static const UInt8 *(*orig_dh_CFReadStreamGetBufferEntry)(CFReadStreamRef, CFIndex, CFIndex *);
 static Boolean (*orig_dh_CFReadStreamOpen)(CFReadStreamRef);
 static void (*orig_dh_CFReadStreamClose)(CFReadStreamRef);
 static Boolean hooked_dh_CFReadStreamOpen(CFReadStreamRef stream) {
@@ -275,27 +290,36 @@ static void hooked_dh_CFReadStreamClose(CFReadStreamRef stream) {
     if (!nested) @try { dh_net_stream_observed_close((__bridge id)stream); } @catch (__unused NSException *e) {}
     errno = saved;
 }
-static CFIndex hooked_dh_CFReadStreamRead(CFReadStreamRef stream, UInt8 *buffer, CFIndex maximum) {
-    if (!orig_dh_CFReadStreamRead) { errno = ENOSYS; return -1; }
+static CFIndex dh_net_forward_CFReadStreamRead(CFReadStreamRef stream, UInt8 *buffer, CFIndex maximum,
+    CFIndex (*original)(CFReadStreamRef, UInt8 *, CFIndex)) {
+    if (!original) { errno = ENOSYS; return -1; }
     int incoming = errno;
     BOOL tracked = objc_getAssociatedObject((__bridge id)stream, kDHNetStreamReader) != nil;
     errno = incoming;
-    if (!tracked) return orig_dh_CFReadStreamRead(stream, buffer, maximum);
+    if (!tracked) return original(stream, buffer, maximum);
     CFIndex result; unsigned nested = g_dh_stream_read_depth++;
-    @try { result = orig_dh_CFReadStreamRead(stream, buffer, maximum); }
+    @try { result = original(stream, buffer, maximum); }
     @finally { --g_dh_stream_read_depth; }
     int saved = errno;
     if (!nested && maximum >= 0) @try { dh_net_stream_observed_read((__bridge id)stream, buffer, result, (NSUInteger)maximum); } @catch (__unused NSException *e) {}
     errno = saved; return result;
 }
-static const UInt8 *hooked_dh_CFReadStreamGetBuffer(CFReadStreamRef stream, CFIndex maximum, CFIndex *count) {
-    if (!orig_dh_CFReadStreamGetBuffer) { errno = ENOSYS; return NULL; }
+static CFIndex hooked_dh_CFReadStreamRead(CFReadStreamRef stream, UInt8 *buffer, CFIndex maximum) {
+    return dh_net_forward_CFReadStreamRead(stream, buffer, maximum, orig_dh_CFReadStreamRead);
+}
+static CFIndex entry_dh_CFReadStreamRead(CFReadStreamRef stream, UInt8 *buffer, CFIndex maximum) {
+    return dh_net_forward_CFReadStreamRead(stream, buffer, maximum,
+        __atomic_load_n(&orig_dh_CFReadStreamReadEntry, __ATOMIC_ACQUIRE));
+}
+static const UInt8 *dh_net_forward_CFReadStreamGetBuffer(CFReadStreamRef stream, CFIndex maximum, CFIndex *count,
+    const UInt8 *(*original)(CFReadStreamRef, CFIndex, CFIndex *)) {
+    if (!original) { errno = ENOSYS; return NULL; }
     int incoming = errno;
     BOOL tracked = objc_getAssociatedObject((__bridge id)stream, kDHNetStreamReader) != nil;
     errno = incoming;
-    if (!tracked) return orig_dh_CFReadStreamGetBuffer(stream, maximum, count);
+    if (!tracked) return original(stream, maximum, count);
     const UInt8 *result; unsigned nested = g_dh_stream_read_depth++;
-    @try { result = orig_dh_CFReadStreamGetBuffer(stream, maximum, count); }
+    @try { result = original(stream, maximum, count); }
     @finally { --g_dh_stream_read_depth; }
     int saved = errno;
     // CF documents returned bytes as consumed. Only observe this ORIGINAL call's
@@ -306,19 +330,54 @@ static const UInt8 *hooked_dh_CFReadStreamGetBuffer(CFReadStreamRef stream, CFIn
     } @catch (__unused NSException *e) {}
     errno = saved; return result;
 }
+static const UInt8 *hooked_dh_CFReadStreamGetBuffer(CFReadStreamRef stream, CFIndex maximum, CFIndex *count) {
+    return dh_net_forward_CFReadStreamGetBuffer(stream, maximum, count, orig_dh_CFReadStreamGetBuffer);
+}
+static const UInt8 *entry_dh_CFReadStreamGetBuffer(CFReadStreamRef stream, CFIndex maximum, CFIndex *count) {
+    return dh_net_forward_CFReadStreamGetBuffer(stream, maximum, count,
+        __atomic_load_n(&orig_dh_CFReadStreamGetBufferEntry, __ATOMIC_ACQUIRE));
+}
 static void install_body_stream_hooks(void) {
-    struct rebinding r[] = {
-        {"CFReadStreamRead", hooked_dh_CFReadStreamRead, (void **)&orig_dh_CFReadStreamRead},
-        {"CFReadStreamOpen", hooked_dh_CFReadStreamOpen, (void **)&orig_dh_CFReadStreamOpen},
-        {"CFReadStreamClose", hooked_dh_CFReadStreamClose, (void **)&orig_dh_CFReadStreamClose},
-        {"CFReadStreamGetBuffer", hooked_dh_CFReadStreamGetBuffer, (void **)&orig_dh_CFReadStreamGetBuffer}};
-    DHRebindCaptureSymbols(r, 4);
-    struct rebinding active[4]; size_t count = 0;
-    if (orig_dh_CFReadStreamRead) active[count++] = r[0];
-    if (orig_dh_CFReadStreamOpen) active[count++] = r[1];
-    if (orig_dh_CFReadStreamClose) active[count++] = r[2];
-    if (orig_dh_CFReadStreamGetBuffer) active[count++] = r[3];
-    if (count) dh_dlsym_register_rebindings(active, count);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Resolve the actual public provider, not this Agent's dlsym redirect.
+        // No private CF layout/callback, new backend, or PAC policy is introduced.
+        int savedGuard = dh_in_hook; dh_in_hook = 1;
+        void *readTarget = dlsym(RTLD_DEFAULT, "CFReadStreamRead");
+        void *bufferTarget = dlsym(RTLD_DEFAULT, "CFReadStreamGetBuffer");
+        dh_in_hook = savedGuard;
+        g_dh_net_cf_read_entry = dh_thunk_install_adapter((uint64_t)(uintptr_t)readTarget,
+            (void *)entry_dh_CFReadStreamRead, (void **)&orig_dh_CFReadStreamReadEntry,
+            "HTTPBodyStream public CF read", "CFIndex(CFReadStreamRef,UInt8*,CFIndex)",
+            g_dh_net_cf_read_reason, sizeof(g_dh_net_cf_read_reason));
+        g_dh_net_cf_buffer_entry = dh_thunk_install_adapter((uint64_t)(uintptr_t)bufferTarget,
+            (void *)entry_dh_CFReadStreamGetBuffer, (void **)&orig_dh_CFReadStreamGetBufferEntry,
+            "HTTPBodyStream public CF buffer", "const UInt8*(CFReadStreamRef,CFIndex,CFIndex*)",
+            g_dh_net_cf_buffer_reason, sizeof(g_dh_net_cf_buffer_reason));
+        struct rebinding r[4]; size_t count = 0;
+        // A successful public-entry adapter covers direct calls and imports.
+        // Do not interpose its imports again or republish entry as its original.
+        if (g_dh_net_cf_read_entry < 0) r[count++] = (struct rebinding){"CFReadStreamRead", hooked_dh_CFReadStreamRead, (void **)&orig_dh_CFReadStreamRead};
+        if (g_dh_net_cf_buffer_entry < 0) r[count++] = (struct rebinding){"CFReadStreamGetBuffer", hooked_dh_CFReadStreamGetBuffer, (void **)&orig_dh_CFReadStreamGetBuffer};
+        r[count++] = (struct rebinding){"CFReadStreamOpen", hooked_dh_CFReadStreamOpen, (void **)&orig_dh_CFReadStreamOpen};
+        r[count++] = (struct rebinding){"CFReadStreamClose", hooked_dh_CFReadStreamClose, (void **)&orig_dh_CFReadStreamClose};
+        DHRebindCaptureSymbols(r, count);
+        struct rebinding active[4]; size_t activeCount = 0;
+        for (size_t i = 0; i < count; i++) if (*r[i].replaced) active[activeCount++] = r[i];
+        // Register the immutable trampoline for readiness/provider identity; the
+        // redirect table will not substitute an unrelated provider's resolution.
+        if (g_dh_net_cf_read_entry >= 0) {
+            dh_capture_record_original("CFReadStreamRead", (void **)&orig_dh_CFReadStreamReadEntry);
+            active[activeCount++] = (struct rebinding){"CFReadStreamRead", entry_dh_CFReadStreamRead, (void **)&orig_dh_CFReadStreamReadEntry};
+        }
+        if (g_dh_net_cf_buffer_entry >= 0) {
+            dh_capture_record_original("CFReadStreamGetBuffer", (void **)&orig_dh_CFReadStreamGetBufferEntry);
+            active[activeCount++] = (struct rebinding){"CFReadStreamGetBuffer", entry_dh_CFReadStreamGetBuffer, (void **)&orig_dh_CFReadStreamGetBufferEntry};
+        }
+        if (activeCount) dh_dlsym_register_rebindings(active, activeCount);
+        if (g_dh_net_cf_read_entry < 0) dh_health_hook_fail(DH_DIAG_SYS, "CFReadStreamRead public entry; import-only fallback");
+        if (g_dh_net_cf_buffer_entry < 0) dh_health_hook_fail(DH_DIAG_SYS, "CFReadStreamGetBuffer public entry; import-only fallback");
+    });
 }
 static void dh_net_observe_task_lifecycle(id task) {
     if (!dh_net_observe_selector(object_getClass(task), @selector(cancel), "-[NSURLSessionTask cancel]", ^id(IMP original) {

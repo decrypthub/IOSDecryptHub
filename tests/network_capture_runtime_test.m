@@ -20,6 +20,7 @@ int rebind_symbols(struct rebinding r[],size_t n){(void)r;(void)n;return 0;}
 void dh_dlsym_register_rebindings(const struct rebinding *r,size_t n){(void)r;(void)n;}
 void dh_health_hook_fail(int board,const char *name){fprintf(stderr,"hook_fail %d %s\n",board,name);}
 void dh_diag_append(int board,const char *level,const char *message){(void)board;(void)level;(void)message;}
+#include "network_no_inline_fixture.inc"
 
 @interface DHNOwnedShortStream:NSInputStream
 @property(strong) NSData *owned;
