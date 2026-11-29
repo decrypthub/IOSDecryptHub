@@ -8,6 +8,7 @@
 #include <dispatch/dispatch.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -82,7 +83,7 @@ static int idh_bind_receive(int channel,struct IDHContainerBindReply *reply) {
 }
 // A still-unreaped child reserves its exact retained directory. Other scopes
 // remain refreshable; the same directory cannot be rebound or reaped across jobs.
-struct IDHBindReservation { dev_t device; ino_t inode; int used; };
+struct IDHBindReservation { dev_t device; ino_t inode; int used; int quarantinedFD; pid_t quarantinedPID; int quarantineError; };
 static struct IDHBindReservation idh_bind_pending[64];
 static pthread_mutex_t idh_bind_pending_lock=PTHREAD_MUTEX_INITIALIZER;
 static int idh_bind_reserve(int directory) {
@@ -95,11 +96,21 @@ static int idh_bind_reserve(int directory) {
         }
         if(!idh_bind_pending[i].used && slot<0)slot=i;
     }
-    if(slot>=0)idh_bind_pending[slot]=(struct IDHBindReservation){info.st_dev,info.st_ino,1};
+    if(slot>=0)idh_bind_pending[slot]=(struct IDHBindReservation){.device=info.st_dev,.inode=info.st_ino,.used=1,.quarantinedFD=-1};
     pthread_mutex_unlock(&idh_bind_pending_lock);if(slot<0)errno=EMFILE;return slot;
 }
 static void idh_bind_release(int slot) {
     pthread_mutex_lock(&idh_bind_pending_lock);idh_bind_pending[slot].used=0;pthread_mutex_unlock(&idh_bind_pending_lock);
+}
+// Unknown wait errors do not prove death. Retain an explicit, bounded slot/FD
+// instead of cleaning a live child's path or losing the ownership record.
+static void idh_bind_quarantine(int slot,int directory,pid_t child,int error) {
+    pthread_mutex_lock(&idh_bind_pending_lock);
+    idh_bind_pending[slot].quarantinedFD=directory;
+    idh_bind_pending[slot].quarantinedPID=child;
+    idh_bind_pending[slot].quarantineError=error;
+    pthread_mutex_unlock(&idh_bind_pending_lock);
+    fprintf(stderr,"idhjd: native container bind quarantined slot=%d errno=%d; service restart required\n",slot,error);
 }
 static void idh_bind_cleanup(int directory) {
     // The caller verified this root-only domain was empty before our child, and
@@ -113,6 +124,10 @@ static long idh_bind_elapsed(struct timespec start) {
 static int idh_bind_container_listener(int directory,struct stat *identity) {
     int savedEntryError=errno;
     int reservation=idh_bind_reserve(directory);if(reservation<0)return -1;
+    struct stat occupied;int present=fstatat(directory,"s",&occupied,AT_SYMLINK_NOFOLLOW);
+    if(present==0 || errno!=ENOENT) {
+        int error=present==0?EEXIST:errno;idh_bind_release(reservation);errno=error;return -1;
+    }
     int cleanup=dup(directory);
     if(cleanup<0){int error=errno;idh_bind_release(reservation);errno=error;return -1;}
     if(fcntl(cleanup,F_SETFD,FD_CLOEXEC)!=0) {
@@ -154,19 +169,29 @@ static int idh_bind_container_listener(int directory,struct stat *identity) {
         if(idh_bind_elapsed(start)>=IDH_CONTAINER_BIND_WAIT_MS)break;
         struct timespec pause={.tv_sec=0,.tv_nsec=1000000};nanosleep(&pause,NULL);
     }
+    if(reaped<0 && errno==EINTR)reaped=0; // Deadline interrupted, still our unreaped child.
+    if(reaped<0) {
+        int waitError=errno;
+        if(listener>=0)close(listener);
+        if(waitError==ECHILD) {
+            // Already reaped: never wait/signal this numeric PID again.
+            idh_bind_cleanup(cleanup);close(cleanup);idh_bind_release(reservation);
+        } else idh_bind_quarantine(reservation,cleanup,child,waitError);
+        errno=waitError;return -1;
+    }
     if(reaped!=child) {
         if(listener>=0){close(listener);listener=-1;}
-        int waitError=errno;
-        error=reaped<0?waitError:ETIMEDOUT;
-        if(reaped==0)kill(child,SIGKILL); // Kernel confirmed this unreaped child; no auto-reaper permitted above.
-        // On ECHILD/error never signal a potentially reused PID.
+        error=ETIMEDOUT;
+        kill(child,SIGKILL); // Kernel confirmed this unreaped child; no auto-reaper permitted above.
         // Keep BOTH the dirFD and reservation until confirmed death. A delayed
         // child cannot race a later bind or unlink a later listener. Reaping is
         // off the transport/state/UI queues; the bounded reservation cap remains.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             int childStatus;pid_t done;
             do { done=waitpid(child,&childStatus,0); } while(done<0 && errno==EINTR);
-            idh_bind_cleanup(cleanup);close(cleanup);idh_bind_release(reservation);
+            if(done==child || (done<0 && errno==ECHILD)) {
+                idh_bind_cleanup(cleanup);close(cleanup);idh_bind_release(reservation);
+            } else idh_bind_quarantine(reservation,cleanup,child,errno);
         });
         errno=error;return -1;
     }
