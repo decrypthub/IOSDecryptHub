@@ -3,6 +3,8 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <syslog.h>
+#import <os/log.h>
+#include <unistd.h>
 #import "session/idh_session_ipc.h"
 #ifndef DH_VERSION_STR
 #error "loader must be built with the matching product version"
@@ -34,4 +36,13 @@ static void dh_loader_attempt(unsigned attempt) {
 }
 
 __attribute__((constructor))
-static void dh_loader_init(void) { dh_loader_attempt(0); }
+static void dh_loader_init(void) {
+    // Observable startup only: no bundle/path/payload, no disk or policy changes.
+    pid_t pid=getpid();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        os_log_with_type(OS_LOG_DEFAULT,OS_LOG_TYPE_DEFAULT,
+            "[IOSDecryptHub] loader_entry pid=%d component=loader componentVersion=%{public}s",
+            pid,DH_VERSION_STR);
+    });
+    dh_loader_attempt(0);
+}
