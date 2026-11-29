@@ -1086,24 +1086,30 @@ static int hooked_dh_accept(int fd, struct sockaddr *addr, socklen_t *len) {
 
 static int hooked_dh_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     int r = orig_dh_connect ? orig_dh_connect(fd, addr, len) : -1;
-    if (dh_capture_sub_enabled(DH_CAP_NETWORK) && !dh_net_is_internal_fd(fd)) {
-        NSString *s = dh_sockaddr_str(addr);
-        NSString *result = r == 0 ? @"ok" : (errno == EINPROGRESS ? @"in_progress"
-                                            : [NSString stringWithFormat:@"errno=%d", errno]);
-        if (s.length) net_log(@"SOCKET", @"connect",
-                              [NSString stringWithFormat:@"fd=%d %@ result=%@", fd, s, result], nil);
-    }
+    int originalErrno = errno;
+    @try {
+        if (dh_capture_sub_enabled(DH_CAP_NETWORK) && !dh_net_is_internal_fd(fd)) {
+            NSString *s = dh_sockaddr_str(addr);
+            NSString *result = r == 0 ? @"ok" : (originalErrno == EINPROGRESS ? @"in_progress"
+                                                : [NSString stringWithFormat:@"errno=%d", originalErrno]);
+            if (s.length) net_log(@"SOCKET", @"connect",
+                                  [NSString stringWithFormat:@"fd=%d %@ result=%@", fd, s, result], nil);
+        }
+    } @finally { errno = originalErrno; }
     return r;
 }
 
 static int hooked_dh_getaddrinfo(const char *node, const char *service,
                                  const struct addrinfo *hints, struct addrinfo **res) {
     int r = orig_dh_getaddrinfo ? orig_dh_getaddrinfo(node, service, hints, res) : EAI_FAIL;
-    if (dh_capture_sub_enabled(DH_CAP_NETWORK) && node && node[0]) {
-        net_log(@"DNS", @"resolve",
-                [NSString stringWithFormat:@"%s%s%s rc=%d", node,
-                 (service && service[0]) ? " " : "", (service && service[0]) ? service : "", r], nil);
-    }
+    int originalErrno = errno;
+    @try {
+        if (dh_capture_sub_enabled(DH_CAP_NETWORK) && node && node[0]) {
+            net_log(@"DNS", @"resolve",
+                    [NSString stringWithFormat:@"%s%s%s rc=%d", node,
+                     (service && service[0]) ? " " : "", (service && service[0]) ? service : "", r], nil);
+        }
+    } @finally { errno = originalErrno; }
     return r;
 }
 

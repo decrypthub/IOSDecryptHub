@@ -1,6 +1,4 @@
 #import <Foundation/Foundation.h>
-// Factory consumes every FD; all endpoints use the original authenticated local handler.
-typedef dispatch_source_t (^IDHContainerListenerFactory)(int listener);
-// Coalesced utility worker; verified root-owned directory/marker/dirFD stays authoritative.
-void IDHConfigureContainerTransport(IDHContainerListenerFactory factory);
+// OS sandbox transport adapter, not a second API or an authorization source.
+// Called on the daemon state queue; only root-owned links to its authenticated AF_UNIX listener are published.
 void IDHRefreshContainerTransport(NSArray<NSString *> *enabledBundles);

@@ -4,7 +4,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "idh_container_bind.h"
 
 static const char *endpointName = "s";
 static BOOL sameSocket(struct stat *a, struct stat *b) {
@@ -67,6 +66,21 @@ static int endpointDirectory(NSString *home, BOOL create) {
     if(dir>=0)close(dir);
     errno=error;return -1;
 }
+static int publish(NSString *home, struct stat *listener) {
+    int dir=endpointDirectory(home,YES);
+    if(dir<0)return -1;
+    struct stat old;
+    BOOL ok=YES;
+    if(fstatat(dir,endpointName,&old,AT_SYMLINK_NOFOLLOW)==0){
+        if(sameSocket(&old,listener))return dir;
+        // Inside this verified root-only write domain, App cannot swap the checked entry.
+        ok=S_ISSOCK(old.st_mode) && old.st_uid==0 && unlinkat(dir,endpointName,0)==0;
+    }else if(errno!=ENOENT)ok=NO;
+    if(ok)ok=linkat(AT_FDCWD,IDHSessionSocketPath.fileSystemRepresentation,dir,endpointName,0)==0;
+    if(ok)ok=fstatat(dir,endpointName,&old,AT_SYMLINK_NOFOLLOW)==0 && sameSocket(&old,listener);
+    if(ok)return dir;
+    close(dir);return -1;
+}
 static BOOL unpublish(int dir, struct stat *listener) {
     struct stat directory;
     if(fstat(dir,&directory)==0 && directory.st_nlink==0)return YES; // OS already removed this container inode.
@@ -80,73 +94,23 @@ static BOOL unpublish(int dir, struct stat *listener) {
 @interface IDHContainerEndpoint : NSObject
 @property(nonatomic) int directory;
 @property(nonatomic,copy) NSString *bundle;
-@property(nonatomic) struct stat identity;
-@property(nonatomic,strong) dispatch_source_t source;
 @end
 @implementation IDHContainerEndpoint
-- (instancetype)init { if((self=[super init]))_directory=-1;return self; }
-- (void)dealloc { if(_source)dispatch_source_cancel(_source);if(_directory>=0)close(_directory); }
+- (void)dealloc { if(_directory>=0)close(_directory); }
 @end
 
-static NSLock *transportLock;
-static NSSet *requestedScope;
-static NSArray<NSString *> *requestedBundles;
-static IDHContainerListenerFactory requestedFactory;
-static uint64_t requestedGeneration;
-static BOOL transportRunning;
-static BOOL generationCurrent(uint64_t generation) {
-    [transportLock lock];BOOL current=generation==requestedGeneration;[transportLock unlock];return current;
-}
-static BOOL retireEndpoint(IDHContainerEndpoint *record) {
-    if(record.source)dispatch_source_cancel(record.source);
-    struct stat identity=record.identity;return unpublish(record.directory,&identity);
-}
-static IDHContainerEndpoint *publish(NSString *home,NSString *bundle,IDHContainerEndpoint *existing,
-                                    IDHContainerListenerFactory factory,uint64_t generation) {
-    int dir=endpointDirectory(home,YES);
-    if(dir<0)return nil;
-    struct stat old;
-    if(existing && !dispatch_source_testcancel(existing.source)) {
-        struct stat a,b;
-        if(fstat(existing.directory,&a)==0 && fstat(dir,&b)==0 && a.st_dev==b.st_dev && a.st_ino==b.st_ino &&
-           fstatat(dir,endpointName,&old,AT_SYMLINK_NOFOLLOW)==0 && old.st_dev==existing.identity.st_dev && old.st_ino==existing.identity.st_ino && S_ISSOCK(old.st_mode) && old.st_uid==0) {
-            close(dir);return existing;
-        }
-    }
-    if(fstatat(dir,endpointName,&old,AT_SYMLINK_NOFOLLOW)==0) {
-        if(!S_ISSOCK(old.st_mode) || old.st_uid!=0 || unlinkat(dir,endpointName,0)!=0){close(dir);return nil;}
-    } else if(errno!=ENOENT){close(dir);return nil;}
-    struct stat identity;
-    int listener=idh_bind_container_listener(dir,&identity);
-    static int lastBindError;
-    if(listener<0){
-        int error=errno;
-        if(error!=lastBindError)NSLog(@"idhjd: native container listener bind failed errno=%d",error);
-        lastBindError=error;close(dir);errno=error;return nil;
-    }
-    lastBindError=0;
-    if(!generationCurrent(generation)) {
-        close(listener);unpublish(dir,&identity);close(dir);errno=ECANCELED;return nil;
-    }
-    dispatch_source_t source=factory(listener); // Factory always consumes the FD.
-    if(!source){unpublish(dir,&identity);close(dir);return nil;}
-    IDHContainerEndpoint *record=[IDHContainerEndpoint new];
-    record.directory=dir;record.bundle=bundle;record.identity=identity;record.source=source;
-    return record;
-}
-
-static void refreshAt(NSArray<NSString *> *enabledBundles, NSString *base,IDHContainerListenerFactory factory,uint64_t generation) {
+static void refreshAt(NSArray<NSString *> *enabledBundles, NSString *base) {
     if(geteuid()!=0)return;
     static NSMutableDictionary<NSString *,IDHContainerEndpoint *> *published;
     static NSSet *lastScope;
     static NSTimeInterval lastScan;
-    static BOOL capacityReported;
     if(!published)published=[NSMutableDictionary new];
-    if(published.count<64)capacityReported=NO;
     NSSet *scope=[NSSet setWithArray:enabledBundles ?: @[]];
+    struct stat listener;
+    if(lstat(IDHSessionSocketPath.fileSystemRepresentation,&listener)!=0 || !S_ISSOCK(listener.st_mode) || listener.st_uid!=0)return;
     // Revocation is authoritative even when container discovery is temporarily unavailable.
     for(NSString *home in published.allKeys)if(![scope containsObject:published[home].bundle]){
-        if(retireEndpoint(published[home]))[published removeObjectForKey:home];
+        if(unpublish(published[home].directory,&listener))[published removeObjectForKey:home];
     }
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     if([scope isEqual:lastScope] && now-lastScan<5)return;
@@ -162,7 +126,7 @@ static void refreshAt(NSArray<NSString *> *enabledBundles, NSString *base,IDHCon
     for(NSString *home in published.allKeys){
         struct stat info;int result=lstat(home.fileSystemRepresentation,&info);int error=errno;
         if((result<0 && error==ENOENT) || (result==0 && (!S_ISDIR(info.st_mode) || info.st_uid!=501))){
-            if(retireEndpoint(published[home]))[published removeObjectForKey:home];
+            if(unpublish(published[home].directory,&listener))[published removeObjectForKey:home];
         }
     }
     // Read only OS container identity metadata, never App documents or arbitrary supplied paths.
@@ -191,70 +155,22 @@ static void refreshAt(NSArray<NSString *> *enabledBundles, NSString *base,IDHCon
         NSString *bundle=[identity isKindOfClass:NSDictionary.class] && [identity[@"MCMMetadataIdentifier"] isKindOfClass:NSString.class]?identity[@"MCMMetadataIdentifier"]:nil;
         if(!bundle){if(published[home])unknown=YES;continue;}
         if([scope containsObject:bundle]){
-            if(!generationCurrent(generation)){unknown=YES;break;}
-            if(!published[home] && published.count>=64){
-                if(!capacityReported)NSLog(@"idhjd: container listener capacity exhausted limit=64 errno=%d; scope is preserved, endpoint unavailable",EMFILE);
-                capacityReported=YES;errno=EMFILE;unknown=YES;continue;
-            }
-            IDHContainerEndpoint *old=published[home];
-            IDHContainerEndpoint *record=publish(home,bundle,old,factory,generation);
-            if(record){
-                if(old && old!=record)retireEndpoint(old);
+            int dir=publish(home,&listener);
+            if(dir>=0){
+                IDHContainerEndpoint *old=published[home];
+                if(old){
+                    struct stat a,b;
+                    if(fstat(old.directory,&a)==0 && fstat(dir,&b)==0 && (a.st_dev!=b.st_dev || a.st_ino!=b.st_ino))unpublish(old.directory,&listener);
+                }
+                IDHContainerEndpoint *record=[IDHContainerEndpoint new];record.directory=dir;record.bundle=bundle;
                 published[home]=record;
             }else unknown=YES;
-        }else if(published[home]){if(retireEndpoint(published[home]))[published removeObjectForKey:home];}
+        }else if(published[home]){if(unpublish(published[home].directory,&listener))[published removeObjectForKey:home];}
     }
     // Unknown is not a revocation: retain verified links, retry on the next state tick.
     lastScan=unknown?now-5:now;
 }
 
-static dispatch_queue_t transportWorker;
-static void initializeTransport(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        transportLock=[NSLock new];
-        transportWorker=dispatch_queue_create("com.iosdecrypthub.container.transport",DISPATCH_QUEUE_SERIAL);
-        dispatch_set_target_queue(transportWorker,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
-    });
-}
-static void scheduleTransport(void) {
-    dispatch_async(transportWorker, ^{
-        @autoreleasepool {
-            for(;;) {
-                [transportLock lock];
-                NSArray *snapshot=requestedBundles;IDHContainerListenerFactory factory=requestedFactory;
-                uint64_t generation=requestedGeneration;
-                [transportLock unlock];
-                refreshAt(snapshot,@"/var/mobile/Containers/Data/Application",factory,generation);
-                [transportLock lock];
-                if(generation==requestedGeneration){transportRunning=NO;[transportLock unlock];break;}
-                [transportLock unlock];
-            }
-        }
-    });
-}
-// Configure exactly once, before any authenticated listener is served. Requests
-// made during service construction are retained, never replayed as an old scope.
-void IDHConfigureContainerTransport(IDHContainerListenerFactory factory) {
-    if(!factory || geteuid()!=0)return;
-    initializeTransport();[transportLock lock];
-    if(requestedFactory){[transportLock unlock];return;}
-    requestedFactory=[factory copy];
-    BOOL schedule=requestedBundles && !transportRunning;
-    if(schedule)transportRunning=YES;
-    [transportLock unlock];
-    if(schedule)scheduleTransport();
-}
 void IDHRefreshContainerTransport(NSArray<NSString *> *enabledBundles) {
-    if(geteuid()!=0)return;
-    initializeTransport();
-    NSArray *bundles=[enabledBundles copy] ?: @[];
-    NSSet *scope=[NSSet setWithArray:bundles];
-    [transportLock lock];
-    if(![scope isEqual:requestedScope]){requestedScope=scope;requestedGeneration++;}
-    requestedBundles=bundles;
-    BOOL schedule=requestedFactory && !transportRunning;
-    if(schedule)transportRunning=YES;
-    [transportLock unlock];
-    if(schedule)scheduleTransport();
+    refreshAt(enabledBundles,@"/var/mobile/Containers/Data/Application");
 }
