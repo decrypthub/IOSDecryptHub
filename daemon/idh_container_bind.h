@@ -58,26 +58,41 @@ static void idh_bind_child(int directory,int channel) {
     _exit(sent==(ssize_t)sizeof(reply) && !reply.error?0:1);
 }
 static int idh_bind_receive(int channel,struct IDHContainerBindReply *reply) {
-    char ancillary[CMSG_SPACE(4*sizeof(int))];memset(ancillary,0,sizeof(ancillary));memset(reply,0,sizeof(*reply));
+    // Cover XNU's whole single-rights-message limit before externalization;
+    // a smaller buffer can leak descriptors whose numbers are not copied out.
+    // Sender is our private child and sends exactly one FD; extra FDs are rejected.
+    char ancillary[CMSG_SPACE(512*sizeof(int))];memset(ancillary,0,sizeof(ancillary));memset(reply,0,sizeof(*reply));
     struct iovec iov={reply,sizeof(*reply)};
     struct msghdr message;memset(&message,0,sizeof(message));message.msg_iov=&iov;message.msg_iovlen=1;
     message.msg_control=ancillary;message.msg_controllen=sizeof(ancillary);
-    ssize_t length=recvmsg(channel,&message,MSG_DONTWAIT);
-    int received=-1;unsigned count=0;
-    for(struct cmsghdr *control=CMSG_FIRSTHDR(&message);length>=0 && control;control=CMSG_NXTHDR(&message,control)) {
-        if(control->cmsg_level!=SOL_SOCKET || control->cmsg_type!=SCM_RIGHTS || control->cmsg_len<CMSG_LEN(0))continue;
-        size_t bytes=control->cmsg_len-CMSG_LEN(0);
-        for(size_t offset=0;offset+sizeof(int)<=bytes;offset+=sizeof(int)) {
-            int fd;memcpy(&fd,(char *)CMSG_DATA(control)+offset,sizeof(fd));
-            if(!count)received=fd;else close(fd);
-            count++;
-        }
+    ssize_t length=recvmsg(channel,&message,MSG_DONTWAIT);int receiveError=errno;
+    if(length<0){errno=receiveError;return -1;}
+    size_t controlBytes=message.msg_controllen;
+    if(controlBytes>sizeof(ancillary))controlBytes=sizeof(ancillary);
+    struct msghdr bounded=message;bounded.msg_controllen=(socklen_t)controlBytes;
+    int received=-1,malformed=message.msg_controllen>sizeof(ancillary);unsigned count=0;
+    for(struct cmsghdr *control=CMSG_FIRSTHDR(&bounded);control;control=CMSG_NXTHDR(&bounded,control)) {
+        unsigned char *at=(unsigned char *)control,*begin=(unsigned char *)ancillary;
+        if(at<begin || (size_t)(at-begin)>controlBytes || controlBytes-(size_t)(at-begin)<sizeof(*control)){malformed=1;break;}
+        size_t remaining=controlBytes-(size_t)(at-begin);
+        if(control->cmsg_len<CMSG_LEN(0)){malformed=1;break;}
+        size_t declared=control->cmsg_len-CMSG_LEN(0);
+        size_t available=remaining>=CMSG_LEN(0)?remaining-CMSG_LEN(0):0;
+        size_t bytes=declared<available?declared:available;
+        if(control->cmsg_len>remaining || declared%sizeof(int))malformed=1;
+        if(control->cmsg_level==SOL_SOCKET && control->cmsg_type==SCM_RIGHTS) {
+            for(size_t offset=0;offset+sizeof(int)<=bytes;offset+=sizeof(int)) {
+                int fd;memcpy(&fd,(char *)CMSG_DATA(control)+offset,sizeof(fd));
+                if(fd<0){malformed=1;continue;}
+                if(!count)received=fd;else close(fd);count++;
+            }
+        } else malformed=1;
+        if(control->cmsg_len>remaining)break; // Never traverse or close past returned control bytes.
     }
-    if(length!=(ssize_t)sizeof(*reply) || (message.msg_flags&(MSG_CTRUNC|MSG_TRUNC)) ||
+    if(length!=(ssize_t)sizeof(*reply) || malformed || (message.msg_flags&(MSG_CTRUNC|MSG_TRUNC)) ||
        reply->magic!=IDH_CONTAINER_BIND_MAGIC || reply->error || count!=1) {
         if(received>=0)close(received);
-        errno=reply->magic==IDH_CONTAINER_BIND_MAGIC && reply->error?reply->error:EPROTO;
-        return -1;
+        errno=reply->magic==IDH_CONTAINER_BIND_MAGIC && reply->error?reply->error:EPROTO;return -1;
     }
     return received;
 }
@@ -196,12 +211,14 @@ static int idh_bind_container_listener(int directory,struct stat *identity) {
         errno=error;return -1;
     }
     if(listener>=0) {
-        int type=0,accepting=0;socklen_t size=sizeof(type);
+        int type=0;socklen_t size=sizeof(type);
         struct stat actual;struct sockaddr_un address;socklen_t addressSize=sizeof(address);memset(&address,0,sizeof(address));
+        // The trusted child sends a descriptor only after listen() succeeds.
+        // SO_ACCEPTCONN is a socket state flag but this Darwin AF_UNIX getter
+        // returned ENOPROTOOPT in the real kernel fixture; do not query it.
         if(!WIFEXITED(status) || WEXITSTATUS(status)!=0 ||
            fcntl(listener,F_SETFD,FD_CLOEXEC)!=0 ||
            getsockopt(listener,SOL_SOCKET,SO_TYPE,&type,&size)!=0 || type!=SOCK_STREAM ||
-           (size=sizeof(accepting),getsockopt(listener,SOL_SOCKET,SO_ACCEPTCONN,&accepting,&size))!=0 || !accepting ||
            getsockname(listener,(struct sockaddr *)&address,&addressSize)!=0 ||
            addressSize>sizeof(address) || address.sun_family!=AF_UNIX ||
            !memchr(address.sun_path,0,sizeof(address.sun_path)) || strcmp(address.sun_path,"s")!=0 ||
