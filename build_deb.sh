@@ -553,9 +553,15 @@ POSTRM
         *) error "$VARIANT 缺少仓库公钥（APT 会拒绝更新索引）" ;;
     esac
 
-    grep -q '<string>com.apple.UIKit</string>' \
-        "$STAGE/${PREFIX}/Library/MobileSubstrate/DynamicLibraries/IOSDecryptHubLoader.plist" \
-        || error "$VARIANT 的 MobileLoader 过滤器未覆盖 UIKit App"
+    python3 - "$STAGE/${PREFIX}/Library/MobileSubstrate/DynamicLibraries/IOSDecryptHubLoader.plist" \
+        "$STAGE/${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.sessions.plist" <<'PY_FILTER_CONTRACT'
+import plistlib,sys
+with open(sys.argv[1], 'rb') as f: loader = plistlib.load(f)
+with open(sys.argv[2], 'rb') as f: daemon = plistlib.load(f)
+assert loader == {'Filter': {'Bundles': ['::IDH_DISABLED_NO_SCOPED_APP::']}}, 'package must start with an explicit no-target filter; daemon projects the saved scope'
+assert daemon.get('MachServices') == {'cy:com.decrypthub.idhjd.ipc.v4': True}, 'authenticated Mach endpoint missing or mismatched'
+print('PASS scoped Loader default and authenticated Mach service package contract')
+PY_FILTER_CONTRACT
 
     grep -q '<string>com.iosdecrypthub.updated</string>' \
         "$STAGE/${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.updated.plist" \
