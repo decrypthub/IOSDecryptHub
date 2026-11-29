@@ -2,6 +2,9 @@
 // idhjd 是注入范围唯一写者；Manager/CLI/Loader通过同一领域服务读取和变更。
 
 #import "idh_device_apps.h"
+#import "idh_scope_filter.h"
+static NSDictionary *gInjectionProjection;
+NSDictionary *idh_scope_projection_status(void) { return gInjectionProjection ?: @{ @"ok":@NO, @"injectionProjection":@"not_checked" }; }
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <dlfcn.h>
@@ -101,7 +104,7 @@ NSDictionary *idh_apps_list(void) {
     [apps sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"name"] compare:b[@"name"] options:NSCaseInsensitiveSearch];
     }];
-    return @{@"ok": @YES, @"apps": apps, @"scope": idh_scope_read() ?: @[]};
+    return @{@"ok": @YES, @"apps": apps, @"scope": idh_scope_read() ?: @[], @"injectionProjection":idh_scope_projection_status()};
 }
 
 NSString *idh_scope_preferences_path(void) {
@@ -136,23 +139,16 @@ static BOOL idh_valid_bundle(NSString *bid) {
     return [bid rangeOfCharacterFromSet:bad].location == NSNotFound;
 }
 
+NSDictionary *idh_scope_filter_reconcile(void) {
+    gInjectionProjection=IDHScopeFilterReconcile(idh_scope_preferences_path(),idh_bootstrap_root(),IDHSessionStateDirectory);
+    return gInjectionProjection;
+}
 NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
-    NSMutableArray *scope = [idh_scope_read() mutableCopy];
-    for (id item in remove) {
-        if ([item isKindOfClass:NSString.class]) [scope removeObject:item];
-    }
-    for (id item in add) {
-        if (!idh_valid_bundle(item)) return @{@"ok": @NO, @"error": @"invalid_bundle_id",
-                                              @"bundleId": [item isKindOfClass:NSString.class] ? item : @""};
-        if (![scope containsObject:item]) [scope addObject:item];
-    }
-    // 只由领域服务修改范围；保留用户现存的其它键，不清理历史字段。
-    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:idh_scope_preferences_path()] mutableCopy]
-        ?: [NSMutableDictionary dictionary];
-    prefs[DH_KEY_BUNDLES] = scope;
-    if (![prefs writeToFile:idh_scope_preferences_path() atomically:YES])
-        return @{@"ok": @NO, @"error": @"prefs_write_failed"};
-    return @{@"ok": @YES, @"scope": scope};
+    // Preserve the pre-existing public invalid-ID response; pref remains authority.
+    for(id item in add) if(!idh_valid_bundle(item))
+        return @{@"ok":@NO,@"error":@"invalid_bundle_id",@"bundleId":[item isKindOfClass:NSString.class]?item:@""};
+    gInjectionProjection=IDHScopeFilterUpdate(idh_scope_preferences_path(),idh_bootstrap_root(),IDHSessionStateDirectory,add,remove);
+    return gInjectionProjection;
 }
 
 static BOOL idh_reap_child(pid_t pid, int attempts) {

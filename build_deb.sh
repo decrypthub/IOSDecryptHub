@@ -145,7 +145,7 @@ compile_session_daemon() {
         -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" -DDH_VERSION_STR=\"${VERSION}\" -DIDH_MIN_SUPPORTED_IOS=\"${MIN_IOS}\" -framework Foundation -framework Security -lsqlite3 \
         "$SCRIPT_DIR/daemon/idhjd.m" "$SCRIPT_DIR/daemon/idh_session_store.m" \
         "$SCRIPT_DIR/daemon/idh_session_service.m" "$SCRIPT_DIR/daemon/idh_session_http.m" \
-        "$SCRIPT_DIR/daemon/idh_device_apps.m" "$SCRIPT_DIR/daemon/idh_device_api.m" \
+        "$SCRIPT_DIR/daemon/idh_device_apps.m" "$SCRIPT_DIR/daemon/idh_scope_filter.m" "$SCRIPT_DIR/daemon/idh_device_api.m" \
         "$SCRIPT_DIR/daemon/idh_app_settings.m" "$SCRIPT_DIR/src/core/dh_capture_schema.m" "$SCRIPT_DIR/src/core/dh_app_settings_schema.m" \
         "$SCRIPT_DIR/src/session/idh_session_ipc.m" "$SCRIPT_DIR/src/session/idh_mach_transport.c" -o "$OUT"
 }

@@ -23,3 +23,7 @@ NSDictionary *idh_app_control(NSString *bundleID, BOOL relaunch, NSArray<NSNumbe
 
 // 应用图标 PNG（MobileIcons/UIKit 私有类目，含 Assets.car 编译图标）；取不到返回 nil
 NSData *idh_app_icon(NSString *bundleId);
+
+// Derived injection cache only; errors are diagnostic, never a new authority.
+NSDictionary *idh_scope_filter_reconcile(void);
+NSDictionary *idh_scope_projection_status(void);

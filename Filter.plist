@@ -6,7 +6,7 @@
     <dict>
         <key>Bundles</key>
         <array>
-            <string>com.apple.UIKit</string>
+            <string>::IDH_DISABLED_NO_SCOPED_APP::</string>
         </array>
     </dict>
 </dict>
