@@ -44,5 +44,5 @@ static void dh_loader_init(void) {
             "[IOSDecryptHub] loader_entry pid=%d component=loader componentVersion=%{public}s",
             pid,DH_VERSION_STR);
     });
-    dh_loader_attempt(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{dh_loader_attempt(0);});
 }

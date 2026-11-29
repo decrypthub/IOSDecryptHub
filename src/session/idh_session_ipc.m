@@ -1,4 +1,5 @@
 #import "idh_session_ipc.h"
+#include "idh_mach_transport.h"
 #if DH_DEVICE_SESSIONS
 #include "../hooks/behavior/hook_network.h"
 #endif
@@ -30,49 +31,8 @@ static void noteLoaderSelection(const char *selection,int error) {
     errno=savedError;
 }
 
-static NSString *containerSocketPath(NSString *home) {
-    NSString *directory = [home stringByAppendingPathComponent:@".idh3"];
-    NSString *endpoint = [directory stringByAppendingPathComponent:@"s"];
-    struct stat info;
-    // A container-shaped HOME does not prove that root could publish an alias.
-    // Never adopt an App-owned directory/socket or follow its symlink here.
-    int result=lstat(directory.fileSystemRepresentation, &info);
-    if (result != 0 ||
-        !S_ISDIR(info.st_mode) || info.st_uid != 0 || (info.st_mode & 0777) != 0755)
-    {
-        if(result!=0)noteLoaderSelection("directory_lstat",errno);
-        else if(!S_ISDIR(info.st_mode))noteLoaderSelection("directory_type",0);
-        else if(info.st_uid!=0)noteLoaderSelection("directory_uid",0);
-        else noteLoaderSelection("directory_mode",0);
-        return nil;
-    }
-    result=lstat(endpoint.fileSystemRepresentation, &info);
-    if (result != 0 ||
-        !S_ISSOCK(info.st_mode) || info.st_uid != 0)
-    {
-        if(result!=0)noteLoaderSelection("endpoint_lstat",errno);
-        else if(!S_ISSOCK(info.st_mode))noteLoaderSelection("endpoint_type",0);
-        else noteLoaderSelection("endpoint_uid",0);
-        return nil;
-    }
-    noteLoaderSelection("valid",0);
-    return endpoint;
-}
-
 NSString *IDHSessionClientSocketPath(void) {
-    noteLoaderSelection("home_not_container",0);
-    NSString *home = NSHomeDirectory().stringByStandardizingPath;
-    NSString *parent = home.stringByDeletingLastPathComponent;
-    if (([parent isEqual:@"/var/mobile/Containers/Data/Application"] ||
-         [parent isEqual:@"/private/var/mobile/Containers/Data/Application"]) &&
-        [[NSUUID alloc] initWithUUIDString:home.lastPathComponent]) {
-        NSString *endpoint = containerSocketPath(home);
-        if (endpoint) return endpoint;
-    }
-    // Same current IPC3 endpoint, not an older protocol or an authorization
-    // fallback. Platform-authorized clients/Manager can use the global listener;
-    // an ordinary sandbox still receives its real OS denial. Root-peer and
-    // daemon PID/audit/build/scope checks below are unchanged.
+    // Manager's current privileged Unix endpoint only. Ordinary Apps use Mach.
     return IDHSessionSocketPath;
 }
 
@@ -190,7 +150,7 @@ static void logLoaderBootstrap(unsigned attempt,NSString *endpoint,const char *s
     if(!attempt)return;
     int savedError=errno;
     const char *endpointName=!endpoint?"unselected":
-        ([endpoint isEqualToString:IDHSessionSocketPath]?"global":"container");
+        ([endpoint hasPrefix:@"mach:"]?"mach":([endpoint isEqualToString:IDHSessionSocketPath]?"global":"container"));
     const char *stageName=stage?:"reply";
     if(stage && !strcmp(stage,"read") && error==EPROTO)stageName="parse";
     const char *selection=loaderSelectionDiagnostic.selection?:"not_checked";
@@ -228,38 +188,41 @@ NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeo
         return nil;}
     NSTimeInterval savedDeadline=requestDeadline;
     requestDeadline=NSProcessInfo.processInfo.systemUptime+(double)timeoutMs/1000;
-    lastRequestStage="socket";
-    int fd=socket(AF_UNIX,SOCK_STREAM,0);
-    if(fd<0){lastRequestError=errno;requestDeadline=savedDeadline;
-        logLoaderBootstrap(diagnosticAttempt,nil,lastRequestStage,lastRequestError,lastRequestTimeout,nil);
-        loaderSelectionDiagnostic=savedSelection;
-        return nil;}
-#if DH_DEVICE_SESSIONS
-    dh_net_mark_internal_fd(fd);
-#endif
-    IDHSessionConfigureSocket(fd);
+    BOOL useMach=![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.iosdecrypthub.manager"];
+    noteLoaderSelection(useMach?"mach":"global",0);
+    lastRequestStage=useMach?"mach_open":"socket";
+    int fd=-1;
     NSDictionary *response=nil;
-    NSString *selectedEndpoint=nil;
+    NSString *selectedEndpoint=useMach?@"mach:cy:com.decrypthub.idhjd.ipc.v4":IDHSessionClientSocketPath();
     @try {
-        lastRequestStage="socket_setup";
-        int flags=fcntl(fd,F_GETFL,0);
-        if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0)return nil;
-        struct sockaddr_un address={.sun_family=AF_UNIX};
-        selectedEndpoint=IDHSessionClientSocketPath();
-        if(strlcpy(address.sun_path,selectedEndpoint.fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
-            errno=ENAMETOOLONG;return nil;
+        if(useMach) {
+            IDHMachPeer daemon;
+            fd=IDHMachClientOpen(IDH_MACH_SERVICE,MIN(timeoutMs,2000U),&daemon);
+            if(fd<0)return nil; // no path-based fallback or permission expansion
+        } else {
+            fd=socket(AF_UNIX,SOCK_STREAM,0);
+            if(fd<0)return nil;
+            struct sockaddr_un address={.sun_family=AF_UNIX};
+            if(strlcpy(address.sun_path,selectedEndpoint.fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
+                errno=ENAMETOOLONG;return nil;
+            }
+            int flags=fcntl(fd,F_GETFL,0);
+            if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0)return nil;
+            lastRequestStage="connect";
+            int connected=connect(fd,(void *)&address,sizeof(address));
+            if(connected<0 && (errno==EINPROGRESS || errno==EWOULDBLOCK) && waitReady(fd,POLLOUT,requestDeadline)) {
+                int error=0;socklen_t size=sizeof(error);
+                if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0){if(!error)connected=0;else errno=error;}
+            }
+            if(connected!=0)return nil;
+            lastRequestStage="peer";
+            uid_t uid;gid_t gid;
+            if(getpeereid(fd,&uid,&gid)!=0 || uid!=0){errno=EACCES;return nil;}
         }
-        lastRequestStage="connect";
-        int connected=connect(fd,(void *)&address,sizeof(address));
-        if(connected<0 && (errno==EINPROGRESS || errno==EWOULDBLOCK) && waitReady(fd,POLLOUT,requestDeadline)) {
-            int error=0;socklen_t size=sizeof(error);
-            if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0){if(!error)connected=0;else errno=error;}
-        }
-        if(connected!=0)return nil;
-        lastRequestStage="peer";
-        uid_t uid;gid_t gid;
-        if(getpeereid(fd,&uid,&gid)!=0)return nil;
-        if(uid!=0){errno=EACCES;return nil;}
+#if DH_DEVICE_SESSIONS
+        dh_net_mark_internal_fd(fd);
+#endif
+        IDHSessionConfigureSocket(fd);
         if(NSProcessInfo.processInfo.systemUptime>=requestDeadline){errno=ETIMEDOUT;return nil;}
         NSMutableDictionary *message=[request mutableCopy];message[@"protocol"]=@(IDH_SESSION_PROTOCOL);
         lastRequestStage="write";
@@ -272,7 +235,7 @@ NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeo
             lastRequestTimeout=errno==ETIMEDOUT || NSProcessInfo.processInfo.systemUptime>=requestDeadline;
             lastRequestError=lastRequestTimeout?ETIMEDOUT:errno;
         }
-        close(fd);requestDeadline=savedDeadline;
+        if(fd>=0)close(fd);requestDeadline=savedDeadline;
         logLoaderBootstrap(diagnosticAttempt,selectedEndpoint,lastRequestStage,lastRequestError,lastRequestTimeout,response);
         loaderSelectionDiagnostic=savedSelection;
     }

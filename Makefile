@@ -104,7 +104,7 @@ test-session-contract:
 		mkdir -p build && \
 		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/capability_result_contract_test.m -o build/capability_result_contract_test && \
 		./build/capability_result_contract_test && \
-		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation src/session/idh_session_ipc.m tests/session_frame_contract_test.m -o build/session_frame_contract_test && \
+		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation src/session/idh_session_ipc.m src/session/idh_mach_transport.c tests/session_frame_contract_test.m -o build/session_frame_contract_test && \
 		./build/session_frame_contract_test; \
 	fi
 
@@ -336,7 +336,7 @@ else ifeq ($(VARIANT),roothide)
 else
     $(error 未知 VARIANT=$(VARIANT); 本仓仅支持 rootless / roothide)
 endif
-SRC += src/core/dh_session_agent.m src/session/idh_session_ipc.m
+SRC += src/core/dh_session_agent.m src/session/idh_session_ipc.m src/session/idh_mach_transport.c
 SESSION_DEF := -DDH_DEVICE_SESSIONS=1
 
 # ---------- 1) iOS 真机 dylib (默认 target) ----------

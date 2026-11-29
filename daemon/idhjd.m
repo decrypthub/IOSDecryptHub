@@ -1,6 +1,5 @@
 #import "idh_session_http.h"
 #import "idh_session_service.h"
-#import "idh_container_transport.h"
 #import "idh_device_apps.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
@@ -12,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "../src/session/idh_mach_transport.h"
 
 static int unixListener(void) {
     struct stat info;
@@ -46,6 +46,21 @@ static int httpListener(void) {
     return -1;
 }
 
+static void handleVerifiedLocal(int fd, IDHSessionService *service, dispatch_queue_t stateQueue,
+                                NSString *executable, pid_t pid, NSData *credential) {
+    NSDictionary *message = executable ? IDHSessionReadFrame(fd) : nil;
+    if (!message) return;
+    __block NSDictionary *response;
+    if ([message[@"action"] isEqualToString:@"device_request"]) {
+        id version=message[@"protocol"];
+        if(![version isKindOfClass:NSNumber.class] || [version doubleValue] != IDH_SESSION_PROTOCOL)
+            response=@{@"ok":@NO,@"error":@"unsupported_protocol"};
+        else response = [service localDeviceRequest:message[@"request"] executable:executable queue:stateQueue];
+    } else
+        dispatch_sync(stateQueue, ^{ response = [service handleLocalMessage:message executable:executable pid:pid audit:credential]; });
+    IDHSessionWriteFrame(fd, response);
+}
+
 static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t stateQueue) {
     pid_t pid = 0;
     uid_t uid;
@@ -58,18 +73,37 @@ static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t sta
         getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &audit, &auditSize) || auditSize != sizeof(audit) ||
         audit[5] != (uint32_t)pid) return;
     NSString *executable = IDHSessionExecutablePath(pid);
-    NSDictionary *message = executable ? IDHSessionReadFrame(fd) : nil;
-    if (!message) return;
     NSData *credential = [NSData dataWithBytes:audit length:sizeof(audit)];
-    __block NSDictionary *response;
-    if ([message[@"action"] isEqualToString:@"device_request"]) {
-        id version=message[@"protocol"];
-        if(![version isKindOfClass:NSNumber.class] || [version doubleValue] != IDH_SESSION_PROTOCOL)
-            response=@{@"ok":@NO,@"error":@"unsupported_protocol"};
-        else response = [service localDeviceRequest:message[@"request"] executable:executable queue:stateQueue];
-    } else
-        dispatch_sync(stateQueue, ^{ response = [service handleLocalMessage:message executable:executable pid:pid audit:credential]; });
-    IDHSessionWriteFrame(fd, response);
+    handleVerifiedLocal(fd,service,stateQueue,executable,pid,credential);
+}
+
+static void serveMach(mach_port_t port, IDHSessionService *service, dispatch_queue_t stateQueue) {
+    dispatch_queue_t acceptQueue=dispatch_queue_create("com.iosdecrypthub.mach.accept",DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t workers=dispatch_semaphore_create(8);
+    dispatch_async(acceptQueue, ^{
+        for(;;) {
+            @autoreleasepool {
+                IDHMachPeer peer;
+                int fd=IDHMachServerAccept(port,1000,&peer);
+                if(fd<0)continue;
+                if(dispatch_semaphore_wait(workers,DISPATCH_TIME_NOW)){close(fd);continue;}
+                IDHSessionConfigureSocket(fd);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+                    @autoreleasepool {
+                        // Re-resolve in root from the kernel PID, not a supplied bundle/PID.
+                        NSString *executable=IDHSessionExecutablePath(peer.pid);
+                        char canonical[PATH_MAX];
+                        if(executable && realpath(peer.executable,canonical) &&
+                           [executable isEqualToString:@(canonical)]) {
+                            NSData *audit=[NSData dataWithBytes:peer.audit length:sizeof(peer.audit)];
+                            handleVerifiedLocal(fd,service,stateQueue,executable,peer.pid,audit);
+                        }
+                    }
+                    close(fd);dispatch_semaphore_signal(workers);
+                });
+            }
+        }
+    });
 }
 
 static dispatch_source_t serve(int fd, void (^handler)(int)) {
@@ -124,7 +158,10 @@ int main(void) {
         if (!service) return 1;
         int fd = unixListener();
         if (fd < 0) { NSLog(@"idhjd: local listener failed: %s", strerror(errno)); return 1; }
+        mach_port_t machPort=IDHMachCheckIn(IDH_MACH_SERVICE);
+        if(machPort==MACH_PORT_NULL){NSLog(@"idhjd: Mach check-in failed in current launchd domain");return 1;}
         dispatch_queue_t state = dispatch_queue_create("com.iosdecrypthub.session.state", DISPATCH_QUEUE_SERIAL);
+        serveMach(machPort,service,state);
         dispatch_source_t local = serve(fd, ^(int client) { handleLocal(client, service, state); });
         __block dispatch_source_t http;
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, state);
@@ -132,7 +169,6 @@ int main(void) {
         dispatch_source_set_event_handler(timer, ^{
             @autoreleasepool {
                 [service expire];
-                IDHRefreshContainerTransport([service enabledAgentBundles]);
                 if (!http) {
                     int listener = httpListener();
                     if (listener >= 0) http = serve(listener, ^(int client) { IDHSessionHandleHTTP(client, service, state); });

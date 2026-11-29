@@ -8,6 +8,11 @@
     <array>
         @SESSION_ARGUMENTS@
     </array>
+    <key>MachServices</key>
+    <dict>
+        <key>cy:com.decrypthub.idhjd.ipc.v4</key>
+        <true/>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
