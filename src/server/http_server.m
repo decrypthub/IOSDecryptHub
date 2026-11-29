@@ -4,7 +4,7 @@
 //   - 一个 socket 监听端口, 一个 accept 队列, 每个连接 dispatch 到处理队列
 //   - 每个连接一次性读 header (限 64KB), 没有 keep-alive 也没有 chunked
 //   - JSON 用 NSJSONSerialization
-//   - HTML / 公众号物料来自 web_index_html.h 与 web_wechat_png.h
+//   - 仅进程资源适配，不托管手机分析界面或大模型协议
 //
 // 安全声明: 本服务无认证, 把 key/iv/明文都暴露给任何能连接的人.
 // 仅供调试时在可信网络上使用.
@@ -23,11 +23,8 @@
 #import <errno.h>
 #import <string.h>
 #import "http_server.h"
+#import "dh_host_app_icon.h"
 #import "log_store.h"
-#if !DH_DEVICE_SESSIONS
-#import "web_index_html.h"
-#import "web_wechat_png.h"
-#endif
 #import "dh_health.h"
 #import "dh_capture.h"
 #import "dh_capture_schema.h"
@@ -37,14 +34,10 @@
 #import "../session/idh_process_resource_fence.h"
 #import "dh_noise.h"
 #import "dh_spoof.h"
-#import "ui_float.h"
 #import "dump_manager.h"
 #import "dh_symtab.h"
 #import "dh_files.h"
 #import "dh_log_json.h"
-#if !DH_DEVICE_SESSIONS
-#import "mcp_server.h"
-#endif
 #import "hook_network.h"
 #import "hook_keychain.h"
 
@@ -144,14 +137,10 @@ static BOOL write_all(int fd, const void *buf, size_t len) {
     return YES;
 }
 
-#if DH_DEVICE_SESSIONS
 static _Thread_local BOOL processResourceResponse;
-#endif
 static NSString *process_resource_headers(void) {
-#if DH_DEVICE_SESSIONS
     if (processResourceResponse)
         return [NSString stringWithFormat:@"X-IDH-Process-Generation: %@\r\nX-IDH-Process-Pid: %d\r\n", DHProcessGeneration(), getpid()];
-#endif
     return @"";
 }
 
@@ -199,7 +188,7 @@ static void send_text(int fd, int status, NSString *msg) {
 // ============================================================
 // 路由 handlers
 // ============================================================
-// 日志条目 JSON 成型已抽到 dh_log_json.h (与 mcp_server 共用): dh_log_entry_summary / dh_log_entry_detail
+// 日志条目 JSON 成型已抽到 dh_log_json.h (与能力领域共用): dh_log_entry_summary / dh_log_entry_detail
 
 static void handle_stats(int fd) {
     DHLogStore *s = [DHLogStore shared];
@@ -655,94 +644,6 @@ static void handle_symbols(int fd, NSDictionary *q) {
 }
 
 // ============================================================
-#if !DH_DEVICE_SESSIONS
-// MCP (Model Context Protocol) — Streamable HTTP 传输
-//
-// POST /api/mcp  接收单条 JSON-RPC 消息或批量数组。
-//   - 通知(无 id): 回 202 Accepted, 空体。
-//   - 请求: 按 Accept 头协商 —— 含 text/event-stream 则以单帧 SSE 返回, 否则 application/json。
-//   - initialize 应答带 Mcp-Session-Id 头。
-// GET  /api/mcp  不提供服务端主动推流, 回 405 (Streamable HTTP 允许)。
-// ============================================================
-
-// 会话头 (所有 MCP 应答都带, 客户端后续请求回带即可)
-static NSString *mcp_session_header(void) {
-    return [NSString stringWithFormat:@"Mcp-Session-Id: %@\r\n", [MCPServer sessionId]];
-}
-
-// 把 JSON 对象作为应答发出: wantsSSE 时包成单帧 SSE, 否则普通 JSON。
-static void send_mcp(int fd, id jsonObj, BOOL wantsSSE) {
-    NSError *jerr = nil;
-    NSData *jd = [NSJSONSerialization dataWithJSONObject:jsonObj options:0 error:&jerr];
-    if (!jd) {
-        DH_ERR(@"MCP JSON 序列化失败: %@", jerr.localizedDescription);
-        send_response(fd, 500, @"Error", @"application/json; charset=utf-8",
-                      [@"{\"error\":\"json encode failed\"}" dataUsingEncoding:NSUTF8StringEncoding]);
-        return;
-    }
-    if (wantsSSE) {
-        NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] ?: @"{}";
-        NSData *frame = [[NSString stringWithFormat:@"event: message\ndata: %@\n\n", js]
-                         dataUsingEncoding:NSUTF8StringEncoding];
-        send_response_ex(fd, 200, @"OK", @"text/event-stream", frame, mcp_session_header());
-    } else {
-        send_response_ex(fd, 200, @"OK", @"application/json; charset=utf-8", jd, mcp_session_header());
-    }
-}
-
-static void handle_mcp(int fd, NSString *body, BOOL wantsSSE) {
-    NSError *jerr = nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:[body dataUsingEncoding:NSUTF8StringEncoding]
-                                             options:0 error:&jerr];
-    if (!obj) {
-        send_mcp(fd, @{@"jsonrpc": @"2.0", @"id": [NSNull null],
-                       @"error": @{@"code": @(-32700), @"message": @"Parse error"}}, wantsSSE);
-        return;
-    }
-
-    // 批量数组: 逐条处理, 收集有应答的; 全是通知则 202。
-    if ([obj isKindOfClass:[NSArray class]]) {
-        NSMutableArray *responses = [NSMutableArray array];
-        for (id msg in (NSArray *)obj) {
-            if (![msg isKindOfClass:[NSDictionary class]]) continue;
-            NSDictionary *r = [MCPServer handleMessage:msg];
-            if (r) [responses addObject:r];
-        }
-        if (responses.count == 0) {
-            send_response_ex(fd, 202, @"Accepted", nil, [NSData data], mcp_session_header());
-        } else {
-            send_mcp(fd, responses, wantsSSE);
-        }
-        return;
-    }
-
-    if (![obj isKindOfClass:[NSDictionary class]]) {
-        send_mcp(fd, @{@"jsonrpc": @"2.0", @"id": [NSNull null],
-                       @"error": @{@"code": @(-32600), @"message": @"Invalid Request"}}, wantsSSE);
-        return;
-    }
-
-    NSDictionary *response = [MCPServer handleMessage:(NSDictionary *)obj];
-    if (!response) {
-        // 通知: 无应答体
-        send_response_ex(fd, 202, @"Accepted", nil, [NSData data], mcp_session_header());
-        return;
-    }
-    send_mcp(fd, response, wantsSSE);
-}
-
-static void handle_index(int fd) {
-    NSData *body = [NSData dataWithBytes:kDHIndexHTML length:kDHIndexHTML_len];   // 字节数组, 非 NUL 结尾
-    send_response(fd, 200, @"OK", @"text/html; charset=utf-8", body);
-}
-
-static void handle_wechat_png(int fd) {
-    NSData *body = [NSData dataWithBytes:kDHWeChatPNG length:kDHWeChatPNG_len];
-    send_response(fd, 200, @"OK", @"image/png", body);
-}
-
-// ============================================================
-#endif
 
 // 请求 dispatch
 // ============================================================
@@ -759,9 +660,7 @@ static void handle_app_settings(int fd, NSString *body) {
 }
 
 static void handle_connection(int fd) {
-#if DH_DEVICE_SESSIONS
     processResourceResponse = NO;
-#endif
     // 设置读超时, 防止恶意连接卡死
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -792,7 +691,6 @@ static void handle_connection(int fd) {
     if (qrange.location == NSNotFound) { path = target; qs = @""; }
     else { path = [target substringToIndex:qrange.location]; qs = [target substringFromIndex:qrange.location + 1]; }
     NSDictionary *q = parse_query(qs);
-#if DH_DEVICE_SESSIONS
     processResourceResponse = IDHIsProcessHTTPResource(path);
     if (processResourceResponse) {
         NSDictionary *fence = IDHProcessResourceFenceQuery(qs, YES);
@@ -805,19 +703,7 @@ static void handle_connection(int fd) {
             send_json(fd, 409, @{@"ok":@NO,@"error":@"stale_generation"});processResourceResponse = NO;close(fd);return;
         }
     }
-#endif
 
-#if !DH_DEVICE_SESSIONS
-    // Accept 头: MCP 传输据此协商 application/json vs text/event-stream (SSE)。
-    BOOL acceptsSSE = NO;
-    for (NSString *line in lines) {
-        if ([[line lowercaseString] hasPrefix:@"accept:"]) {
-            acceptsSSE = ([line rangeOfString:@"text/event-stream"].location != NSNotFound);
-            break;
-        }
-    }
-
-#endif
 
     // 读取请求体(POST import 等需要): 头部已在 buf 中(以 \r\n\r\n 分隔), 按 Content-Length 补齐剩余字节。
     NSString *reqBody = @"";
@@ -849,12 +735,6 @@ static void handle_connection(int fd) {
                 handle_app_settings(fd, nil);
             } else if ([path isEqualToString:@"/api/app-settings/profile"]) {
                 send_json(fd, 200, DHDeviceProfileGenerate());
-#if !DH_DEVICE_SESSIONS
-            } else if ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"]) {
-                handle_index(fd);
-            } else if ([path isEqualToString:@"/wechat-follow.png"]) {
-                handle_wechat_png(fd);
-#endif
             } else if ([path isEqualToString:@"/api/stats"]) {
                 handle_stats(fd);
             } else if ([path isEqualToString:@"/api/logs"]) {
@@ -895,13 +775,6 @@ static void handle_connection(int fd) {
                 handle_files_download(fd, q);
             } else if ([path isEqualToString:@"/favicon.ico"]) {
                 send_response(fd, 204, @"No Content", @"image/x-icon", [NSData data]);
-#if !DH_DEVICE_SESSIONS
-            } else if ([path isEqualToString:@"/api/mcp"]) {
-                // MCP over Streamable HTTP: 本服务不提供 GET 主动推流, 按规范回 405。
-                send_response_ex(fd, 405, @"Method Not Allowed", @"text/plain; charset=utf-8",
-                                 [@"MCP endpoint accepts POST only" dataUsingEncoding:NSUTF8StringEncoding],
-                                 @"Allow: POST, OPTIONS\r\n");
-#endif
             } else {
                 send_text(fd, 404, @"not found");
             }
@@ -916,10 +789,6 @@ static void handle_connection(int fd) {
                 handle_pause(fd, q);
             } else if ([path isEqualToString:@"/api/dump"]) {
                 handle_dump_start(fd, q);
-#if !DH_DEVICE_SESSIONS
-            } else if ([path isEqualToString:@"/api/mcp"]) {
-                handle_mcp(fd, reqBody, acceptsSSE);
-#endif
             } else {
                 send_text(fd, 404, @"not found");
             }
@@ -938,9 +807,7 @@ static void handle_connection(int fd) {
     } @catch (NSException *ex) {
         send_text(fd, 500, [NSString stringWithFormat:@"server error: %@", ex.reason]);
     } @finally {
-#if DH_DEVICE_SESSIONS
         processResourceResponse = NO;
-#endif
     }
     close(fd);
 }
@@ -955,20 +822,13 @@ static void handle_connection(int fd) {
 // listen-remote 标记(显式接受同网段直连)存在才放开局域网。标记在启动时读一次,
 // 加/删标记后需重启目标 App 生效。
 //
-// 巨魔版没有守护进程, 这个端口就是产品入口, 保持原来的局域网监听。
-#if DH_DEVICE_SESSIONS
 #import "../session/idh_session_ipc.h"   // IDHSessionRemotePath: 与 idhjd 共用同一个标记路径
-#endif
 
 static BOOL dh_listen_remote_enabled(void) {
-#if DH_DEVICE_SESSIONS
     static BOOL enabled = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ enabled = (access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0); });
     return enabled;
-#else
-    return YES;
-#endif
 }
 
 static const char *dh_listen_mode_name(void) {
@@ -1032,15 +892,9 @@ static void accept_loop(void) {
 void dh_http_start(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-#if DH_DEVICE_SESSIONS
         const uint16_t firstPort = DH_HTTP_PORT_FIRST + 1;
         const char *portRange = "8089..8108";
         const char *portFailure = "端口 8089..8108 全被占用, 本地服务不可用";
-#else
-        const uint16_t firstPort = DH_HTTP_PORT_FIRST;
-        const char *portRange = "8088..8108";
-        const char *portFailure = "端口 8088..8108 全被占用, 本地服务不可用";
-#endif
         for (uint16_t p = firstPort; p <= DH_HTTP_PORT_LAST; p++) {
             int fd = try_bind(p);
             if (fd >= 0) { gListenFD = fd; gPort = p; break; }

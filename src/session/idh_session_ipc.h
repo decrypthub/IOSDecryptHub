@@ -24,6 +24,10 @@ extern NSString *const IDHSessionStateDirectory;
 extern NSString *const IDHSessionModePath;
 extern NSString *const IDHSessionRemotePath;
 
+// Prefer a verified root-owned container alias when available; otherwise try the
+// current global service endpoint with unchanged root-peer authentication. An OS
+// sandbox denial remains a denial (no entitlement, protocol or authority fallback).
+NSString *IDHSessionClientSocketPath(void);
 BOOL IDHSessionModeEnabled(void);
 NSString *IDHSessionExecutablePath(pid_t pid);
 NSDictionary *IDHSessionRequest(NSDictionary *request);

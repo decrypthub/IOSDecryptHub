@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>IDHCloseoutHelper</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.decrypthub.idhcloseout.helper2.20261128</string>
+	<key>CFBundleName</key>
+	<string>IDH Authorized Keychain Closeout</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>NSPrincipalClass</key>
+	<string>IDHAuthorizedKeychainCloseout20261128</string>
+</dict>
+</plist>

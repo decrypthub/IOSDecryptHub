@@ -9,7 +9,8 @@
 #   IOSDecryptHubLoader.dylib  ElleKit 注入加载器（读名单 → dlopen 引擎，无 hook）
 #   decrypt_helper.dylib       运行时分析引擎（本仓 src/ 编译产物）
 #   IOSDecryptHubManager.app   管理器 App（唯一入口：应用开关 / 更新 / 关于）
-#   IOSDecryptHubUpdated       updater daemon，一次性进程（检查/安装/回滚），见 AGENTS.md
+#   IOSDecryptHubUpdated       整包更新 helper（检查/安装/回滚）
+#   idhjd                     常驻设备领域服务（会话/配置/存储/路由）
 #
 # 设置面板（PreferenceBundle）已移除：与管理器 App 功能重复，只保留 App 一个入口。
 #
@@ -41,6 +42,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/build/deb"
 VENDOR_DIR="$SCRIPT_DIR/vendor/dylib"
 VERSION=$(grep '^VERSION' "$SCRIPT_DIR/Makefile" | head -1 | sed 's/.*:= *//')
+SOURCE_COMMIT="${IDH_SOURCE_COMMIT:-unknown}"
+if [ "$SOURCE_COMMIT" != unknown ] && ! printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+    echo 'IDH_SOURCE_COMMIT must be a lower-case 40-hex commit or unset' >&2
+    exit 1
+fi
 MIN_IOS=$(sed -n 's/^PACKAGE_MIN_IOS[[:space:]]*:=[[:space:]]*//p' "$SCRIPT_DIR/Makefile")
 [ "$MIN_IOS" = "15.0" ] || { echo "invalid package minimum OS" >&2; exit 1; }
 PKG_NAME="com.iosdecrypthub"
@@ -88,9 +94,9 @@ compile_loader() {
     mkdir -p "$(dirname "$OUT")"
     $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
         -dynamiclib -install_name /usr/lib/IOSDecryptHub/IOSDecryptHubLoader.dylib \
-        -ObjC -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" \
+        -ObjC -fobjc-arc -fblocks -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" -DDH_VERSION_STR=\"${VERSION}\" \
         -framework Foundation \
-        "$LOADER_SRC" -o "$OUT"
+        "$LOADER_SRC" "$SCRIPT_DIR/src/session/idh_session_ipc.m" -o "$OUT"
 }
 
 compile_app() {
@@ -138,7 +144,7 @@ compile_session_daemon() {
     "$CC" "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
         -fobjc-arc -Wall -O2 -DIDH_ROOT_HIDE="$ROOT_HIDE" -DDH_VERSION_STR=\"${VERSION}\" -DIDH_MIN_SUPPORTED_IOS=\"${MIN_IOS}\" -framework Foundation -framework Security -lsqlite3 \
         "$SCRIPT_DIR/daemon/idhjd.m" "$SCRIPT_DIR/daemon/idh_session_store.m" \
-        "$SCRIPT_DIR/daemon/idh_session_service.m" "$SCRIPT_DIR/daemon/idh_session_http.m" \
+        "$SCRIPT_DIR/daemon/idh_session_service.m" "$SCRIPT_DIR/daemon/idh_container_transport.m" "$SCRIPT_DIR/daemon/idh_session_http.m" \
         "$SCRIPT_DIR/daemon/idh_device_apps.m" "$SCRIPT_DIR/daemon/idh_device_api.m" \
         "$SCRIPT_DIR/daemon/idh_app_settings.m" "$SCRIPT_DIR/src/core/dh_capture_schema.m" "$SCRIPT_DIR/src/core/dh_app_settings_schema.m" \
         "$SCRIPT_DIR/src/session/idh_session_ipc.m" -o "$OUT"
@@ -237,8 +243,10 @@ build_variant() {
     rm -rf "$STAGE"
     # SMB 等网络卷 chmod 无效（文件全是 700），dpkg-deb 会拒绝打包：
     # 真正的打包树放在本地临时目录并在那里修正权限；断言仍读 $STAGE（内容一致）。
-    local PKG_STAGE="${TMPDIR:-/tmp}/dhstage-$VARIANT"
-    rm -rf "$PKG_STAGE"
+    # A shared fixed /tmp name can erase another concurrent build's staging.
+    # mktemp owns a fresh local inode; only this invocation ever removes it.
+    local PKG_STAGE
+    PKG_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/idhstage-${VARIANT}.XXXXXX")
     mkdir -p "$STAGE/DEBIAN"
     mkdir -p "$STAGE/${PREFIX}/Library/MobileSubstrate/DynamicLibraries"
     mkdir -p "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub"
@@ -250,14 +258,17 @@ build_variant() {
 Package: ${PKG_NAME}
 Name: IOSDecryptHub
 Version: ${VERSION}
+X-IDH-Source-Commit: ${SOURCE_COMMIT}
 Architecture: ${ARCHITECTURE}
-Description: iOS 运行时安全分析工具 — 注入目标 App 后实时查看加解密明文、密钥、文件与网络行为（WebUI + MCP）
+Description: iOS 运行时安全分析工具 — 注入目标 App 后实时查看加解密明文、密钥、文件与网络行为（设备能力 API；电脑 CLI 提供标准 MCP）
 Maintainer: IOSDecryptHub
 Author: IOSDecryptHub
 Section: Tweaks
 Depends: ellekit
 Conflicts: com.iosdecrypthub.trollstore
 CTRL
+
+    printf '%s\n' "$SOURCE_COMMIT" > "$STAGE/${PREFIX}/usr/lib/IOSDecryptHub/source-commit.txt"
 
     cp "$LOADER_OUT" "$STAGE/${PREFIX}/Library/MobileSubstrate/DynamicLibraries/IOSDecryptHubLoader.dylib"
     cp "$SCRIPT_DIR/Filter.plist" "$STAGE/${PREFIX}/Library/MobileSubstrate/DynamicLibraries/IOSDecryptHubLoader.plist"

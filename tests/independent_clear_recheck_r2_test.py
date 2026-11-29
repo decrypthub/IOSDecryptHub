@@ -7,6 +7,7 @@ phone, real capture directory or Keychain is accessed. Non-Mac is NOT_RUN (77).
 The old review and its assertions are not imported or changed.
 """
 from pathlib import Path
+from capability_source import read_capability_source
 import argparse
 import hashlib
 import json
@@ -50,7 +51,7 @@ def extract(s, signature):
     raise ValueError(signature)
 
 
-core = (root / "src/core/dh_capability_dispatch.m").read_text()
+core = read_capability_source(root)
 http = (root / "src/server/http_server.m").read_text()
 prefix = (root / "tests/log_persistence_fixture.m").read_text().split("static void appendEntry(")[0]
 prefix = prefix.replace('#import "../src/core/log_store.m"', '#import "' + str(root / "src/core/log_store.m") + '"')
@@ -62,7 +63,7 @@ fixture += '#import "' + str(root / "src/core/dh_capability_validation.h") + '"\
 exact = []
 for sig in ["static NSDictionary *tool_ok(", "static NSDictionary *tool_err(",
             "static NSInteger category_from_string(", "static NSDictionary *tool_clear_events(",
-            "static NSArray *operation_definitions(void)"]:
+            "NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void)"]:
     body = extract(core, sig)
     exact.append({"signature": sig, "sha256": hashlib.sha256(body.encode()).hexdigest()})
     fixture += body + "\n"

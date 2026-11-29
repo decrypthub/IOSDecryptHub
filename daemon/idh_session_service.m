@@ -16,6 +16,7 @@
 
 #import "idh_session_store.h"
 #import "idh_device_apps.h"
+#import "idh_container_transport.h"
 #import "idh_app_settings.h"
 #import "../src/core/dh_capture_schema.h"
 #import "../src/core/dh_app_settings_schema.h"
@@ -476,6 +477,16 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     return IDHMakeProductContract(@DH_VERSION_STR,@IDH_MIN_SUPPORTED_IOS);
 }
 
+- (NSArray<NSString *> *)enabledAgentBundles {
+    if (!IDHSessionModeEnabled()) return @[];
+    id value = [NSDictionary dictionaryWithContentsOfFile:_scopePath][DH_KEY_BUNDLES];
+    if (![value isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray *bundles = [NSMutableArray new];
+    for (id item in value)
+        if (stringValue(item,255) && ![item hasPrefix:@"com.apple."] && ![bundles containsObject:item]) [bundles addObject:item];
+    return bundles;
+}
+
 - (NSDictionary *)health {
     [self expirePresence];
     NSArray *entries = [_presence.allValues sortedArrayUsingDescriptors:@[
@@ -585,6 +596,12 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return failure(@"unsupported_protocol");
     NSString *action = stringValue(message[@"action"], 32);
     [self expire];
+    if ([action isEqualToString:@"loader_bootstrap"]) {
+        if(![message[@"loaderBuild"] isEqual:@DH_VERSION_STR])return failure(@"component_mismatch");
+        NSString *bundle=bundleForExecutable(executable);
+        if(!bundle || [bundle hasPrefix:@"com.apple."])return failure(@"invalid_agent");
+        return @{@"ok":@YES,@"scopeEnabled":@(IDHSessionModeEnabled() && scopeContains(_scopePath,bundle))};
+    }
     if ([action isEqualToString:@"agent_sync"]) {
         NSString *bundle = bundleForExecutable(executable);
         if (!bundle || [bundle isEqualToString:@"com.iosdecrypthub.manager"]) return failure(@"invalid_agent");
@@ -678,6 +695,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
             if (unlink(IDHSessionModePath.fileSystemRepresentation) && errno != ENOENT) return failure(@"storage_error");
             [_agents removeAllObjects];
         }
+        IDHRefreshContainerTransport([self enabledAgentBundles]);
         return @{@"ok": @YES};
     }
     if ([action isEqualToString:@"read"])

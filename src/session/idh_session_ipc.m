@@ -18,6 +18,37 @@ NSString *const IDHSessionStateDirectory = @"/private/var/db/idhjd-v1";
 NSString *const IDHSessionModePath = @"/private/var/db/idhjd-v1/enabled";
 NSString *const IDHSessionRemotePath = @"/private/var/db/idhjd-v1/listen-remote";
 
+static NSString *containerSocketPath(NSString *home) {
+    NSString *directory = [home stringByAppendingPathComponent:@".idh3"];
+    NSString *endpoint = [directory stringByAppendingPathComponent:@"s"];
+    struct stat info;
+    // A container-shaped HOME does not prove that root could publish an alias.
+    // Never adopt an App-owned directory/socket or follow its symlink here.
+    if (lstat(directory.fileSystemRepresentation, &info) != 0 ||
+        !S_ISDIR(info.st_mode) || info.st_uid != 0 || (info.st_mode & 0777) != 0755)
+        return nil;
+    if (lstat(endpoint.fileSystemRepresentation, &info) != 0 ||
+        !S_ISSOCK(info.st_mode) || info.st_uid != 0)
+        return nil;
+    return endpoint;
+}
+
+NSString *IDHSessionClientSocketPath(void) {
+    NSString *home = NSHomeDirectory().stringByStandardizingPath;
+    NSString *parent = home.stringByDeletingLastPathComponent;
+    if (([parent isEqual:@"/var/mobile/Containers/Data/Application"] ||
+         [parent isEqual:@"/private/var/mobile/Containers/Data/Application"]) &&
+        [[NSUUID alloc] initWithUUIDString:home.lastPathComponent]) {
+        NSString *endpoint = containerSocketPath(home);
+        if (endpoint) return endpoint;
+    }
+    // Same current IPC3 endpoint, not an older protocol or an authorization
+    // fallback. Platform-authorized clients/Manager can use the global listener;
+    // an ordinary sandbox still receives its real OS denial. Root-peer and
+    // daemon PID/audit/build/scope checks below are unchanged.
+    return IDHSessionSocketPath;
+}
+
 BOOL IDHSessionModeEnabled(void) {
     struct stat info;
     return lstat(IDHSessionModePath.fileSystemRepresentation, &info) == 0 &&
@@ -142,7 +173,7 @@ NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeo
         int flags=fcntl(fd,F_GETFL,0);
         if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0)return nil;
         struct sockaddr_un address={.sun_family=AF_UNIX};
-        if(strlcpy(address.sun_path,IDHSessionSocketPath.fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
+        if(strlcpy(address.sun_path,IDHSessionClientSocketPath().fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
             errno=ENAMETOOLONG;return nil;
         }
         lastRequestStage="connect";

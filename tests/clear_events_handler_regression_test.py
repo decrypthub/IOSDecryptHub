@@ -6,6 +6,7 @@ existing log_persistence fixture. Assertion is the advertised disk-preservation
 contract, not the observed implementation. A failure is intentionally retained.
 """
 from pathlib import Path
+from capability_source import read_capability_source
 import argparse
 import hashlib
 import json
@@ -51,7 +52,7 @@ def function(text, signature):
     raise AssertionError(signature)
 
 
-core = (root / "src/core/dh_capability_dispatch.m").read_text()
+core = read_capability_source(root)
 prefix = (root / "tests/log_persistence_fixture.m").read_text().split("static void appendEntry(")[0]
 prefix = prefix.replace('#import "../src/core/log_store.m"', '#import "' + str(root / "src/core/log_store.m") + '"')
 fixture = prefix + '\n#import "' + str(root / "src/core/dh_capability_dispatch.h") + '"\n'
@@ -61,7 +62,7 @@ fixture += function(core, "static NSDictionary *tool_err(") + "\n"
 fixture += "NSInteger dh_log_category_count(void){return 9;}\n"
 fixture += function(core, "static NSInteger category_from_string(") + "\n"
 fixture += function(core, "static NSDictionary *tool_clear_events(") + "\n"
-fixture += function(core, "static NSArray *operation_definitions(void)") + "\n"
+fixture += function(core, "NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void)") + "\n"
 fixture += r'''
 static unsigned executions;
 static NSDictionary *dispatch_tool_guarded(NSString *name, NSDictionary *arguments){

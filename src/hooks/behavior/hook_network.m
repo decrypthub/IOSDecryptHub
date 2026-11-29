@@ -56,6 +56,8 @@ static const void *kDHSetHTTPBody = &kDHSetHTTPBody;
 static uint64_t dh_now_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000ULL + tv.tv_usec / 1000; }
 static uint64_t dh_cur_tid(void) { uint64_t t = 0; pthread_threadid_np(NULL, &t); return t; }
 
+@class DHNetStreamBody;
+static void dh_net_install_ws_for_task(id task);
 // 建任务瞬间的请求快照。必须在调用 orig 之前取 HTTPBody, 发出去之后原对象上的 body 经常变 nil。
 @interface DHNetSnap : NSObject
 @property (copy)   NSString *method;
@@ -72,9 +74,13 @@ static uint64_t dh_cur_tid(void) { uint64_t t = 0; pthread_threadid_np(NULL, &t)
 @property (assign) uint64_t tsMs;
 @property (assign) uint64_t tid;
 @property (assign) uint64_t captureEpoch;
+@property (strong) DHNetStreamBody *streamBody;
+@property (assign) BOOL completionPaired;
 @end
 @implementation DHNetSnap
 @end
+
+#include "dh_network_stream_observer.inc"
 
 static NSDictionary *dh_merge_headers(NSDictionary *base, NSDictionary *extra) {
     if (!base.count) return extra.count ? [extra copy] : nil;
@@ -96,13 +102,12 @@ static DHNetSnap *dh_snap_from_request(NSURLRequest *req, id session) {
     }
     if (req.allHTTPHeaderFields.count) [h addEntriesFromDictionary:req.allHTTPHeaderFields];
     s.headers = h;
-    NSData *body = req.HTTPBody;
-    if (!body.length) body = objc_getAssociatedObject(req, kDHSetHTTPBody);
+    NSInputStream *stream = req.HTTPBodyStream;
+    NSData *body = stream ? nil : req.HTTPBody;
+    if (!stream && !body.length) body = objc_getAssociatedObject(req, kDHSetHTTPBody);
     s.body = body;
-    // HTTPBodyStream 的字节读出来就会消耗原流 (系统随后还要用它发包), 且超长流无法无损重建,
-    // 故只做诚实标注、不读内容。AFNetworking multipart 等上传走的正是这条路。
-    if (!body.length && req.HTTPBodyStream)
-        s.bodyNote = @"[request body carried by HTTPBodyStream — not captured]";
+    if (stream) dh_net_track_body_stream(s, stream, @"request-HTTPBodyStream", NO);
+    dh_net_observe_stream_delegate(session);
     s.callStack = DHCallStackFiltered();
     s.tsMs = dh_now_ms();
     s.tid = dh_cur_tid();
@@ -110,13 +115,21 @@ static DHNetSnap *dh_snap_from_request(NSURLRequest *req, id session) {
 }
 
 static void dh_attach_snap(id task, DHNetSnap *snap) {
-    if (task && snap) objc_setAssociatedObject(task, kDHNetSnap, snap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (task && snap) {
+        objc_setAssociatedObject(task, kDHNetSnap, snap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (snap.streamBody) { snap.streamBody.task = task; dh_net_observe_task_lifecycle(task); }
+    }
 }
 
 static void (*orig_setHTTPBody)(id, SEL, NSData *) = NULL;
 static void swz_setHTTPBody(id self, SEL _cmd, NSData *body) {
-    if (body) objc_setAssociatedObject(self, kDHSetHTTPBody, body, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(self, kDHSetHTTPBody, body, OBJC_ASSOCIATION_COPY_NONATOMIC);
     if (orig_setHTTPBody) orig_setHTTPBody(self, _cmd, body);
+}
+static void (*orig_setHTTPBodyStream)(id, SEL, NSInputStream *);
+static void swz_setHTTPBodyStream(id self, SEL _cmd, NSInputStream *stream) {
+    objc_setAssociatedObject(self, kDHSetHTTPBody, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (orig_setHTTPBodyStream) orig_setHTTPBodyStream(self, _cmd, stream);
 }
 
 // ============================================================
@@ -347,6 +360,7 @@ static id (*orig_dtURLCH)(id, SEL, NSURL *, DHDataCH) = NULL;
 static id (*orig_upReqCH)(id, SEL, NSURLRequest *, NSData *, DHDataCH) = NULL;
 static id (*orig_dtReq)(id, SEL, NSURLRequest *) = NULL;
 static id (*orig_upReq)(id, SEL, NSURLRequest *, NSData *) = NULL;
+static id (*orig_streamedReq)(id, SEL, NSURLRequest *) = NULL;
 
 // 下载任务 completion 块签名: (下载落地临时文件 URL, 响应, 错误)。响应体是磁盘文件, 不读内容,
 // 只配对 URL+状态码+响应头(请求仍完整), 把「请求-only」升级成「请求↔响应」记录。
@@ -396,12 +410,18 @@ static DHNetSnap *dh_snap_from_url(NSURL *url, NSString *method) {
 // 若该 task 没有先记条目(极少数: resume 没命中), 退化为直接追加一条完整记录, 绝不丢包。
 static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLResponse *resp, NSError *err) {
     if (!dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) || snap.captureEpoch!=dh_capture_operation_epoch(DH_OP_NETWORK_HTTP)) return;
+    // Serialize progress/terminal replacement on the task, never around its real I/O.
+    @synchronized (task ?: snap) {
     NSURLRequest *cur = [task isKindOfClass:[NSURLSessionTask class]] ? [(NSURLSessionTask *)task currentRequest] : nil;
     NSDictionary *hdrs = dh_merge_headers(snap.headers, cur.allHTTPHeaderFields);
     NSData *body = snap.body ?: cur.HTTPBody;
     if (!body.length) body = objc_getAssociatedObject(cur, kDHSetHTTPBody);
-    DHLogEntry *full = dh_net_make_entry(snap.method, snap.url, hdrs, body, snap.bodyNote,
+    NSString *bodyNote = snap.bodyNote;
+    dh_net_stream_finish(snap.streamBody, err);
+    NSDictionary *streamPayload = dh_net_stream_snapshot(snap.streamBody, &body, &bodyNote);
+    DHLogEntry *full = dh_net_make_entry(snap.method, snap.url, hdrs, body, bodyNote,
                                          respData, resp, snap.respNote, err, snap.callStack, snap.tsMs, snap.tid);
+    if (streamPayload) full.eventPayload = @{@"requestBody": streamPayload};
     DHLogEntry *eager = task ? objc_getAssociatedObject(task, kDHNetEntry) : nil;
     if (!full) return;
     if (eager) {
@@ -410,6 +430,26 @@ static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLRespo
     } else {
         [[DHLogStore shared] append:full];
     }
+    }
+}
+
+static void dh_net_stream_entry_refresh(id task) {
+    if (!task || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return;
+    @synchronized (task) {
+        DHNetSnap *snap = objc_getAssociatedObject(task, kDHNetSnap);
+        DHNetStreamBody *stream = snap.streamBody;
+        if (!stream || stream.finished || snap.captureEpoch != dh_capture_operation_epoch(DH_OP_NETWORK_HTTP)) return;
+        DHLogEntry *previous = objc_getAssociatedObject(task, kDHNetEntry);
+        if (!previous) return;
+        NSData *body = nil; NSString *note = nil;
+        NSDictionary *payload = dh_net_stream_snapshot(stream, &body, &note);
+        DHLogEntry *next = dh_net_make_entry(snap.method, snap.url, snap.headers, body, note, nil, nil, nil, nil, snap.callStack, snap.tsMs, snap.tid);
+        if (next) {
+            next.eventPayload = @{@"requestBody": payload};
+            [[DHLogStore shared] replaceNetworkEntry:previous with:next];
+            objc_setAssociatedObject(task, kDHNetEntry, next, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
 }
 
 // -[NSURLSession dataTaskWithRequest:completionHandler:]
@@ -417,6 +457,7 @@ static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLRespo
 static id swz_dtReqCH(id self, SEL _cmd, NSURLRequest *req, DHDataCH ch) {
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dtReqCH(self, _cmd, req, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDataCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
         @try { dh_net_enrich(weakTask, snap, data, resp, err); }
@@ -433,6 +474,7 @@ static id swz_dtReqCH(id self, SEL _cmd, NSURLRequest *req, DHDataCH ch) {
 static id swz_dtURLCH(id self, SEL _cmd, NSURL *url, DHDataCH ch) {
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dtURLCH(self, _cmd, url, ch);
     DHNetSnap *snap = dh_snap_from_url(url, @"GET");
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDataCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
         @try { dh_net_enrich(weakTask, snap, data, resp, err); }
@@ -450,6 +492,7 @@ static id swz_upReqCH(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData, DH
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_upReqCH(self, _cmd, req, bodyData, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
     if (bodyData.length) snap.body = bodyData;
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDataCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
         @try { dh_net_enrich(weakTask, snap, data, resp, err); }
@@ -482,6 +525,15 @@ static id swz_upReq(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData) {
     return task;
 }
 
+static id swz_streamedReq(id self, SEL _cmd, NSURLRequest *req) {
+    if (!orig_streamedReq) return nil;
+    DHNetSnap *snap = dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) ? dh_snap_from_request(req, self) : nil;
+    if (snap && !snap.streamBody) snap.streamBody = [DHNetStreamBody new];
+    id task = orig_streamedReq(self, _cmd, req);
+    dh_attach_snap(task, snap);
+    return task;
+}
+
 // 下载落地文件预览上限: 只读头部作 output 预览(magic/文本头), 不把整文件塞进日志内存。
 // 落盘 blob 另有 64KB 上限, 这里取同样量级。
 #define DH_NET_MAX_DOWNLOAD_PREVIEW (64 * 1024)
@@ -511,6 +563,7 @@ static void dh_snap_download_preview(DHNetSnap *snap, NSURL *location, NSURLResp
 static id swz_dlReqCH(id self, SEL _cmd, NSURLRequest *req, DHDownloadCH ch) {
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dlReqCH(self, _cmd, req, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDownloadCH wrapped = ^(NSURL *location, NSURLResponse *resp, NSError *err) {
         @try {
@@ -530,6 +583,7 @@ static id swz_dlReqCH(id self, SEL _cmd, NSURLRequest *req, DHDownloadCH ch) {
 static id swz_dlURLCH(id self, SEL _cmd, NSURL *url, DHDownloadCH ch) {
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dlURLCH(self, _cmd, url, ch);
     DHNetSnap *snap = dh_snap_from_url(url, @"GET");
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDownloadCH wrapped = ^(NSURL *location, NSURLResponse *resp, NSError *err) {
         @try {
@@ -552,6 +606,7 @@ static id swz_dlResumeCH(id self, SEL _cmd, NSData *resumeData, DHDownloadCH ch)
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_dlResumeCH(self, _cmd, resumeData, ch);
     DHNetSnap *snap = dh_snap_from_request(nil, self);
     snap.bodyNote = @"[resume] 断点续传下载，请求体不适用";
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDownloadCH wrapped = ^(NSURL *location, NSURLResponse *resp, NSError *err) {
         @try {
@@ -572,6 +627,7 @@ static id swz_upFileCH(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL, DHD
     if (!ch || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) return orig_upFileCH(self, _cmd, req, fileURL, ch);
     DHNetSnap *snap = dh_snap_from_request(req, self);
     if (!snap.body.length) { NSData *fb = dh_body_from_fileurl(fileURL); if (fb.length) snap.body = fb; }
+    snap.completionPaired = YES;
     __block __weak id weakTask = nil;
     DHDataCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
         @try { dh_net_enrich(weakTask, snap, data, resp, err); }
@@ -616,22 +672,25 @@ static BOOL swz_instance(Class cls, SEL sel, IMP newImp, IMP *origOut, NSString 
 static void (*orig_task_resume)(id, SEL) = NULL;
 static void swz_task_resume(id self, SEL _cmd) {
     @try {
+        if ([self respondsToSelector:@selector(sendMessage:completionHandler:)]) dh_net_install_ws_for_task(self);
         if (dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) &&
             !objc_getAssociatedObject(self, kDHNetEntry)) {   // 每个 task 只在首个 resume 记一次
             NSURLSessionTask *task = (NSURLSessionTask *)self;
             NSURLRequest *req = task.currentRequest ?: task.originalRequest;
             DHNetSnap *snap = objc_getAssociatedObject(self, kDHNetSnap);
+            if (!snap && req.HTTPBodyStream) { snap = dh_snap_from_request(req, nil); dh_attach_snap(self, snap); }
+            if (snap.streamBody && req.HTTPBodyStream) dh_net_track_body_stream(snap, req.HTTPBodyStream, @"task-currentRequest", NO);
             NSString *urlStr = snap.url.length ? snap.url : req.URL.absoluteString;
             if (urlStr.length) {
                 NSString *method = snap.method ?: (req.HTTPMethod ?: @"GET");
                 NSDictionary *hdrs = dh_merge_headers(snap.headers, req.allHTTPHeaderFields);
                 NSData *body = snap.body ?: req.HTTPBody;
                 if (!body.length) body = objc_getAssociatedObject(req, kDHSetHTTPBody);
-                // WebSocket 任务不走 data/upload 建任务 swizzle、无 completion 配对, resume 兜底是
-                // 唯一记录点: 握手请求能留档, 但 101 之后的消息帧不在覆盖内, 诚实标注。
+                // HTTP 握手不是 WS 消息；消息的真实 completion 由独立的 WS observer 记录。
                 NSString *note = snap.bodyNote;
+                NSDictionary *streamPayload = dh_net_stream_snapshot(snap.streamBody, &body, &note);
                 if (!note.length && [self respondsToSelector:@selector(sendMessage:completionHandler:)])
-                    note = @"[websocket handshake — message frames not captured]";
+                    note = @"[websocket handshake only — message outcomes recorded separately]";
                 // 只记请求段(响应/错误留空); 保留请求时刻/线程/调用栈, 便于与 crypto 关联。
                 DHLogEntry *eager = dh_net_make_entry(method, urlStr, hdrs, body, note,
                                                       nil, nil, nil, nil,
@@ -639,6 +698,7 @@ static void swz_task_resume(id self, SEL _cmd) {
                                                       snap.tsMs ? snap.tsMs : dh_now_ms(),
                                                       snap.tid ? snap.tid : dh_cur_tid());
                 if (eager && (!snap || snap.captureEpoch==dh_capture_operation_epoch(DH_OP_NETWORK_HTTP))) {
+                    if (streamPayload) eager.eventPayload = @{@"requestBody": streamPayload};
                     objc_setAssociatedObject(self, kDHNetEntry, eager, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     [[DHLogStore shared] append:eager];
                 }
@@ -694,6 +754,7 @@ static void install_urlsession_hook(void) {
     swz_instance(sc, @selector(uploadTaskWithRequest:fromData:completionHandler:),(IMP)swz_upReqCH, (IMP *)&orig_upReqCH,@"NSURLSession");
     swz_instance(sc, @selector(dataTaskWithRequest:),                         (IMP)swz_dtReq, (IMP *)&orig_dtReq,@"NSURLSession");
     swz_instance(sc, @selector(uploadTaskWithRequest:fromData:),            (IMP)swz_upReq, (IMP *)&orig_upReq,@"NSURLSession");
+    swz_instance(sc, @selector(uploadTaskWithStreamedRequest:), (IMP)swz_streamedReq, (IMP *)&orig_streamedReq, @"NSURLSession");
     // 下载 / 文件上传 completion 建任务 (响应配对 + fromFile 请求体快照)
     swz_instance(sc, @selector(downloadTaskWithRequest:completionHandler:),      (IMP)swz_dlReqCH, (IMP *)&orig_dlReqCH,@"NSURLSession");
     swz_instance(sc, @selector(downloadTaskWithURL:completionHandler:),          (IMP)swz_dlURLCH, (IMP *)&orig_dlURLCH,@"NSURLSession");
@@ -701,9 +762,11 @@ static void install_urlsession_hook(void) {
     swz_instance(sc, @selector(uploadTaskWithRequest:fromFile:completionHandler:),(IMP)swz_upFileCH, (IMP *)&orig_upFileCH,@"NSURLSession");
     swz_instance(sc, @selector(uploadTaskWithRequest:fromFile:),                 (IMP)swz_upFile, (IMP *)&orig_upFile,@"NSURLSession");
 
-    Class mreq = NSClassFromString(@"NSMutableURLRequest");
+    Class mreq = object_getClass([NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://127.0.0.1/"]]) ?: NSClassFromString(@"NSMutableURLRequest");
     if (!swz_instance(mreq, @selector(setHTTPBody:), (IMP)swz_setHTTPBody, (IMP *)&orig_setHTTPBody,@"NSMutableURLRequest"))
         dh_health_hook_fail(DH_DIAG_SYS, "-[NSMutableURLRequest setHTTPBody:]");
+    if (!swz_instance(mreq, @selector(setHTTPBodyStream:), (IMP)swz_setHTTPBodyStream, (IMP *)&orig_setHTTPBodyStream, @"NSMutableURLRequest"))
+        dh_health_hook_fail(DH_DIAG_SYS, "-[NSMutableURLRequest setHTTPBodyStream:]");
 
     // 兜底: resume (delegate 型任务的请求) —— 定位真实实现类, 避免打空基类
     install_resume_hook();
@@ -718,92 +781,146 @@ static void install_urlsession_hook(void) {
 // ============================================================
 typedef void (^DHWSErrorCompletion)(NSError *);
 typedef void (^DHWSMessageCompletion)(NSURLSessionWebSocketMessage *, NSError *);
-
-static void dh_ws_log_message(id message, NSString *op, NSString *detail) {
-    if (!dh_capture_sub_enabled(DH_CAP_NETWORK) || !message) return;
-    NSData *body = nil;
-    NSString *kind = @"unknown";
-    @try {
-        if ([message respondsToSelector:@selector(data)]) {
-            NSData *d = [message data];
-            if (d.length) { body = d; kind = @"data"; }
-        }
-        if (!body.length && [message respondsToSelector:@selector(string)]) {
-            NSString *s = [message string];
-            if (s.length) { body = [s dataUsingEncoding:NSUTF8StringEncoding]; kind = @"string"; }
-        }
-    } @catch (__unused NSException *e) {}
-    if (!body.length) return;
-    net_log(@"WS", op, [NSString stringWithFormat:@"%@ kind=%@ len=%lu", detail, kind,
-                        (unsigned long)body.length],
-            dh_net_prefix_data(body.bytes, body.length));
-}
-
-static void (*orig_ws_send)(id, SEL, NSURLSessionWebSocketMessage *, DHWSErrorCompletion) = NULL;
-static void swz_ws_send(id self, SEL _cmd, NSURLSessionWebSocketMessage *message,
-                        DHWSErrorCompletion completion) {
-    dh_ws_log_message(message, @"send", @"ws");
-    if (orig_ws_send) orig_ws_send(self, _cmd, message, completion);
-}
-
-static void (*orig_ws_receive)(id, SEL, DHWSMessageCompletion) = NULL;
-static void swz_ws_receive(id self, SEL _cmd, DHWSMessageCompletion completion) {
-    if (!completion) {
-        if (orig_ws_receive) orig_ws_receive(self, _cmd, completion);
-        return;
+@interface DHWSMessageSnap : NSObject
+@property (strong) NSData *prefix;
+@property (copy) NSString *kind;
+@property (copy) NSDictionary *source;
+@property (copy) NSString *callStack;
+@property uint64_t length;
+@property uint64_t epoch;
+@property uint64_t startedMs;
+@property uint64_t tid;
+@property uint64_t messageID;
+@property BOOL messagePresent;
+@end
+@implementation DHWSMessageSnap
+@end
+static _Atomic uint64_t g_dh_ws_message_id;
+static _Thread_local unsigned g_dh_ws_call_depth;
+static DHWSMessageSnap *dh_ws_snapshot(id task, NSURLSessionWebSocketMessage *message) {
+    DHWSMessageSnap *snap = [DHWSMessageSnap new];
+    snap.epoch = dh_capture_operation_epoch(DH_OP_NETWORK_WEBSOCKET);
+    snap.startedMs = dh_now_ms(); snap.tid = dh_cur_tid();
+    snap.messageID = atomic_fetch_add(&g_dh_ws_message_id, 1) + 1;
+    snap.callStack = DHCallStackFiltered(); snap.messagePresent = message != nil; snap.kind = @"none";
+    NSURLSessionTask *t = [task isKindOfClass:NSURLSessionTask.class] ? task : nil;
+    snap.source = @{@"api": @"NSURLSessionWebSocketTask", @"concreteClass": NSStringFromClass(object_getClass(task)) ?: @"",
+        @"taskIdentifier": @(t.taskIdentifier), @"url": (t.currentRequest ?: t.originalRequest).URL.absoluteString ?: @""};
+    if (message.type == NSURLSessionWebSocketMessageTypeData && message) {
+        NSData *data = message.data;
+        snap.kind = @"binary"; snap.length = data.length;
+        snap.prefix = data.length ? dh_net_prefix_data(data.bytes, data.length) : [NSData data];
+    } else if (message) {
+        NSString *text = message.string ?: @"";
+        snap.kind = @"text"; snap.length = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        // Do not allocate an unbounded UTF-8 copy just to keep an 8 KiB preview.
+        uint8_t bytes[DH_NET_PAYLOAD_MAX]; NSUInteger used = 0;
+        [text getBytes:bytes maxLength:sizeof(bytes) usedLength:&used encoding:NSUTF8StringEncoding options:0 range:NSMakeRange(0, text.length) remainingRange:NULL];
+        snap.prefix = [NSData dataWithBytes:bytes length:used];
     }
-    DHWSMessageCompletion wrapped = ^(NSURLSessionWebSocketMessage *message, NSError *error) {
-        dh_ws_log_message(message, @"recv", @"ws");
-        completion(message, error);
-    };
-    if (orig_ws_receive) orig_ws_receive(self, _cmd, wrapped);
+    return snap;
 }
-
-static void (*orig_ws_ping)(id, SEL, DHWSErrorCompletion) = NULL;
-static void swz_ws_ping(id self, SEL _cmd, DHWSErrorCompletion completion) {
-    if (dh_capture_sub_enabled(DH_CAP_NETWORK))
-        net_log(@"WS", @"ping", @"ws ping", nil);
-    if (orig_ws_ping) orig_ws_ping(self, _cmd, completion);
+static void dh_ws_complete(DHWSMessageSnap *snap, NSString *op, NSError *error, BOOL completed) {
+    if (!snap || !dh_capture_operation_enabled(DH_OP_NETWORK_WEBSOCKET) || snap.epoch != dh_capture_operation_epoch(DH_OP_NETWORK_WEBSOCKET)) return;
+    NSString *outcome = !completed ? @"unknown" : (error ? @"error" : ([op isEqual:@"recv"] && !snap.messagePresent ? @"invalid-completion" : @"success"));
+    NSMutableDictionary *payload = [@{@"source": snap.source ?: @{}, @"phase": completed ? @"complete" : @"attempt",
+        @"outcome": outcome, @"messageId": @(snap.messageID), @"kind": snap.kind ?: @"none", @"messagePresent": @(snap.messagePresent),
+        @"length": @(snap.length), @"capturedBytes": @(snap.prefix.length), @"truncated": @(snap.length > snap.prefix.length),
+        @"startedMs": @(snap.startedMs), @"completedMs": @(completed ? dh_now_ms() : 0),
+        @"errorDomain": error.domain ?: @"", @"errorCode": @(error.code), @"errorDescription": error.localizedDescription ?: @""} mutableCopy];
+    DHLogEntry *entry = [DHLogEntry new]; entry.category = DHCategoryNetwork; entry.algorithm = @"WS"; entry.operation = op;
+    entry.eventPayload = payload;
+    entry.detail = [NSString stringWithFormat:@"NSURLSessionWebSocketTask url=%@ task=%@ message=%llu phase=%@ outcome=%@ kind=%@ len=%llu captured=%lu truncated=%@ error=%@/%ld %@",
+        snap.source[@"url"], snap.source[@"taskIdentifier"], (unsigned long long)snap.messageID, payload[@"phase"], outcome, snap.kind,
+        (unsigned long long)snap.length, (unsigned long)snap.prefix.length, payload[@"truncated"], error.domain ?: @"", (long)error.code, error.localizedDescription ?: @""];
+    if ([op isEqual:@"recv"]) entry.output = snap.prefix;
+    else entry.input = snap.prefix;
+    entry.timestamp = DHTimestampNow(); entry.timestampMs = snap.startedMs; entry.threadId = snap.tid; entry.callStack = snap.callStack ?: @"";
+    [[DHLogStore shared] append:entry];
 }
-
-static Class dh_impl_class_for_selector(Class start, SEL sel) {
-    for (Class c = start; c && c != [NSObject class]; c = class_getSuperclass(c)) {
-        unsigned int n = 0;
-        Method *ms = class_copyMethodList(c, &n);
-        BOOL found = NO;
-        for (unsigned int i = 0; i < n; i++) {
-            if (method_getName(ms[i]) == sel) { found = YES; break; }
-        }
-        if (ms) free(ms);
-        if (found) return c;
-    }
-    return nil;
+static void dh_net_install_ws_for_task(id task) {
+    if (!task) return;
+    Class cls = object_getClass(task);
+    BOOL send = dh_net_observe_selector(cls, @selector(sendMessage:completionHandler:), "-[NSURLSessionWebSocketTask sendMessage:completionHandler:]", ^id(IMP original) {
+        return [^(id target, NSURLSessionWebSocketMessage *message, DHWSErrorCompletion completion) {
+            DHWSMessageSnap *snap = nil;
+            if (!g_dh_ws_call_depth && dh_capture_operation_enabled(DH_OP_NETWORK_WEBSOCKET)) @try { snap = dh_ws_snapshot(target, message); } @catch (__unused NSException *e) {}
+            DHWSErrorCompletion wrapped = completion;
+            if (snap && completion) wrapped = ^(NSError *error) {
+                int saved = errno; @try { dh_ws_complete(snap, @"send", error, YES); } @catch (__unused NSException *e) {}
+                errno = saved; completion(error);
+            };
+            // Nil is forwarded unchanged. An unconfirmed attempt is never a sent message.
+            if (snap && !completion) @try { dh_ws_complete(snap, @"send", nil, NO); } @catch (__unused NSException *e) {}
+            ++g_dh_ws_call_depth;
+            @try { ((void (*)(id, SEL, id, DHWSErrorCompletion))original)(target, @selector(sendMessage:completionHandler:), message, wrapped); }
+            @finally { --g_dh_ws_call_depth; }
+        } copy];
+    });
+    BOOL recv = dh_net_observe_selector(cls, @selector(receiveMessageWithCompletionHandler:), "-[NSURLSessionWebSocketTask receiveMessageWithCompletionHandler:]", ^id(IMP original) {
+        return [^(id target, DHWSMessageCompletion completion) {
+            DHWSMessageSnap *started = nil;
+            if (completion && !g_dh_ws_call_depth && dh_capture_operation_enabled(DH_OP_NETWORK_WEBSOCKET)) @try { started = dh_ws_snapshot(target, nil); } @catch (__unused NSException *e) {}
+            DHWSMessageCompletion wrapped = completion;
+            if (started) wrapped = ^(NSURLSessionWebSocketMessage *message, NSError *error) {
+                int saved = errno;
+                @try {
+                    if (dh_capture_operation_enabled(DH_OP_NETWORK_WEBSOCKET) && started.epoch == dh_capture_operation_epoch(DH_OP_NETWORK_WEBSOCKET)) {
+                        DHWSMessageSnap *snap = dh_ws_snapshot(nil, message); snap.source = started.source; snap.epoch = started.epoch;
+                        snap.startedMs = started.startedMs; snap.tid = started.tid; snap.callStack = started.callStack; snap.messageID = started.messageID;
+                        dh_ws_complete(snap, @"recv", error, YES);
+                    }
+                } @catch (__unused NSException *e) {}
+                errno = saved; completion(message, error);
+            };
+            ++g_dh_ws_call_depth;
+            @try { ((void (*)(id, SEL, DHWSMessageCompletion))original)(target, @selector(receiveMessageWithCompletionHandler:), wrapped); }
+            @finally { --g_dh_ws_call_depth; }
+        } copy];
+    });
+    BOOL ping = dh_net_observe_selector(cls, @selector(sendPingWithPongReceiveHandler:), "-[NSURLSessionWebSocketTask sendPingWithPongReceiveHandler:]", ^id(IMP original) {
+        return [^(id target, DHWSErrorCompletion completion) {
+            DHWSMessageSnap *snap = nil;
+            if (!g_dh_ws_call_depth && dh_capture_operation_enabled(DH_OP_NETWORK_WEBSOCKET)) @try { snap = dh_ws_snapshot(target, nil); snap.kind = @"ping"; } @catch (__unused NSException *e) {}
+            DHWSErrorCompletion wrapped = completion;
+            if (snap && completion) wrapped = ^(NSError *error) { int saved = errno; @try { dh_ws_complete(snap, @"ping", error, YES); } @catch (__unused NSException *e) {} errno = saved; completion(error); };
+            if (snap && !completion) @try { dh_ws_complete(snap, @"ping", nil, NO); } @catch (__unused NSException *e) {}
+            ++g_dh_ws_call_depth;
+            @try { ((void (*)(id, SEL, DHWSErrorCompletion))original)(target, @selector(sendPingWithPongReceiveHandler:), wrapped); }
+            @finally { --g_dh_ws_call_depth; }
+        } copy];
+    });
+    if (!send || !recv || !ping) dh_health_hook_fail(DH_DIAG_SYS, "NSURLSessionWebSocketTask concrete message observer");
 }
-
 static void install_websocket_hooks(void) {
     Class cls = NSClassFromString(@"NSURLSessionWebSocketTask");
-    if (!cls) return;   // 低版本系统没有该类, 保持原行为
-
-    // webSocketTaskWithURL: 返回的是私有具体子类；方法常被该子类自己实现，
-    // 只打抽象基类会像旧的 NSURLSessionTask.resume 一样完全打空。
-    Class probeClass = nil;
+    if (!cls) return;
+    Class sessionClass = object_getClass([NSURLSession sharedSession]);
+    // Observe real task construction too: a probe class is not a coverage promise
+    // for custom/background sessions or a later OS concrete task class.
+    for (NSString *name in @[@"webSocketTaskWithURL:", @"webSocketTaskWithRequest:"]) {
+        SEL selector = NSSelectorFromString(name);
+        NSString *key = [NSString stringWithFormat:@"-[NSURLSession %@]", name];
+        dh_net_observe_selector(sessionClass, selector, key.UTF8String, ^id(IMP original) {
+            return [^id(id session, id argument) {
+                id task = ((id (*)(id, SEL, id))original)(session, selector, argument);
+                @try { dh_net_install_ws_for_task(task); } @catch (__unused NSException *e) {}
+                return task;
+            } copy];
+        });
+    }
+    dh_net_observe_selector(sessionClass, @selector(webSocketTaskWithURL:protocols:), "-[NSURLSession webSocketTaskWithURL:protocols:]", ^id(IMP original) {
+        return [^id(id session, NSURL *url, NSArray *protocols) {
+            id task = ((id (*)(id, SEL, id, id))original)(session, @selector(webSocketTaskWithURL:protocols:), url, protocols);
+            @try { dh_net_install_ws_for_task(task); } @catch (__unused NSException *e) {}
+            return task;
+        } copy];
+    });
     @try {
-        NSURLSessionWebSocketTask *probe =
-            [[NSURLSession sharedSession] webSocketTaskWithURL:[NSURL URLWithString:@"ws://127.0.0.1:1/"]];
-        if (probe) probeClass = object_getClass(probe);
-        @try { [probe cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil]; }
-        @catch (__unused NSException *e) {}
+        NSURLSessionWebSocketTask *probe = [[NSURLSession sharedSession] webSocketTaskWithURL:[NSURL URLWithString:@"ws://127.0.0.1:1/"]];
+        dh_net_install_ws_for_task(probe);
+        [probe cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
     } @catch (__unused NSException *e) {}
-
-    Class sendCls = dh_impl_class_for_selector(probeClass ?: cls, @selector(sendMessage:completionHandler:)) ?: cls;
-    Class recvCls = dh_impl_class_for_selector(probeClass ?: cls, @selector(receiveMessageWithCompletionHandler:)) ?: cls;
-    Class pingCls = dh_impl_class_for_selector(probeClass ?: cls, @selector(sendPingWithPongReceiveHandler:)) ?: cls;
-    swz_instance(sendCls, @selector(sendMessage:completionHandler:),
-                 (IMP)swz_ws_send, (IMP *)&orig_ws_send,@"NSURLSessionWebSocketTask");
-    swz_instance(recvCls, @selector(receiveMessageWithCompletionHandler:),
-                 (IMP)swz_ws_receive, (IMP *)&orig_ws_receive,@"NSURLSessionWebSocketTask");
-    swz_instance(pingCls, @selector(sendPingWithPongReceiveHandler:),
-                 (IMP)swz_ws_ping, (IMP *)&orig_ws_ping,@"NSURLSessionWebSocketTask");
 }
 
 // ============================================================
@@ -1264,6 +1381,7 @@ static void install_nsurlconnection_hook(void) {
 
 // ============================================================
 void dh_install_network_hooks(void) {
+    install_body_stream_hooks();
     install_urlsession_hook();
     install_websocket_hooks();
     install_nsurlconnection_hook();

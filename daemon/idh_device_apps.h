@@ -9,6 +9,7 @@
 NSDictionary *idh_apps_list(void);
 
 // 读取当前注入名单（loader 权威副本 prefs，读不到回退 jb config）
+NSString *idh_scope_preferences_path(void);
 NSArray<NSString *> *idh_scope_read(void);
 
 // {add:[],remove:[]} 合并写入：prefs plist(保留 updaterRequest 等键) + jb config 双写。

@@ -6,8 +6,7 @@
 #   * 打包脚本 (build_deb.sh) 与发布产物 (vendor/)
 #
 # ---------- 常用命令 ----------
-#   make                       编译引擎 (dev 变体, arm64)
-#   make VARIANT=trollstore    编译巨魔变体 (arm64) —— Release 里那个 dylib 资产
+#   make                       编译越狱 rootless 引擎 (arm64)
 #   make VARIANT=rootless      编译越狱变体 (arm64) —— deb 包里的引擎
 #   make dist                  产出带版本号的 decrypt_helper-<version>.dylib
 #   make deb                   打 rootless + roothide 两个越狱 deb
@@ -103,8 +102,8 @@ test-product-contract:
 test-session-contract:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: session contract fixtures need macOS Foundation"; else \
 		mkdir -p build && \
-		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/mcp_result_contract_test.m -o build/mcp_result_contract_test && \
-		./build/mcp_result_contract_test && \
+		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/capability_result_contract_test.m -o build/capability_result_contract_test && \
+		./build/capability_result_contract_test && \
 		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation src/session/idh_session_ipc.m tests/session_frame_contract_test.m -o build/session_frame_contract_test && \
 		./build/session_frame_contract_test; \
 	fi
@@ -157,6 +156,7 @@ build/control-mig/dh_fixture32_mach.c: tools/gen_control_mig.py
 
 test-hook-runtime test-hook-ios-build test-unwind-runtime test-flow-runtime test-operation-runtime test-unwind-recipes test-unwind-recipes-ios-build test-swift-runtime test-dispatch-entry-runtime test-control-runtime: $(CONTROL_MIG_SRC) $(CONTROL_MIG_CLIENT_SRC)
 
+HOOK_TEST_CFLAGS = -DDH_VARIANT=$(DH_VARIANT_NUM)
 HOOK_TEST_SRC := tests/hook_runtime_test.m src/core/dh_thunk.m src/core/dh_call_context.c src/core/dh_event.m src/core/dh_flow_swift.m src/core/dh_flow_dispatch.m \
     src/core/dh_hook_selftest.m src/core/dh_live_selftest.m src/core/dh_unwind.m src/trace/qbdi_live.m src/trace/qbdi_control.m src/trace/qbdi_control_selftest.mm src/core/dh_flow.m src/core/dh_flow_sources.m src/core/dh_flow_timers.m src/core/dh_flow_operations.m src/core/dh_flow_operation_selftest.m src/core/dh_flow_selftest.m src/core/dh_flow_cxx.mm \
     src/core/log_store.m src/core/dh_capture.c src/core/dh_noise.m src/core/dh_health.c src/core/dh_capability.c \
@@ -168,17 +168,17 @@ test-hook-runtime:
 	@mkdir -p build
 	clang -std=gnu11 -Isrc/core tests/hook_context_test.c src/core/dh_call_context.c -lpthread -o build/hook_context_test
 	./build/hook_context_test
-	clang -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation $(HOOK_TEST_SRC) -lc++ -o build/hook_runtime_test
+	clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation $(HOOK_TEST_SRC) -lc++ -o build/hook_runtime_test
 	python3 tests/run_hook_runtime_test.py build/hook_runtime_test
 
 test-unwind-runtime:
 	@mkdir -p build
-	clang -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/unwind_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/unwind_runtime_test
+	clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/unwind_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/unwind_runtime_test
 	python3 tests/run_unwind_runtime_test.py build/unwind_runtime_test
 
 test-operation-runtime:
 	@mkdir -p build
-	clang -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/operation_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/operation_runtime_test
+	clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/operation_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/operation_runtime_test
 	python3 tests/run_unwind_runtime_test.py build/operation_runtime_test
 
 # Optional native host dependency: tools/build_dobby_macos.sh, separate from
@@ -189,7 +189,7 @@ test-swift-runtime:
 	else \
 		mkdir -p build && \
 		xcrun swiftc -swift-version 5 -parse-as-library -O -emit-library -module-name IDHSwiftFixtures -target arm64-apple-macos12.0 tests/fixtures/IDHSwiftFixtures.swift -o build/IDHSwiftFixtures.dylib && \
-		clang -fobjc-arc -O2 -g -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=0 -Isrc/core -Isrc/server -Ivendor/dobby/include -framework Foundation tests/swift_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) vendor/dobby/lib/macos-arm64/libdobby.a -lc++ -o build/swift_runtime_test && \
+		clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O2 -g -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=0 -Isrc/core -Isrc/server -Ivendor/dobby/include -framework Foundation tests/swift_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) vendor/dobby/lib/macos-arm64/libdobby.a -lc++ -o build/swift_runtime_test && \
 		python3 tests/run_unwind_runtime_test.py build/swift_runtime_test; \
 	fi
 
@@ -201,7 +201,7 @@ test-dispatch-entry-runtime:
 		echo "SKIP: native arm64 macOS Dobby unavailable; run tools/build_dobby_macos.sh"; \
 	else \
 		mkdir -p build && \
-		clang -fobjc-arc -O2 -g -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=0 -Isrc/core -Isrc/server -Ivendor/dobby/include -framework Foundation tests/dispatch_entry_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) vendor/dobby/lib/macos-arm64/libdobby.a -lc++ -o build/dispatch_entry_runtime_test && \
+		clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O2 -g -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=0 -Isrc/core -Isrc/server -Ivendor/dobby/include -framework Foundation tests/dispatch_entry_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) vendor/dobby/lib/macos-arm64/libdobby.a -lc++ -o build/dispatch_entry_runtime_test && \
 		python3 tests/run_unwind_runtime_test.py build/dispatch_entry_runtime_test; \
 	fi
 
@@ -209,23 +209,23 @@ test-unwind-recipes:
 	@mkdir -p build
 	clang -std=c11 -Wall -Wextra -Werror -Isrc/core tests/unwind_recipe_test.c -o build/unwind_recipe_test
 	./build/unwind_recipe_test
-	clang -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/unwind_recipe_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/unwind_recipe_runtime_test
+	clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/unwind_recipe_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/unwind_recipe_runtime_test
 	python3 tests/run_unwind_runtime_test.py build/unwind_recipe_runtime_test
 
 test-unwind-recipes-ios-build:
 	@mkdir -p build
-	xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=14.0 -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/unwind_recipe_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/unwind_recipe_runtime_test_ios
+	xcrun --sdk iphoneos clang $(HOOK_TEST_CFLAGS) -arch arm64e -miphoneos-version-min=14.0 -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/unwind_recipe_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/unwind_recipe_runtime_test_ios
 	ldid -S build/unwind_recipe_runtime_test_ios
 
 test-hook-ios-build:
 	@mkdir -p build
-	xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=14.0 -isysroot $(shell xcrun --sdk iphoneos --show-sdk-path) \
+	xcrun --sdk iphoneos clang $(HOOK_TEST_CFLAGS) -arch arm64 -arch arm64e -miphoneos-version-min=14.0 -isysroot $(shell xcrun --sdk iphoneos --show-sdk-path) \
 	    -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation $(HOOK_TEST_SRC) -lc++ -o build/hook_runtime_test_ios
 	ldid -S build/hook_runtime_test_ios
 
 test-flow-runtime:
 	@mkdir -p build
-	clang -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/flow_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/flow_runtime_test
+	clang $(HOOK_TEST_CFLAGS) -fobjc-arc -O1 -g -DDH_HAVE_INLINE=0 -Isrc/core -Isrc/server -framework Foundation tests/flow_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) -lc++ -o build/flow_runtime_test
 	python3 tests/run_unwind_runtime_test.py build/flow_runtime_test
 
 # Separate native dependencies; never substitute a host archive into iOS.
@@ -236,7 +236,7 @@ test-control-runtime:
 		mkdir -p build && \
 		clang -arch arm64 -dynamiclib -fobjc-arc -O1 -g -Isrc/trace tests/fixtures/IDHControlNativeFixtures.mm -lc++ -Wl,-install_name,@loader_path/IDHControlNativeFixtures.dylib -o build/IDHControlNativeFixtures.dylib && \
 		clang -arch arm64 -dynamiclib -fobjc-arc -O1 -g -Isrc/trace -framework Foundation tests/fixtures/IDHControlFixtures.mm build/IDHControlNativeFixtures.dylib -lc++ -Wl,-install_name,@loader_path/IDHControlFixtures.dylib -o build/IDHControlFixtures.dylib && \
-		clang -arch arm64 -fobjc-arc -O1 -g -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=1 -Isrc/core -Isrc/server -Isrc/trace -Ivendor/dobby/include -Ivendor/qbdi/macos-arm64/include -framework Foundation tests/control_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) src/trace/qbdi_trace.m vendor/dobby/lib/macos-arm64/libdobby.a vendor/qbdi/macos-arm64/lib/libQBDI.a -lc++ -o build/control_runtime_test && \
+		clang $(HOOK_TEST_CFLAGS) -arch arm64 -fobjc-arc -O1 -g -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=1 -Isrc/core -Isrc/server -Isrc/trace -Ivendor/dobby/include -Ivendor/qbdi/macos-arm64/include -framework Foundation tests/control_runtime_test.m $(filter-out tests/hook_runtime_test.m,$(HOOK_TEST_SRC)) src/trace/qbdi_trace.m vendor/dobby/lib/macos-arm64/libdobby.a vendor/qbdi/macos-arm64/lib/libQBDI.a -lc++ -o build/control_runtime_test && \
 		python3 tests/run_control_runtime_test.py build/control_runtime_test && $(MAKE) test-control-breakpoint-forward; \
 	fi
 
@@ -299,11 +299,20 @@ SRC     := src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CL
            src/hooks/behavior/hook_network.m \
            src/hooks/behavior/hook_webkit.m \
            src/server/http_server.m \
+           src/server/dh_host_app_icon.m \
            src/core/dh_capability_dispatch.m \
-           src/server/mcp_server.m \
+           src/core/capabilities/dh_capability_analysis.m \
+           src/core/capabilities/dh_capability_symbols.m \
+           src/core/capabilities/dh_capability_objc.m \
+           src/core/capabilities/dh_capability_memory.m \
+           src/core/capabilities/dh_capability_events.m \
+           src/core/capabilities/dh_capability_hooks.m \
+           src/core/capabilities/dh_capability_flow.m \
+           src/core/capabilities/dh_capability_state.m \
+           src/core/capabilities/dh_capability_resources.m \
+           src/core/capabilities/dh_capability_catalog.m \
            src/trace/qbdi_trace.m \
            src/server/dh_log_json.m \
-           src/ui/ui_float.m \
            src/core/main.m \
            $(CAPSTONE_SRC)
 
@@ -315,55 +324,32 @@ FRAMEWORKS := -framework Foundation -framework UIKit -framework CoreGraphics -fr
 CAPSTONE_DEF := -DCAPSTONE_USE_SYS_DYN_MEM -DCAPSTONE_HAS_ARM -DCAPSTONE_HAS_ARM64
 VERSION_DEF := -DDH_VERSION_STR=\"$(VERSION)\"
 
-# ---------- 打包变体矩阵 ----------
-# 一份源码编出 4 个变体, 差别只有编译期 -DDH_VARIANT 编号 (见 src/core/dh_capability.c)。
-# 该编号目前只影响 MCP get_capabilities 握手自报的 variant 字段, 能力位不随变体改变。
-# 编号 0/1/2 已是已发布产物的既有语义, 不得重排; 新增只能往后追加。
-#   make                       -> dev        (0) 开发者手动注入 / DYLD_INSERT
-#   make VARIANT=trollstore    -> trollstore (1) 巨魔注入器 —— Release 里的 dylib 资产
-#   make VARIANT=rootless      -> rootless   (2) 越狱 rootless 包
-#   make VARIANT=roothide      -> roothide   (3) 越狱 roothide 包 (胖切片 arm64+arm64e)
-VARIANT ?= dev
-
-ifeq ($(VARIANT),dev)
-    DH_VARIANT_NUM := 0
-    ARCH    := arm64
-    MIN_IOS := 14.0
-else ifeq ($(VARIANT),trollstore)
-    DH_VARIANT_NUM := 1
-    ARCH    := arm64
-    MIN_IOS := 14.0
-else ifeq ($(VARIANT),rootless)
+# ---------- 唯一产品：越狱 rootless / RootHide ----------
+# 数字身份保持原 ABI，不再构建 dev / TrollStore 产品。
+VARIANT ?= rootless
+ARCH := arm64
+MIN_IOS := $(PACKAGE_MIN_IOS)
+ifeq ($(VARIANT),rootless)
     DH_VARIANT_NUM := 2
-    ARCH    := arm64
-    MIN_IOS := $(PACKAGE_MIN_IOS)
 else ifeq ($(VARIANT),roothide)
     DH_VARIANT_NUM := 3
-    ARCH    := arm64
-    MIN_IOS := $(PACKAGE_MIN_IOS)
 else
-    $(error 未知 VARIANT=$(VARIANT); 可选: dev / trollstore / rootless / roothide)
+    $(error 未知 VARIANT=$(VARIANT); 本仓仅支持 rootless / roothide)
 endif
-
-ifneq ($(filter $(VARIANT),rootless roothide),)
-    SRC += src/core/dh_session_agent.m src/session/idh_session_ipc.m
-    SESSION_DEF := -DDH_DEVICE_SESSIONS=1
-endif
+SRC += src/core/dh_session_agent.m src/session/idh_session_ipc.m
+SESSION_DEF := -DDH_DEVICE_SESSIONS=1
 
 # ---------- 1) iOS 真机 dylib (默认 target) ----------
 SDK     := $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)
 CC      := $(shell xcrun --find clang)
 ARCHS   ?= $(ARCH)
 ARCH_FLAGS := $(foreach A,$(ARCHS),-arch $(A))
-INCLUDES := -Isrc/core -Isrc/core/capstone/include -Isrc/hooks/crypto -Isrc/hooks/behavior -Isrc/server -Isrc/ui \
+INCLUDES := -Isrc/core -Isrc/core/capstone/include -Isrc/hooks/crypto -Isrc/hooks/behavior -Isrc/server -Isrc/core/capabilities \
             -Ivendor/dobby/include -Ivendor/qbdi/include
 
 # 依赖脚本分别编译真实 ABI 切片并 lipo 合并；缺任一请求切片在链接前失败。
 VENDOR_DEF  := -DDH_HAVE_INLINE=1 -DDH_HAVE_QBDI=1
 VENDOR_LIBS := vendor/dobby/lib/libdobby.a vendor/qbdi/lib/libQBDI.a -lc++
-WEB_HEADER := src/server/web_index_html.h
-WECHAT_HEADER := src/server/web_wechat_png.h
-WEB_ASSETS := $(WEB_HEADER) $(WECHAT_HEADER)
 
 CFLAGS  := $(ARCH_FLAGS) \
            -isysroot $(SDK) \
@@ -383,13 +369,7 @@ CFLAGS  := $(ARCH_FLAGS) \
 
 all: $(TARGET)
 
-$(WEB_HEADER): web/index.html tools/gen_web.py
-	python3 tools/gen_web.py web/index.html $(WEB_HEADER)
-
-$(WECHAT_HEADER): web/wechat-follow.png tools/gen_web.py
-	python3 tools/gen_web.py web/wechat-follow.png $(WECHAT_HEADER) kDHWeChatPNG
-
-$(TARGET): $(WEB_ASSETS) $(SRC) Makefile
+$(TARGET): $(SRC) Makefile
 	@if [ -z "$(SDK)" ]; then echo "❌ 没找到 iPhoneOS SDK (xcrun --sdk iphoneos)"; exit 1; fi
 	@for lib in vendor/dobby/lib/libdobby.a vendor/qbdi/lib/libQBDI.a; do \
 		xcrun lipo "$$lib" -verify_arch $(ARCHS) || exit 1; done
@@ -405,8 +385,6 @@ linux:
 	@if [ -z "$(IOS_SDK)" ] || [ -z "$(CROSS_CC)" ]; then \
 		echo "❌ 需设置 IOS_SDK (iPhoneOS SDK 路径) 和 CROSS_CC (支持 Apple target 的 clang)"; exit 1; fi
 	@echo "[*] Linux 交叉编译 (VARIANT=$(VARIANT))..."
-	python3 tools/gen_web.py web/index.html $(WEB_HEADER)
-	python3 tools/gen_web.py web/wechat-follow.png $(WECHAT_HEADER) kDHWeChatPNG
 	$(CROSS_CC) $(ARCH_FLAGS) -isysroot $(IOS_SDK) -miphoneos-version-min=$(MIN_IOS) \
 		-dynamiclib -install_name @executable_path/$(TARGET) \
 		-fobjc-arc -Wall -Wno-deprecated-declarations -Wno-nullability-completeness \
@@ -429,13 +407,13 @@ MAC_CFLAGS := -target $(MAC_ARCH)-apple-macos$(MAC_MIN) \
               $(INCLUDES) \
               $(CAPSTONE_DEF) \
               $(VERSION_DEF) \
+              -DDH_VARIANT=$(DH_VARIANT_NUM) $(SESSION_DEF) \
               -DDH_HAVE_INLINE=0 -DDH_HAVE_QBDI=0 \
-              -DDH_VARIANT=0 \
               -framework Foundation -framework CoreGraphics -framework Security
 
-mac: $(WEB_ASSETS) $(MAC_TARGET)
+mac: $(MAC_TARGET)
 
-$(MAC_TARGET): $(WEB_ASSETS) $(SRC) Makefile
+$(MAC_TARGET): $(SRC) Makefile
 	@if [ -z "$(MAC_SDK)" ]; then echo "❌ 没找到 macOS SDK"; exit 1; fi
 	@echo "[*] macOS 编译 (arch=$(MAC_ARCH))..."
 	$(CC) $(MAC_CFLAGS) $(SRC) -o $(MAC_TARGET)
@@ -456,12 +434,13 @@ SIM_CFLAGS := -target $(SIM_ARCH)-apple-ios$(SIM_MIN)-simulator \
               $(INCLUDES) \
               $(CAPSTONE_DEF) \
               $(VERSION_DEF) \
+              -DDH_VARIANT=$(DH_VARIANT_NUM) $(SESSION_DEF) \
               -DDH_HAVE_INLINE=0 -DDH_HAVE_QBDI=0 \
               $(FRAMEWORKS)
 
-sim: $(WEB_ASSETS) $(SIM_TARGET)
+sim: $(SIM_TARGET)
 
-$(SIM_TARGET): $(WEB_ASSETS) $(SRC) Makefile
+$(SIM_TARGET): $(SRC) Makefile
 	@if [ -z "$(SIM_SDK)" ]; then echo "❌ 没找到 iPhoneSimulator SDK"; exit 1; fi
 	@echo "[*] iOS Simulator 编译 (arch=$(SIM_ARCH), min=$(SIM_MIN))..."
 	$(CC) $(SIM_CFLAGS) $(SRC) -o $(SIM_TARGET)
@@ -469,7 +448,7 @@ $(SIM_TARGET): $(WEB_ASSETS) $(SRC) Makefile
 	@echo "✅ simulator dylib: $(SIM_TARGET)"
 
 # ---------- 4) 发布产物: 带版本号的 dylib ----------
-# 发布 Release 里的 dylib 资产时用:  make VARIANT=trollstore dist
+# 仅构建越狱身份的诊断 dylib；面向用户仍交付完整 deb。
 # 文件名与 install_name(LC_ID) 都带版本; inject.sh 从文件名推导 LC_LOAD_DYLIB, 故注入仍自洽。
 DIST_DYLIB := decrypt_helper-$(VERSION).dylib
 dist: $(TARGET)
@@ -519,7 +498,6 @@ test-updater: test-package-update
 
 clean:
 	rm -f $(TARGET) $(MAC_TARGET) $(SIM_TARGET) decrypt_helper-*.dylib
-	rm -f $(WEB_HEADER) $(WECHAT_HEADER)
 	rm -f vendor/dylib/rootless/$(TARGET) vendor/dylib/roothide/$(TARGET)
 	rm -rf build/
 
@@ -529,13 +507,9 @@ clean:
 test-webkit-probe-bridge:
 	@python3 -B tests/webkit_probe_bridge_test.py
 
-.PHONY: test-mcp-execution-scope
-test-mcp-execution-scope:
-	@python3 -B tests/mcp_execution_scope_test.py
-
-.PHONY: test-web-app-settings
-test-web-app-settings:
-	@if command -v node >/dev/null 2>&1; then node tests/web_app_settings_test.mjs; else echo "SKIP: Web settings client fixture needs Node.js"; fi
+.PHONY: test-capability-execution-scope
+test-capability-execution-scope:
+	@python3 -B tests/capability_execution_scope_test.py
 
 .PHONY: test-local-log-controls
 test-local-log-controls:
@@ -544,3 +518,11 @@ test-local-log-controls:
 .PHONY: test-log-persistence
 test-log-persistence:
 	@python3 -B tests/log_persistence_test.py
+
+.PHONY: test-capability-domains
+test-capability-domains:
+	@bash tests/verify_architecture.sh
+
+.PHONY: test-device-test-client
+test-device-test-client:
+	@python3 -B tests/device_test_client_test.py

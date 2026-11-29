@@ -3,31 +3,26 @@
 #include "dh_capability.h"
 #include <string.h>
 
-// 变体在编译期决定; Makefile 未注入时按开发者 dylib 处理。
+// Invalid product identities fail the build; never silently become another variant.
 #ifndef DH_VARIANT
-#define DH_VARIANT 0
+#error "DH_VARIANT must be 2 (rootless) or 3 (roothide)"
+#endif
+#if DH_VARIANT != 2 && DH_VARIANT != 3
+#error "Only jailbreak rootless/roothide products are built by this repository"
 #endif
 
-dh_variant dh_variant_current(void) {
-    int v = DH_VARIANT;
-    if (v < 0 || v >= DH_VARIANT_COUNT) return DH_VARIANT_DEV;
-    return (dh_variant)v;
-}
+dh_variant dh_variant_current(void) { return (dh_variant)DH_VARIANT; }
 
 const char *dh_variant_id(dh_variant v) {
     switch (v) {
-        case DH_VARIANT_DEV:        return "dev";
-        case DH_VARIANT_TROLLSTORE: return "trollstore";
         case DH_VARIANT_ROOTLESS:   return "rootless";
         case DH_VARIANT_ROOTHIDE:   return "roothide";
-        default:                    return "dev";
+        default:                    return "unknown";
     }
 }
 
 const char *dh_variant_label(dh_variant v) {
     switch (v) {
-        case DH_VARIANT_DEV:        return "开发者 dylib (insert_dylib / DYLD_INSERT_LIBRARIES)";
-        case DH_VARIANT_TROLLSTORE: return "巨魔 (TrollStore) 持久化";
         case DH_VARIANT_ROOTLESS:   return "越狱 rootless (ElleKit 加载器注入)";
         case DH_VARIANT_ROOTHIDE:   return "越狱 roothide (ElleKit 加载器注入, 胖切片)";
         default:                    return "未知变体";

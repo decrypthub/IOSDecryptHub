@@ -81,3 +81,12 @@ main 为 1.28.28 开发代码，包含 Inline Hook、QBDI Trace 与后续运行�
 ## v1.27.6 实现快照（历史）
 
 已恢复组织正式 a94a396 的完整 v1。v1.27.6 按安装包架构检查 APT 源，安装与回退由包管理器负责；daemon 拒绝旧单引擎安装/回滚，updated.sh 不再应用旧 staging。Mac 本地回归和 make deb 双环境验证通过。当前管理 daemon 仍是一次性进程；常驻分析服务、新 Manager、scope IPC、Inline / Trace 未实现。未在手机验收安装、升级与包管理器跳转。
+
+
+## 2026-11-28 LAN 原生收口补充（追加，不改旧规则）
+
+- 当前 JB 产品仅 rootless / RootHide；`make` 默认 rootless，既有数值 ABI 2/3 不变，拒绝 dev/TrollStore 及无身份构建。
+- 旧 `app-trollstore/`、完整 `web/`、手机 MCP 信封与浮窗源码已从本仓当前产品树退役；独立巨魔仓不变，Git 历史只用于追溯。
+- 领域实现位于 `src/core/capabilities/` 独立编译单元，禁止用 `.m` textual include 冒充分层；统一 dispatcher 保留 schema、代围栏、真实线程 TLS、异常与重活预算。
+- 保留文件/符号/Dump/诊断进程资源 HTTP 与实际来源围栏；不能将它们误删为旧版本兼容。
+- 新结构门禁与现有运行时夹具一起验证，见 `docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md`；host/静态绿灯不得替代完整整包与真机验收。

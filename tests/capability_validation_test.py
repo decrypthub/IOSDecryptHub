@@ -4,6 +4,7 @@ All 93 catalogued schemas are checked. Other runtime handlers are deliberately
 not executed; the only real handler here is get_diag with controlled diagnostics.
 """
 from pathlib import Path
+from capability_source import read_capability_source
 import argparse
 import subprocess
 import sys
@@ -18,7 +19,7 @@ args.add_argument("--baseline-core", type=Path)
 args.add_argument("--probe-only", action="store_true")
 options = args.parse_args()
 root = Path(__file__).resolve().parent.parent
-core = (options.baseline_core or root / "src/core/dh_capability_dispatch.m").read_text()
+core = (options.baseline_core.read_text(encoding="utf-8") if options.baseline_core else read_capability_source(root))
 
 def function(text, needle):
     start = text.index(needle)
@@ -121,7 +122,7 @@ int main(void){@autoreleasepool{
 }return 0;}
 '''
 fixture = fixture.replace("ROOT", str(root)).replace("DIAGNOSTIC", function(core, "static NSDictionary *tool_get_diag("))
-fixture = fixture.replace("METADATA", function(core, "static NSArray *operation_definitions(void)"))
+fixture = fixture.replace("METADATA", function(core, "NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void)"))
 fixture = fixture.replace("OPERATIONS", function(core, "+ (NSArray<NSDictionary *> *)operations"))
 fixture = fixture.replace("EXECUTE", function(core, "+ (NSDictionary *)execute:"))
 fixture = fixture.replace("PROBE_ONLY", "1" if options.probe_only else "0")
