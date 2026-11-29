@@ -108,7 +108,7 @@ static NSDictionary *SFTransaction(NSString *prefPath,NSString *bootstrap,NSStri
         SFWrite(s,SFJournal,SFData(@{@"exists":@NO},jd,NO),YES);journalWritten=YES;
         if(![SFRead(p,prefPath.lastPathComponent,NO) isEqual:oldPrefs]||![SFRead(f,SFName,YES) isEqual:oldFilter]){errno=EBUSY;SFError(@"external_change_before_commit");}
         SFWrite(f,SFName,sentinel,YES); // fail-closed transient; no widening of the scope gate
-        SFWrite(p,prefPath.lastPathComponent,newPrefs,NO);
+        if(![oldPrefs isEqual:newPrefs]) SFWrite(p,prefPath.lastPathComponent,newPrefs,NO);
         SFWrite(f,SFName,newFilter,YES);
         SFWrite(s,SFJournal,@{@"exists":@NO},YES);journalWritten=NO;
         return @{@"ok":@YES,@"scope":scope,@"injectionProjection":@"published",@"coldRelaunchRequired":@YES};

@@ -30,8 +30,14 @@ static void dh_loader_attempt(unsigned attempt) {
         NSString *root=@(info.dli_fname);
         for(int i=0;i<4;i++)root=root.stringByDeletingLastPathComponent;
         NSString *engine=[root stringByAppendingPathComponent:@"usr/lib/IOSDecryptHub/decrypt_helper.dylib"];
-        if(!dlopen(engine.fileSystemRepresentation,RTLD_NOW))
-            syslog(LOG_ERR,"[IOSDecryptHub] engine load failed for %s: %s",bundle.UTF8String,dlerror()?:"unknown");
+        // Keep discovery/authorization off the launch thread, but run the Agent's
+        // ObjC/UIKit/CFNetwork constructor on the main queue. A background dlopen
+        // can hold dyld/ObjC initialization locks while launch waits on that work.
+        // Never synchronously wait for main while holding this bootstrap stack.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if(!dlopen(engine.fileSystemRepresentation,RTLD_NOW))
+                syslog(LOG_ERR,"[IOSDecryptHub] engine load failed for %s: %s",bundle.UTF8String,dlerror()?:"unknown");
+        });
     }
 }
 

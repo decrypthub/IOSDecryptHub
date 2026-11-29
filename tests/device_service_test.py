@@ -47,6 +47,7 @@ static unsigned controlCalls;
 static _Atomic int stopPump=0,badReply=0;
 BOOL IDHFixtureMode(void){return fixtureMode;}
 NSArray *idh_scope_read(void){return [NSDictionary dictionaryWithContentsOfFile:scopeFile][@"enabledBundles"]?:@[];}
+NSDictionary *idh_scope_filter_reconcile(void){return @{@"ok":@YES,@"hostProjectionSeam":@YES};}
 NSDictionary *idh_scope_apply(NSArray *add,NSArray *remove){NSMutableArray *scope=[idh_scope_read() mutableCopy];[scope removeObjectsInArray:remove];for(id x in add)if(![scope containsObject:x])[scope addObject:x];BOOL ok=[@{@"enabledBundles":scope} writeToFile:scopeFile atomically:YES];return @{@"ok":@(ok),@"scope":scope};}
 NSDictionary *idh_apps_list(void){return @{@"ok":@YES,@"apps":@[]};}
 NSData *idh_app_icon(__unused NSString *bundle){return nil;}
@@ -123,6 +124,6 @@ with tempfile.TemporaryDirectory(prefix="idh-device-suite-") as temp:
     mode=function(ipc,"BOOL IDHSessionModeEnabled(void)")
     ipc=ipc.replace(mode,'extern BOOL IDHFixtureMode(void);\nBOOL IDHSessionModeEnabled(void){return IDHFixtureMode();}')
     (temp/'fixture.m').write_text(fixture);(temp/'ipc.m').write_text(ipc)
-    cmd=["xcrun","clang","-fobjc-arc","-fblocks","-Wall","-Wextra","-Werror",'-DDH_VERSION_STR="2.0.0"','-DIDH_MIN_SUPPORTED_IOS="15.0"',"-I"+str(root/'src/session'),"-framework","Foundation","-framework","CoreFoundation","-framework","Security","-lsqlite3",str(temp/'fixture.m'),str(temp/'ipc.m')]+[str(root/p) for p in ["daemon/idh_session_service.m","daemon/idh_session_http.m","daemon/idh_device_api.m","daemon/idh_session_store.m","daemon/idh_app_settings.m","src/core/dh_app_settings_schema.m","src/core/dh_capture_schema.m"]]+["-o",str(temp/'test')]
+    cmd=["xcrun","clang","-fobjc-arc","-fblocks","-Wall","-Wextra","-Werror",'-DDH_VERSION_STR="2.0.0"','-DIDH_MIN_SUPPORTED_IOS="15.0"',"-I"+str(root/'src/session'),"-framework","Foundation","-framework","CoreFoundation","-framework","Security","-lsqlite3",str(temp/'fixture.m'),str(temp/'ipc.m'),str(root/'src/session/idh_mach_transport.c')]+[str(root/p) for p in ["daemon/idh_session_service.m","daemon/idh_session_http.m","daemon/idh_device_api.m","daemon/idh_session_store.m","daemon/idh_app_settings.m","src/core/dh_app_settings_schema.m","src/core/dh_capture_schema.m"]]+["-o",str(temp/'test')]
     subprocess.run(cmd,check=True)
     subprocess.run([str(temp/'test')],check=True,timeout=30)

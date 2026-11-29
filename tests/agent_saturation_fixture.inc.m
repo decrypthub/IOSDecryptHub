@@ -39,7 +39,7 @@ static int saturationMain(void) {
         }
         scopeFile=[base stringByAppendingPathComponent:@"scope.plist"];CHECK([@{@"enabledBundles":bundles} writeToFile:scopeFile atomically:YES]);
         IDHSessionService *service=[[IDHSessionService alloc] initWithManagerExecutable:ownExecutable scopePreferences:scopeFile];CHECK(service);
-        dispatch_queue_t queue=dispatch_queue_create("owned.saturation.state",DISPATCH_QUEUE_SERIAL);int fd=unixListener();CHECK(fd>=0);local=serve(fd,^(int client){handleLocal(client,service,queue);});
+        dispatch_queue_t queue=dispatch_queue_create("owned.saturation.state",DISPATCH_QUEUE_SERIAL);int fd=unixListener();CHECK(fd>=0);local=serve(fd,^(int client){handleLocal(client,service,queue);});CHECK(fixtureStartMach(service,queue));
         int web=socket(AF_INET,SOCK_STREAM,0);struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};socklen_t size=sizeof(address);
         CHECK(web>=0 && bind(web,(void *)&address,sizeof(address))==0 && listen(web,8)==0 && getsockname(web,(void *)&address,&size)==0);uint16_t port=ntohs(address.sin_port);http=serve(web,^(int client){IDHSessionHandleHTTP(client,service,queue);});
         for(NSTask *task in tasks){CHECK([task launchAndReturnError:NULL]);[launched addObject:task];}
@@ -77,9 +77,9 @@ static int saturationMain(void) {
             for(NSDictionary *r in again)CHECK(round?[r[@"ok"] boolValue]:[r[@"error"][@"code"] isEqual:@"operation_exception"]);
             fact(round?@"four_slots_reusable_after_errors_and_exceptions":@"four_structured_RPC_exceptions",@{@"responses":again});
         }
-        puts("PASS real8-worker Unix saturation: eight actual Agent PIDs/generations,4 long calls admitted+4 excess busy,HTTP shares cap,all heartbeats/results alive beyond5s,exact IDs/generations,slots reusable after errors/exceptions");
+        puts("PASS real8-worker Mach/fileport saturation (declared service-name/euid host seams): eight actual Agent PIDs/generations,4 long calls admitted+4 excess busy,HTTP shares cap,all heartbeats/results alive beyond5s,exact IDs/generations,slots reusable after errors/exceptions");
     } @finally {
-        if(local)dispatch_source_cancel(local);if(http)dispatch_source_cancel(http);
+        if(local)dispatch_source_cancel(local);fixtureStopMach();if(http)dispatch_source_cancel(http);
         for(NSTask *task in launched)if(task.running)[task terminate];
         for(NSTask *task in launched)[task waitUntilExit];
         NSMutableArray *reaped=[NSMutableArray new];for(NSTask *task in launched){CHECK(!task.running);[reaped addObject:@{@"pid":@(task.processIdentifier),@"exit":@(task.terminationStatus)}];}fact(@"fixture_children_reaped",@{@"children":reaped});

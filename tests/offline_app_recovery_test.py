@@ -40,6 +40,7 @@ NSString *const IDHSessionRemotePath=@"STATE/remote";
 NSString *const IDHSessionSocketPath=@"STATE/socket";
 BOOL IDHSessionModeEnabled(void){return YES;}
 NSArray *idh_scope_read(void){return @[@"owned.demo"];}
+NSDictionary *idh_scope_filter_reconcile(void){return @{@"ok":@YES,@"hostProjectionSeam":@YES};}
 NSDictionary *idh_scope_apply(__unused NSArray *add,__unused NSArray *remove){return @{@"ok":@YES};}
 NSDictionary *idh_apps_list(void){return @{@"ok":@YES,@"apps":@[]};}
 #define sysctl fixture_sysctl

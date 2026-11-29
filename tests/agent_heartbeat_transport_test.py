@@ -1,6 +1,6 @@
-"""Real Unix frames + daemon routing + Agent queues + legal long wait + local SDK.
+"""Real Mach/fileport frames + daemon routing + Agent queues + legal long wait + local SDK.
 
-Only temp paths, macOS peer/App credentials and empty capture/diagnostic data are
+Only temp paths, macOS service-discovery name/euid roles and empty capture/diagnostic data are
 fixture seams. TTL, elapsed waits, IPC deadlines, framing, daemon forwarding,
 Agent timer/queues/TLS and wait_events/get_diag handlers are production code.
 Use --sdk-root to test the separately owned production Manager client verbatim.
@@ -60,6 +60,7 @@ fixture = r'''
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <assert.h>
 #import "ROOT/daemon/idh_session_service.h"
 #import "ROOT/daemon/idh_device_api.h"
 #import "ROOT/src/core/dh_capability_dispatch.h"
@@ -69,6 +70,7 @@ fixture = r'''
 #import "ROOT/src/core/log_store.h"
 #import "ROOT/src/core/dh_health.h"
 #import "ROOT/src/session/idh_session_ipc.h"
+#include "ROOT/src/session/idh_mach_transport.h"
 #import "app/DHDeviceClient.h"
 #define CHECK(v) do{if(!(v)){fprintf(stderr,"FAIL line%d: %s\n",__LINE__,#v);return 1;}}while(0)
 __thread int dh_in_hook;
@@ -87,6 +89,7 @@ static void fact(NSString *name,id data){
 }
 BOOL IDHFixtureMode(void){return YES;}
 NSArray *idh_scope_read(void){return @[@"owned.demo"];}
+NSDictionary *idh_scope_filter_reconcile(void){return @{@"ok":@YES,@"hostProjectionSeam":@YES};}
 NSDictionary *idh_scope_apply(__unused NSArray *a,__unused NSArray *b){return @{@"ok":@YES};}
 NSDictionary *idh_apps_list(void){return @{@"ok":@YES,@"apps":@[]};}
 NSData *idh_app_icon(__unused NSString *b){return nil;}
@@ -166,12 +169,15 @@ static NSDictionary *fixtureRead(int fd){
 #define getpeereid fixturePeer
 #define getsockopt fixtureOption
 #define IDHSessionReadFrame fixtureRead
+HANDLE_VERIFIED
 HANDLE_LOCAL
 #undef IDHSessionReadFrame
 #undef getsockopt
 #undef getpeereid
 UNIX_LISTENER
 SERVE
+SERVE_MACH
+MACH_HOST
 static NSDictionary *health(IDHSessionService *s,dispatch_queue_t q){__block NSDictionary *v;dispatch_sync(q,^{v=[s health];});return v;}
 static NSDictionary *bound(NSDictionary *extra){NSMutableDictionary *a=[@{@"bundleId":@"owned.demo",@"processGeneration":generation} mutableCopy];[a addEntriesFromDictionary:extra];return a;}
 static NSDictionary *receipt(NSString *callID){[receiptLock lock];NSDictionary *result;for(NSDictionary *r in receipts)if([r[@"id"] isEqual:callID])result=r;[receiptLock unlock];return result;}
@@ -180,7 +186,7 @@ int one_agent_main(void){@autoreleasepool{
  NSString *state=IDHSessionStateDirectory;[[NSFileManager defaultManager] createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:NULL];scopeFile=[state stringByAppendingPathComponent:@"scope.plist"];[@{@"enabledBundles":@[@"owned.demo"]} writeToFile:scopeFile atomically:YES];
  NSString *executable=IDHSessionExecutablePath(getpid());CHECK(executable);
  IDHSessionService *service=[[IDHSessionService alloc] initWithManagerExecutable:executable scopePreferences:scopeFile];CHECK(service);dispatch_queue_t queue=dispatch_queue_create("owned.real.state",DISPATCH_QUEUE_SERIAL);
- int listener=unixListener();CHECK(listener>=0);dispatch_source_t server=serve(listener,^(int fd){handleLocal(fd,service,queue);});CHECK(server);
+ int listener=unixListener();CHECK(listener>=0);dispatch_source_t server=serve(listener,^(int fd){handleLocal(fd,service,queue);});CHECK(server);CHECK(fixtureStartMach(service,queue));
  CHECK(dh_session_agent_start());
  for(unsigned i=0;i<100 && ![health(service,queue)[@"apps"] count];i++)usleep(20000);
  CHECK([health(service,queue)[@"apps"] count]==1);
@@ -212,7 +218,7 @@ int one_agent_main(void){@autoreleasepool{
  CHECK(![waitResult[@"requestId"] isEqual:fast[@"requestId"]] && [health(service,queue)[@"apps"] count]==1);fact(@"legal_12000ms_result",@{@"elapsedMs":@(elapsed*1000),@"response":waitResult});
  [receiptLock lock];NSDictionary *waitReceipt,*fastReceipt;for(NSDictionary *r in receipts){if([r[@"result"][@"data"][@"timeout"] boolValue])waitReceipt=r;if([r[@"result"][@"data"][@"board"] isEqual:@"general"])fastReceipt=r;}[receiptLock unlock];
  CHECK(waitReceipt && fastReceipt && ![waitReceipt[@"id"] isEqual:fastReceipt[@"id"]] && [waitReceipt[@"processGeneration"] isEqual:generation] && [fastReceipt[@"processGeneration"] isEqual:generation]);fact(@"paired_agent_receipts",@{@"waitCallId":waitReceipt[@"id"],@"fastCallId":fastReceipt[@"id"],@"processGeneration":generation});
- NSDictionary *invalid=DHDeviceRequest(@"get_diag",bound(@{@"board":NSNull.null}));CHECK([invalid[@"error"][@"code"] isEqual:@"invalid_arguments"]);fact(@"invalid_process_arguments_over_unix",invalid);
+ NSDictionary *invalid=DHDeviceRequest(@"get_diag",bound(@{@"board":NSNull.null}));CHECK([invalid[@"error"][@"code"] isEqual:@"invalid_arguments"]);fact(@"invalid_process_arguments_over_Mach",invalid);
  diagRelease=dispatch_semaphore_create(0);atomic_store(&holdDiag,true);__block NSDictionary *held;dispatch_semaphore_t heldDone=dispatch_semaphore_create(0);
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{held=DHDeviceRequest(@"get_diag",bound(@{}));dispatch_semaphore_signal(heldDone);}});
  for(unsigned i=0;i<150 && !atomic_load(&diagHeld);i++)usleep(10000);CHECK(atomic_load(&diagHeld));
@@ -238,8 +244,8 @@ int one_agent_main(void){@autoreleasepool{
  usleep(5300000);CHECK([health(service,queue)[@"apps"] count]==0);fact(@"unchanged_5s_ttl_expires_without_heartbeats",health(service,queue));
  // An actual endpoint disappearance must be typed as transport failure, not a
  // claimed successful request or a fabricated device-protocol error.
- dispatch_source_cancel(server);usleep(100000);NSDictionary *lost=DHDeviceRequest(@"get_session_settings",@{});CHECK([lost[@"error"][@"code"] isEqual:@"device_transport_failed"] && [lost[@"error"][@"details"][@"stage"] isEqual:@"connect"]);fact(@"sdk_transport_failure",lost);
- puts("PASS actual Unix SDK path: 12s/default5s waits, independent heartbeat+fast-read, bounded busy, exact ID/generation, RPC exception/TLS recovery, unchanged5s expiry and typed transport failure");
+ dispatch_source_cancel(server);fixtureStopMach();usleep(100000);NSDictionary *lost=DHDeviceRequest(@"get_session_settings",@{});CHECK([lost[@"error"][@"code"] isEqual:@"device_transport_failed"] && [lost[@"error"][@"details"][@"stage"] isEqual:@"mach_open"]);fact(@"sdk_transport_failure",lost);
+ puts("PASS actual Mach/fileport SDK path (declared service-name/euid host seams): 12s/default5s waits, independent heartbeat+fast-read, bounded busy, exact ID/generation, RPC exception/TLS recovery, unchanged5s expiry and typed transport failure");
 }return 0;}
 '''
 
@@ -252,7 +258,10 @@ for key, value in {
     "OPERATIONS": function(core, "+ (NSArray<NSDictionary *> *)operations"),
     "EXECUTE": function(core, "+ (NSDictionary *)execute:"),
     "AGENT": agent,
+    "HANDLE_VERIFIED": function(daemon, "static void handleVerifiedLocal("),
     "HANDLE_LOCAL": function(daemon, "static void handleLocal("),
+    "SERVE_MACH": function(daemon, "static void serveMach("),
+    "MACH_HOST": (root / "tests/mach_host_identity_fixture.inc.m").read_text(),
     "UNIX_LISTENER": function(daemon, "static int unixListener(void)"),
     "SERVE": function(daemon, "static dispatch_source_t serve("),
 }.items():
@@ -269,21 +278,20 @@ with tempfile.TemporaryDirectory(prefix="idh-agent-timing-") as work:
         (work / "app" / name).write_bytes(content)
         print(f"SDK_SOURCE {name} SHA256 {hashlib.sha256(content).hexdigest()}", flush=True)
     (work / "src/session/idh_session_ipc.h").write_bytes((root / "src/session/idh_session_ipc.h").read_bytes())
+    (work / "src/session/idh_mach_transport.h").write_bytes((root / "src/session/idh_mach_transport.h").read_bytes())
     ipc = (root / "src/session/idh_session_ipc.m").read_text()
     ipc = ipc.replace('#include "../hooks/behavior/hook_network.h"', '#include "'+str(root / 'src/hooks/behavior/hook_network.h')+'"')
     for old, new in [("/private/var/run/idhjd-v1.sock", work / "socket"), ("/private/var/db/idhjd-v1", work / "state"), ("/private/var/db/idhjd-v1/enabled", work / "state/enabled"), ("/private/var/db/idhjd-v1/listen-remote", work / "state/listen-remote")]:
         ipc = ipc.replace('@"'+old+'"', '@'+json.dumps(str(new)))
     ipc = ipc.replace(function(ipc, "BOOL IDHSessionModeEnabled(void)"), "extern BOOL IDHFixtureMode(void);\nBOOL IDHSessionModeEnabled(void){return IDHFixtureMode();}")
-    # Production insists the server peer is root; this controlled macOS process
-    # is not root. This single UID seam does not touch framing or any deadline.
-    assert "if(uid!=0)" in ipc
-    ipc = ipc.replace("if(uid!=0)", "if(uid!=getuid())", 1)
+    # No client auth rewrite: ordinary-App calls the real Mach transport.
+    # Explicit host name/euid API seams live in mach_host_identity_fixture.inc.m.
     (work / "src/session/idh_session_ipc.m").write_text(ipc)
     (work / "fixture.m").write_text(fixture)
     app = work / "Owned.app"
     app.mkdir()
     (app / "Info.plist").write_text('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Owned</string><key>CFBundleIdentifier</key><string>owned.demo</string></dict></plist>')
     sources = [work / "fixture.m", work / "app/DHDeviceClient.m", work / "src/session/idh_session_ipc.m"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_session_http.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
-    command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-incomplete-implementation", "-DDH_DEVICE_SESSIONS=1", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-I"+str(root / "src/core"), "-I"+str(root / "src/server"), "-I"+str(root / "src/session"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(app / "Owned")]
+    command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-incomplete-implementation", "-Wno-deprecated-declarations", "-DDH_DEVICE_SESSIONS=1", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-I"+str(root / "src/core"), "-I"+str(root / "src/server"), "-I"+str(root / "src/session"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(app / "Owned")]
     subprocess.run(command, check=True)
     raise SystemExit(subprocess.run([str(app / "Owned")] + (["--saturation"] if options.saturation else []), timeout=65).returncode)

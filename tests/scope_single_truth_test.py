@@ -1,4 +1,6 @@
-"""Actual idh_scope read/apply functions on private Foundation plist fixtures."""
+"""Actual scope read/apply + transactional filter I/O on isolated host fixtures.
+Declared host root UID/GID role and bootstrap/state-path seams; no root-policy claim.
+"""
 from pathlib import Path
 import argparse,subprocess,sys,tempfile
 parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parent.parent);args=parser.parse_args();root=args.root.resolve()
@@ -22,20 +24,41 @@ def function(needle):
 fixture=r'''
 #import <Foundation/Foundation.h>
 #import "ROOT/src/dh_shared.h"
-static NSString *currentPath,*mirrorPath;
-static NSArray *published;
+static NSString *currentPath,*mirrorPath,*rootPath;
+NSString *IDHSessionStateDirectory;
+static NSDictionary *gInjectionProjection;
+static NSString *idh_bootstrap_root(void){return rootPath;}
+#include <sys/stat.h>
+#include <unistd.h>
+static int hostStat(int fd,struct stat *s){int r=fstat(fd,s);if(!r){s->st_uid=0;s->st_gid=0;}return r;}
+static int hostStatAt(int dir,const char *name,struct stat *s,int flags){int r=fstatat(dir,name,s,flags);if(!r){s->st_uid=0;s->st_gid=0;}return r;}
+static int hostChown(int fd,uid_t uid,gid_t gid){return fchown(fd,uid==0?getuid():uid,gid==0?getgid():gid);}
+static uid_t hostRootUID(void){return 0;}
+#define fstat hostStat
+#define fstatat hostStatAt
+#define fchown hostChown
+#define geteuid hostRootUID
+#include "ROOT/daemon/idh_scope_filter.m"
+#undef geteuid
+#undef fchown
+#undef fstatat
+#undef fstat
+
 NSString *idh_scope_preferences_path(void){return currentPath;}
 NSString *idh_config_path(void){return mirrorPath;}
 NSArray *idh_config_candidates(void){return @[mirrorPath];}
 BOOL IDHSessionModeEnabled(void){return YES;}
-void IDHRefreshContainerTransport(NSArray *scope){published=scope;}
+// Retired container publication is not mocked or resurrected.
 READ
 VALID
 APPLY
 static unsigned passed,failed;
 static void check(BOOL ok,const char *label){printf("%s %s\n",ok?"PASS":"FAIL",label);if(ok)passed++;else failed++;}
 int main(int argc,const char *argv[]){@autoreleasepool{
- if(argc!=2)return 2;NSString *base=@(argv[1]);currentPath=[base stringByAppendingPathComponent:@"current.plist"];mirrorPath=[base stringByAppendingPathComponent:@"mirror.plist"];
+ if(argc!=2)return 2;NSString *base=@(argv[1]);
+ rootPath=[base stringByAppendingPathComponent:@"bootstrap"];IDHSessionStateDirectory=[base stringByAppendingPathComponent:@"state"];
+ NSString *filterDir=[rootPath stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries"];
+ for(NSString *path in @[filterDir,IDHSessionStateDirectory])[[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL];currentPath=[base stringByAppendingPathComponent:@"current.plist"];mirrorPath=[base stringByAppendingPathComponent:@"mirror.plist"];
  NSArray *historic=@[@"org.owned.old-never-enable"];
  [historic writeToFile:mirrorPath atomically:YES];NSData *mirror=[NSData dataWithContentsOfFile:mirrorPath];
  check(idh_scope_read().count==0,"missing_current_never_imports_old_mirror");
@@ -50,8 +73,11 @@ int main(int argc,const char *argv[]){@autoreleasepool{
  check([good[@"ok"] boolValue]&&[result[@"enabledBundles"] isEqual:@[@"org.owned.current",@"org.owned.add"]]&&[result[@"ownedOtherKey"] isEqual:@"KEEP"],"explicit_mutation_updates_only_current_scope_preserves_other_keys");
  check([mirror isEqual:[NSData dataWithContentsOfFile:mirrorPath]],"explicit_mutation_never_rewrites_old_mirror");
  check(!good[@"configMirror"],"no_dead_mirror_success_field");
- check([published isEqual:result[@"enabledBundles"]],"current_scope_is_only_published_domain_state");
- printf("SUMMARY scope_single_truth pass=%u fail=%u seams=current_path,mirror_path,transport_publish\n",passed,failed);return failed?1:0;
+ NSDictionary *filter=[NSDictionary dictionaryWithContentsOfFile:[filterDir stringByAppendingPathComponent:@"IOSDecryptHubLoader.plist"]];
+ check([filter[@"Filter"][@"Bundles"] isEqual:result[@"enabledBundles"]],"current_scope_transaction_publishes_matching_typed_filter");
+ NSDictionary *off=idh_scope_apply(@[],result[@"enabledBundles"]);filter=[NSDictionary dictionaryWithContentsOfFile:[filterDir stringByAppendingPathComponent:@"IOSDecryptHubLoader.plist"]];
+ check([off[@"ok"] boolValue]&&[filter[@"Filter"][@"Bundles"] isEqual:@[IDHScopeDisabledBundleSentinel]],"scope_OFF_publishes_explicit_no_target_sentinel");
+ printf("SUMMARY scope_single_truth pass=%u fail=%u seams=current_path,mirror_path,bootstrap_state_paths,root_uid_gid_role_only\n",passed,failed);return failed?1:0;
 }}
 '''.replace('ROOT',str(root)).replace('READ',function('NSArray *idh_scope_read(')).replace('VALID',function('static BOOL idh_valid_bundle(')).replace('APPLY',function('NSDictionary *idh_scope_apply('))
 with tempfile.TemporaryDirectory(prefix='idh-scope-truth-') as work:

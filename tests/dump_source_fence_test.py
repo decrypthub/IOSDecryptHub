@@ -78,6 +78,7 @@ static dispatch_queue_t stateQueue;
 static IDHSessionService *service;
 BOOL IDHFixtureMode(void){return YES;}
 NSArray *idh_scope_read(void){return @[@"owned.demo"];}
+NSDictionary *idh_scope_filter_reconcile(void){return @{@"ok":@YES,@"hostProjectionSeam":@YES};}
 NSDictionary *idh_scope_apply(__unused NSArray *a,__unused NSArray *b){return @{@"ok":@YES};}
 NSDictionary *idh_apps_list(void){return @{@"ok":@YES,@"apps":@[]};}
 NSData *idh_app_icon(__unused NSString *b){return nil;}
@@ -183,7 +184,7 @@ RESOURCE_CHECKS
 }return 0;}
 '''
 
-headers = source[source.index("#if DH_DEVICE_SESSIONS\nstatic _Thread_local BOOL processResourceResponse"):source.index("// extraHeaders:")]
+headers = source[source.index("static _Thread_local BOOL processResourceResponse"):source.index("// extraHeaders:")]
 fixture = fixture.replace("ROOT", str(root)).replace("\nIO\n", "\n" + function(source, "static BOOL write_all(") + "\n")
 fixture = fixture.replace("QUERY", function(source, "static NSString *url_decode(") + "\n" + function(source, "static NSDictionary *parse_query("))
 fixture = fixture.replace("HEADERS", headers)
@@ -203,7 +204,7 @@ with tempfile.TemporaryDirectory(prefix="idh-dump-source-") as temp:
     ipc = ipc.replace(function(ipc, "BOOL IDHSessionModeEnabled(void)"), "extern BOOL IDHFixtureMode(void);\nBOOL IDHSessionModeEnabled(void){return IDHFixtureMode();}")
     (temp / "fixture.m").write_text(fixture)
     (temp / "ipc.m").write_text(ipc)
-    sources = [temp / "fixture.m", temp / "ipc.m"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_session_http.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
+    sources = [temp / "fixture.m", temp / "ipc.m", root / "src/session/idh_mach_transport.c"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_session_http.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
     if resources:
         # Only the App-container root is controlled; actual filesystem path
         # restrictions, text/hex formatting, preview limits and file I/O run.

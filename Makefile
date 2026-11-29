@@ -84,7 +84,7 @@ test-capture-bindings:
 test-startup-policy:
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP: startup fixtures need macOS Foundation/runtime"; else \
 		mkdir -p build && \
-		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation tests/session_startup_budget_test.m -o build/session_startup_budget_test && \
+		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation tests/session_startup_budget_test.m src/session/idh_mach_transport.c -o build/session_startup_budget_test && \
 		./build/session_startup_budget_test && \
 		xcrun clang -fobjc-arc -Wno-incomplete-implementation -Isrc/core -framework Foundation src/core/dh_capture.c src/core/dh_capture_bindings.c src/core/dh_health.c src/core/dh_spoof.m src/hooks/behavior/hook_spoof_objc.m tests/spoof_runtime_activation_test.m -o build/spoof_runtime_activation_test && \
 		./build/spoof_runtime_activation_test; \
@@ -526,3 +526,11 @@ test-capability-domains:
 .PHONY: test-device-test-client
 test-device-test-client:
 	@python3 -B tests/device_test_client_test.py
+
+.PHONY: test-mach-transport
+test-mach-transport:
+	@python3 -B tests/mach_transport_contract_test.py
+
+.PHONY: test-pathless-host
+test-pathless-host:
+	@python3 -B tests/run_pathless_host_tests.py
