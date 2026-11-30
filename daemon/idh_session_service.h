@@ -3,6 +3,9 @@
 @interface IDHSessionService : NSObject
 - (instancetype)initWithManagerExecutable:(NSString *)path scopePreferences:(NSString *)scopePath;
 @property (nonatomic, copy) NSString *apiStatus;
+// Actual HTTP state; listener ownership stays in idhjd, not in the domain service.
+@property (nonatomic) BOOL remoteListen;
+@property (nonatomic, copy) NSDictionary *(^remoteListenChange)(BOOL enabled);
 - (void)expire;
 - (NSArray<NSString *> *)enabledAgentBundles;
 - (NSDictionary *)health;

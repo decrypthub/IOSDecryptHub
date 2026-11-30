@@ -29,22 +29,7 @@ static int unixListener(void) {
     return -1;
 }
 
-static int httpListener(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    // 默认只绑回环（对齐 frida-server）。状态目录里放 listen-remote 标记文件才放开局域网，
-    // 等同 frida-server -l 0.0.0.0：需要 root 才能创建，属显式行为。
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(IDH_SESSION_PORT),
-                                  .sin_addr.s_addr = htonl(access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0
-                                                             ? INADDR_ANY : INADDR_LOOPBACK)};
-    if (!bind(fd, (void *)&address, sizeof(address)) && !listen(fd, 8)) return fd;
-    int error = errno;
-    close(fd);
-    errno = error;
-    return -1;
-}
+#include "idh_http_listener.inc.m"
 
 static void handleVerifiedLocal(int fd, IDHSessionService *service, dispatch_queue_t stateQueue,
                                 NSString *executable, pid_t pid, NSData *credential) {
@@ -163,17 +148,20 @@ int main(void) {
         dispatch_queue_t state = dispatch_queue_create("com.iosdecrypthub.session.state", DISPATCH_QUEUE_SERIAL);
         serveMach(machPort,service,state);
         dispatch_source_t local = serve(fd, ^(int client) { handleLocal(client, service, state); });
-        __block dispatch_source_t http;
+        IDHHTTPListener *http = [[IDHHTTPListener alloc] initWithPort:IDH_SESSION_PORT
+            handler:^(int client) { IDHSessionHandleHTTP(client, service, state); }];
+        service.remoteListenChange = ^NSDictionary *(BOOL enabled) { return [http setRemote:enabled]; };
+        NSDictionary *initial = [http setRemote:access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0];
+        service.remoteListen = [initial[@"remoteListen"] boolValue];
+        service.apiStatus = initial[@"apiStatus"];
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, state);
         dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
         dispatch_source_set_event_handler(timer, ^{
             @autoreleasepool {
                 [service expire];
-                if (!http) {
-                    int listener = httpListener();
-                    if (listener >= 0) http = serve(listener, ^(int client) { IDHSessionHandleHTTP(client, service, state); });
-                    service.apiStatus = http ? @"listening" : (errno == EADDRINUSE ? @"port_busy" : @"listen_failed");
-                }
+                NSDictionary *listener = [http retry];
+                service.remoteListen = [listener[@"remoteListen"] boolValue];
+                service.apiStatus = listener[@"apiStatus"];
             }
         });
         dispatch_resume(timer);

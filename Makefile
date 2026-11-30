@@ -22,6 +22,10 @@ VERSION := 2.0.0
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
 .DEFAULT_GOAL := all
+.PHONY: test-http-listener
+test-http-listener:
+	@python3 -B tests/http_listener_test.py; result=$$?; [ "$$result" = 77 ] || exit $$result
+
 .PHONY: test-agent-heartbeat
 test-agent-heartbeat:
 	@python3 -B tests/agent_heartbeat_transport_test.py $(if $(IDH_SDK_ROOT),--sdk-root "$(IDH_SDK_ROOT)",)

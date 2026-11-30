@@ -678,21 +678,28 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
             if(bundle)online[bundle]=entry;
         }
         return @{@"ok": @YES, @"agents": online, @"modeEnabled": @(IDHSessionModeEnabled()),
-                 @"remoteListen": @(access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0),
+                 @"remoteListen": @(self.remoteListen),
                  @"apiStatus": self.apiStatus};
     }
     if ([action isEqualToString:@"set_remote_listen"]) {
         NSNumber *enabled = integerValue(message[@"enabled"], 1);
         if (!enabled) return failure(@"invalid_mode");
-        const char *path = IDHSessionRemotePath.fileSystemRepresentation;
-        if (enabled.boolValue) {
-            if (![[NSData data] writeToFile:IDHSessionRemotePath options:NSDataWritingAtomic error:NULL])
-                return failure(@"storage_error");
-        } else if (unlink(path) && errno != ENOENT) {
-            return failure(@"storage_error");
+        if (!self.remoteListenChange) return failure(@"not_ready");
+        NSDictionary *result = self.remoteListenChange(enabled.boolValue);
+        self.remoteListen = [result[@"remoteListen"] boolValue];
+        self.apiStatus = result[@"apiStatus"];
+        // OFF disconnects network clients even if persisting the user's intent fails.
+        // ON is committed only after bind succeeds; a storage error fails closed.
+        BOOL stored = enabled.boolValue && [result[@"ok"] boolValue]
+            ? [[NSData data] writeToFile:IDHSessionRemotePath options:NSDataWritingAtomic error:NULL]
+            : (unlink(IDHSessionRemotePath.fileSystemRepresentation) == 0 || errno == ENOENT);
+        if (!stored) {
+            NSDictionary *closed = self.remoteListenChange(NO);
+            self.remoteListen = [closed[@"remoteListen"] boolValue]; self.apiStatus = closed[@"apiStatus"];
+            return @{@"ok": @NO, @"error": @"storage_error", @"remoteListen": @(self.remoteListen),
+                     @"apiStatus": self.apiStatus};
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ exit(0); });
-        return @{@"ok": @YES, @"remoteListen": enabled, @"restarting": @YES};
+        return result;
     }
     if ([action isEqualToString:@"session_settings"]) {
         NSDictionary *settings = message[@"settings"];
