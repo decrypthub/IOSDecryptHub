@@ -90,3 +90,10 @@ main 为 1.28.28 开发代码，包含 Inline Hook、QBDI Trace 与后续运行�
 - 领域实现位于 `src/core/capabilities/` 独立编译单元，禁止用 `.m` textual include 冒充分层；统一 dispatcher 保留 schema、代围栏、真实线程 TLS、异常与重活预算。
 - 保留文件/符号/Dump/诊断进程资源 HTTP 与实际来源围栏；不能将它们误删为旧版本兼容。
 - 新结构门禁与现有运行时夹具一起验证，见 `docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md`；host/静态绿灯不得替代完整整包与真机验收。
+
+## 文档索引闭环（用户明确要求，2026-11-30）
+
+<!-- IDH-DOCS-FIRST -->
+聚合工作区先读 [IDH文档总索引](../docs/INDEX.md)，选择正确源码profile，再读对应实现模块页；查找和排障也适用。独立检出时先读 [本仓索引](docs/INDEX.md)。不得把私有候选的实现当成main。
+
+改实现后同步更新模块文档、入口/合同/验证状态和代码映射，跑 IDH/docs/tools/check_idh_docs.py --check。先按索引点读，只有证据不足才扩大搜索；文档任务不无故触发构建/真机全回归。默认不新开子Agent。
