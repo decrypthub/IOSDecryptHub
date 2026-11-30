@@ -1,5 +1,11 @@
 # 2026-11-28 phase30 补验与限定交付
 
+## 2026-11-30：监听架构门定向修正（隔离分支，不发布）
+
+- 冻结 main 21f676ff 的旧门禁实跑 PASS=44 FAIL=1、exit 1；失败是要求 Agent 复用 daemon LAN 标记，不是手机 LAN 功能实测失败。
+- 不改运行网络实现：Agent 永久回环；daemon 显式 LAN ON/OFF 和电脑 CLI 直调保留。修正旧断言，增加实际绑定点/开关路径的源码门禁与九种临时隔离反例，完整包 workflow 接入既有 macOS 真实 listener 生命周期夹具。
+- 三态/独立反例及 exact CI 结论见本任务外部证据；源码门禁不冒充完整包或真机验收，Windows 原生夹具缺 Foundation 为 SKIP。责任/复现入口见 [监听合同与门禁](LISTENER_BOUNDARY.md)。
+
 ## 2026-11-30：匹配候选源码归并主线（不发布）
 
 - 按用户明确授权，将冻结 native `d9dcabd1` 与 CLI `421f058d` 的同批源码以及本地任务分支历史归并 main；不恢复已经撤出的容器 transport 试验或旧手机 MCP/CLI 双栈。

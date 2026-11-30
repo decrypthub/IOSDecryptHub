@@ -90,7 +90,7 @@ expect_present "事件按 App 连续归档" 'CREATE TABLE IF NOT EXISTS app_even
 expect_present "事件分页保持有界" 'limit > 500' daemon/idh_session_store.m
 expect_present "注入范围拒绝系统 bundle" 'com.apple.' daemon/idh_device_apps.m
 expect_present "局域网监听需要显式标记" 'IDHSessionRemotePath' daemon/idhjd.m
-expect_present "进程工具复用 idhjd 的标记常量" 'IDHSessionRemotePath' src/server/http_server.m
+expect_absent "Agent 不读取 daemon 的 LAN 标记" 'IDHSessionRemotePath' src/server/http_server.m
 expect_absent "进程内不再重复写死状态目录" '"/private/var/db/idhjd-v1' src/server
 expect_present "进程工具端口默认只绑回环" 'INADDR_LOOPBACK' src/server/http_server.m
 expect_absent "越狱进程无开发/巨魔条件回退" '!DH_DEVICE_SESSIONS|DH_VARIANT_(DEV|TROLLSTORE)' src/server/http_server.m
@@ -104,6 +104,7 @@ IDH_PYTHON="${IDH_PYTHON:-python3}"
 if ! "$IDH_PYTHON" -c 'import sys; assert sys.version_info >= (3, 8)' >/dev/null 2>&1; then
     IDH_PYTHON=python
 fi
+if "$IDH_PYTHON" -B tests/http_listener_boundary_test.py --self-test; then ok "Agent 回环与 daemon 显式 LAN 边界及隔离反例"; else ng "Agent 回环与 daemon 显式 LAN 边界及隔离反例"; fi
 if "$IDH_PYTHON" -B tests/capability_domains_test.py; then ok "独立领域边界门禁"; else ng "独立领域边界门禁"; fi
 
 echo "== 当前设备测试与 REST 边界 =="

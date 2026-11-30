@@ -28,6 +28,8 @@ jobs:
         run: |
           command -v rg >/dev/null || brew install ripgrep
           bash tests/verify_architecture.sh
+      - name: Test daemon HTTP listener lifecycle
+        run: make test-http-listener
       - name: Build iOS Inline and Trace dependencies
         run: |
           bash tools/build_dobby_ios.sh
