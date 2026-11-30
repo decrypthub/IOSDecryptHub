@@ -1,5 +1,7 @@
 #import "idh_session_http.h"
 #import "idh_session_service.h"
+#import "idh_container_transport.h"
+#import "idh_device_apps.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <arpa/inet.h>
@@ -115,10 +117,8 @@ int main(void) {
             return 1;
         }
         // RootHide Manager's home is mobile inside the installed bootstrap.
-        NSString *scope = DH_LOADER_PREFS;
-#if IDH_ROOT_HIDE
-        scope = [prefix stringByAppendingPathComponent:DH_LOADER_PREFS];
-#endif
+        NSString *scope = idh_scope_preferences_path();
+        if(!scope.length)return 1;
         IDHSessionService *service = [[IDHSessionService alloc] initWithManagerExecutable:@(canonical)
                                                                       scopePreferences:scope];
         if (!service) return 1;
@@ -132,6 +132,7 @@ int main(void) {
         dispatch_source_set_event_handler(timer, ^{
             @autoreleasepool {
                 [service expire];
+                IDHRefreshContainerTransport([service enabledAgentBundles]);
                 if (!http) {
                     int listener = httpListener();
                     if (listener >= 0) http = serve(listener, ^(int client) { IDHSessionHandleHTTP(client, service, state); });

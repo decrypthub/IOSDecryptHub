@@ -9,6 +9,7 @@ The dispatcher retains exact selected production branch lines and excludes
 unrelated operations; this is not a whole Agent/IPC/HTTP or iOS test.
 """
 from pathlib import Path
+from capability_source import read_capability_source
 import argparse
 import hashlib
 import json
@@ -57,7 +58,7 @@ def function(text, signature):
     raise AssertionError(signature)
 
 
-core = (root / "src/core/dh_capability_dispatch.m").read_text()
+core = read_capability_source(root)
 webkit = (root / "src/hooks/behavior/hook_webkit.m").read_text()
 keychain = (root / "src/hooks/behavior/hook_keychain.m").read_text()
 event = (root / "src/core/dh_event.m").read_text()
@@ -124,7 +125,7 @@ for signature in ["static NSDictionary *tool_ok(", "static NSDictionary *tool_er
                   "static NSDictionary *tool_objc_export_data(", "static NSDictionary *tool_list_keychain_items(",
                   "static NSDictionary *tool_set_pause(", "static NSDictionary *tool_clear_events(",
                   "static NSDictionary *tool_clear_noise(", "static NSDictionary *tool_set_webkit_probe(",
-                  "static NSArray *operation_definitions(void)"]:
+                  "NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void)"]:
     if signature == "static NSDictionary *tool_objc_export_data(":
         fixture += "#define NSSearchPathForDirectoriesInDomains fixtureExportSearchPaths\n"
     if signature == "static NSString *dh_objc_export_relative_path(":

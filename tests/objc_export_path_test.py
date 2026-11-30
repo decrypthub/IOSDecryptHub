@@ -5,6 +5,7 @@ Documents. Exact production functions are extracted unchanged and fingerprinted.
 No phone, listener, fake export implementation, or fabricated persistence result.
 """
 from pathlib import Path
+from capability_source import read_capability_source, capability_source_paths
 import argparse
 import hashlib
 import json
@@ -48,7 +49,7 @@ def function(source, marker):
     raise AssertionError(marker)
 
 
-source = (root / "src/core/dh_capability_dispatch.m").read_text(encoding="utf-8")
+source = read_capability_source(root)
 start = source.index("// objc_export_data ")
 end = source.index("// objc_call ", start)
 functions = [function(source, "static NSDictionary *tool_ok("), function(source, "static NSDictionary *tool_err("),
@@ -56,7 +57,7 @@ functions = [function(source, "static NSDictionary *tool_ok("), function(source,
 fragments = "\n\n".join(functions + [source[start:end]]) + "\n"
 (artifacts / "objc_export_production.inc.m").write_text(fragments, encoding="utf-8")
 hashes = {str(path.relative_to(root)):hashlib.sha256(path.read_bytes()).hexdigest() for path in
-          [root / "src/core/dh_capability_dispatch.m", root / "src/core/log_store.m", root / "src/core/dh_event.m", root / "src/core/dh_files.m",
+          [*capability_source_paths(root), root / "src/core/log_store.m", root / "src/core/dh_event.m", root / "src/core/dh_files.m",
            root / "tests/objc_export_path_fixture.m", root / "tests/objc_export_path_test.py"]}
 (artifacts / "SOURCE_SHA256.json").write_text(json.dumps(hashes, indent=2), encoding="utf-8")
 binary = artifacts / "objc_export_path_fixture"

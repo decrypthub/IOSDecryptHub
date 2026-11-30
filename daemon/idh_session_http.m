@@ -1,4 +1,3 @@
-#import "../src/core/dh_app_settings_schema.h"
 #import "idh_session_http.h"
 #import "idh_session_service.h"
 #import "idh_device_api.h"
@@ -27,7 +26,6 @@ static NSString *queryValue(NSString *query, NSString *key) {
     return nil;
 }
 
-
 static void sendResult(int fd, NSDictionary *value) {
     BOOL ok = [value[@"ok"] boolValue];
     sendHTTP(fd, ok ? 200 : 400, ok ? @"OK" : @"Error", value);
@@ -55,22 +53,14 @@ static BOOL parseToolsRoute(NSString *path, NSString **bundle, NSString **toolPa
     return YES;
 }
 
-static BOOL parseAppSettingsRoute(NSString *path, NSString **bundle) {
+static BOOL parseAppIconRoute(NSString *path, NSString **bundle) {
     NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
     if (parts.count != 5 || parts.firstObject.length || ![parts[1] isEqual:@"api"] ||
-        ![parts[2] isEqual:@"apps"] || ![parts[4] isEqual:@"settings"]) return NO;
+        ![parts[2] isEqual:@"apps"] || ![parts[4] isEqual:@"icon"]) return NO;
     NSString *decoded = [parts[3] stringByRemovingPercentEncoding];
     if (!decoded.length) return NO;
     if (bundle) *bundle = decoded;
     return YES;
-}
-
-static void sendAppSettings(int fd, NSDictionary *result) {
-    NSString *error = result[@"error"];
-    if (([error isEqual:@"revision_conflict"] || [error isEqual:@"stale_generation"])) sendHTTP(fd, 409, @"Conflict", result);
-    else if ([error isEqual:@"app_settings_storage_error"]) sendHTTP(fd, 500, @"Storage Error", result);
-    else if (error) sendHTTP(fd, 400, @"Bad Request", result);
-    else sendHTTP(fd, 200, @"OK", result);
 }
 
 static BOOL allowedToolPath(NSString *toolPath, NSString *method) {
@@ -234,71 +224,12 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
     close(upstream);
 }
 
-static BOOL serveSessions(int fd, NSString *target, IDHSessionService *service, dispatch_queue_t stateQueue) {
-    NSString *path = targetPath(target);
-    if (![path isEqualToString:@"/api/sessions"]) return NO;
-    __block NSDictionary *value;
-    dispatch_sync(stateQueue, ^{ value = [service read:@"list_sessions" arguments:@{}]; });
-    sendResult(fd, value);
-    return YES;
-}
-
-static BOOL serveApps(int fd, NSString *target, IDHSessionService *service, dispatch_queue_t stateQueue) {
-    NSString *path = targetPath(target);
-    NSString *query = targetQuery(target);
-    NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
-    if (parts.count < 3 || parts.firstObject.length || ![parts[1] isEqualToString:@"api"] ||
-        ![parts[2] isEqualToString:@"apps"]) return NO;
-    if (parts.count == 3) {
-        __block NSDictionary *value;
-        dispatch_sync(stateQueue, ^{ value = [service read:@"list_installed_apps" arguments:@{}]; });
-        sendResult(fd, value);
-        return YES;
-    }
-    BOOL eventsRoute = parts.count == 5 && [parts[4] isEqualToString:@"events"];
-    BOOL iconRoute = parts.count == 5 && [parts[4] isEqualToString:@"icon"];
-    if (!eventsRoute && !iconRoute) {
-        sendHTTP(fd, 404, @"Not Found", nil);
-        return YES;
-    }
-    NSString *bundle = [parts[3] stringByRemovingPercentEncoding];
-    if (!bundle.length) {
-        sendHTTP(fd, 404, @"Not Found", nil);
-        return YES;
-    }
-    if (iconRoute) {
-        __block NSData *png;
-        dispatch_sync(stateQueue, ^{ png = idh_app_icon(bundle); });
-        if (png.length) sendData(fd, @"image/png", png);
-        else sendHTTP(fd, 404, @"Not Found", nil);
-        return YES;
-    }
-    NSString *after = queryValue(query, @"after");
-    NSString *before = queryValue(query, @"before");
-    NSString *limit = queryValue(query, @"limit");
-    NSString *catsRaw = [queryValue(query, @"categories") stringByRemovingPercentEncoding];
-    NSMutableDictionary *arguments = [@{@"bundle_id": bundle} mutableCopy];
-    if (after.length) arguments[@"after"] = @([after longLongValue]);
-    if (before.length) arguments[@"before"] = @([before longLongValue]);
-    if (limit.length) arguments[@"limit"] = @([limit longLongValue]);
-    if (catsRaw.length) {
-        NSMutableArray<NSNumber *> *cats = [NSMutableArray array];
-        for (NSString *tok in [catsRaw componentsSeparatedByString:@","]) {
-            if (!tok.length) continue;
-            NSScanner *sc = [NSScanner scannerWithString:tok];
-            NSInteger c = -1;
-            if (![sc scanInteger:&c] || !sc.isAtEnd || c < 0 || c > 8) {
-                sendHTTP(fd, 400, @"Bad Request", @{@"ok": @NO, @"error": @"invalid_categories"});
-                return YES;
-            }
-            [cats addObject:@(c)];
-        }
-        if (cats.count) arguments[@"categories"] = cats;
-    }
-    __block NSDictionary *value;
-    dispatch_sync(stateQueue, ^{ value = [service read:@"read_app_events" arguments:arguments]; });
-    sendResult(fd, value);
-    return YES;
+static void serveAppIcon(int fd, NSString *bundle, dispatch_queue_t stateQueue) {
+    // Binary App icons are still consumed by the current computer panel.
+    __block NSData *png;
+    dispatch_sync(stateQueue, ^{ png = idh_app_icon(bundle); });
+    if (png.length) sendData(fd, @"image/png", png);
+    else sendHTTP(fd, 404, @"Not Found", nil);
 }
 
 static void sendData(int fd, NSString *type, NSData *body) {
@@ -321,13 +252,6 @@ static void sendHTTP(int fd, int code, NSString *description, NSDictionary *valu
     NSData *data = [header dataUsingEncoding:NSUTF8StringEncoding];
     if (IDHSessionWriteBytes(fd, data.bytes, data.length) && body.length)
         IDHSessionWriteBytes(fd, body.bytes, body.length);
-}
-
-static void sendSettings(int fd, NSDictionary *result) {
-    if ([result[@"ok"] boolValue]) sendHTTP(fd, 200, @"OK", result);
-    else if ([result[@"error"] isEqualToString:@"revision_conflict"]) sendHTTP(fd, 409, @"Conflict", result);
-    else if ([result[@"error"] isEqualToString:@"settings_storage_error"]) sendHTTP(fd, 500, @"Storage Error", result);
-    else sendHTTP(fd, 400, @"Bad Request", result);
 }
 
 void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t stateQueue) {
@@ -365,26 +289,16 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
         sendHTTP(fd, 200, @"OK", health);
         return;
     }
-    BOOL profileRead=[method isEqualToString:@"GET"] && [path isEqualToString:@"/api/device-profile"];
-    BOOL sessionRead = [method isEqualToString:@"GET"] && [path isEqualToString:@"/api/sessions"];
-    BOOL settingsRoute = [target isEqualToString:@"/api/session-settings"];
-    BOOL settingsRead = settingsRoute && [method isEqualToString:@"GET"];
     BOOL toolsRoute = parseToolsRoute(path, nil, nil);
     BOOL deviceRoute = [path isEqualToString:@"/api/device"];
-    NSString *captureBundle = nil;
-    BOOL captureRoute = parseAppSettingsRoute(path, &captureBundle);
-    BOOL captureRead = captureRoute && [method isEqualToString:@"GET"];
-    BOOL appsRead = [method isEqualToString:@"GET"] && [path hasPrefix:@"/api/apps"] && !toolsRoute;
-    BOOL scopeRoute = [path isEqualToString:@"/api/injection-scope"];
-    BOOL scopeRead = scopeRoute && [method isEqualToString:@"GET"];
-    BOOL relaunchRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/relaunch"];
-    BOOL clearRoute = [method isEqualToString:@"POST"] && [path isEqualToString:@"/api/apps/clear"];
-    if (!profileRead && !sessionRead && !settingsRoute && !appsRead && !scopeRoute && !relaunchRoute && !clearRoute &&
-        !toolsRoute && !captureRoute && !deviceRoute) {
+    NSString *iconBundle = nil;
+    BOOL iconRoute = parseAppIconRoute(path, &iconBundle);
+    if (!toolsRoute && !deviceRoute && !iconRoute) {
         sendHTTP(fd, 404, @"Not Found", nil);
         return;
     }
-    if (!profileRead && !sessionRead && !settingsRead && !appsRead && !scopeRead && !toolsRoute && ![method isEqualToString:@"POST"]) {
+    if ((deviceRoute && ![method isEqualToString:@"POST"]) ||
+        (iconRoute && ![method isEqualToString:@"GET"])) {
         sendHTTP(fd, 405, @"Method Not Allowed", nil);
         return;
     }
@@ -412,37 +326,14 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
         serveToolProxy(fd, method, target, path, headers, incoming, NSMaxRange(end), service, stateQueue);
         return;
     }
-    if (profileRead) { sendHTTP(fd,200,@"OK",DHDeviceProfileGenerate());return; }
-    if (captureRead) {
-        __block NSDictionary *snapshot;
-        dispatch_sync(stateQueue, ^{ snapshot = [service appSettingsForBundle:captureBundle]; });
-        sendAppSettings(fd, snapshot);
-        return;
-    }
-    if (settingsRead) {
-        __block NSDictionary *snapshot;
-        dispatch_sync(stateQueue, ^{ snapshot = [service settingsSnapshot]; });
-        sendSettings(fd, snapshot);
-        return;
-    }
-    if (sessionRead) {
-        if (!serveSessions(fd, target, service, stateQueue)) sendHTTP(fd, 404, @"Not Found", nil);
-        return;
-    }
-    if (appsRead) {
-        if (!serveApps(fd, target, service, stateQueue)) sendHTTP(fd, 404, @"Not Found", nil);
-        return;
-    }
-    if (scopeRead) {
-        __block NSDictionary *value;
-        dispatch_sync(stateQueue, ^{ value = @{@"ok": @YES, @"scope": idh_scope_read() ?: @[]}; });
-        sendResult(fd, value);
+    if (iconRoute) {
+        serveAppIcon(fd, iconBundle, stateQueue);
         return;
     }
     NSScanner *scanner = [NSScanner scannerWithString:headers[@"content-length"] ?: @""];
     unsigned long long length = 0;
     if (headers[@"transfer-encoding"] || ![scanner scanUnsignedLongLong:&length] || !scanner.isAtEnd ||
-        !length || length > (settingsRoute ? 4096 : IDH_SESSION_MAX_HTTP_REQUEST_BYTES)) {
+        !length || length > IDH_SESSION_MAX_HTTP_REQUEST_BYTES) {
         sendHTTP(fd, 400, @"Bad Request", nil);
         return;
     }
@@ -452,45 +343,6 @@ void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t s
     [incoming getBytes:body.mutableBytes range:NSMakeRange(offset, buffered)];
     if (!IDHSessionReadBytes(fd, (char *)body.mutableBytes + buffered, (size_t)length - buffered)) return;
     id request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-    if (captureRoute) {
-        if (![request isKindOfClass:NSDictionary.class]) {
-            sendAppSettings(fd, @{@"ok":@NO, @"error":@"invalid_app_settings"}); return;
-        }
-        __block NSDictionary *saved;
-        dispatch_sync(stateQueue, ^{ saved = [service updateAppSettingsForBundle:captureBundle request:request]; });
-        sendAppSettings(fd, saved);
-        return;
-    }
-    if (settingsRoute) {
-        if (![request isKindOfClass:NSDictionary.class]) {
-            sendSettings(fd, @{@"error": @"invalid_settings"});
-            return;
-        }
-        __block NSDictionary *saved;
-        dispatch_sync(stateQueue, ^{ saved = [service updateSettings:request]; });
-        sendSettings(fd, saved);
-        return;
-    }
-    if (scopeRoute || relaunchRoute || clearRoute) {
-        if (![request isKindOfClass:NSDictionary.class]) {
-            sendHTTP(fd, 400, @"Bad Request", nil);
-            return;
-        }
-        __block NSDictionary *value;
-        dispatch_sync(stateQueue, ^{
-            if (scopeRoute) {
-                value = idh_scope_apply([request[@"add"] isKindOfClass:NSArray.class] ? request[@"add"] : @[],
-                                        [request[@"remove"] isKindOfClass:NSArray.class] ? request[@"remove"] : @[]);
-            } else if (relaunchRoute) {
-                value = idh_app_relaunch(request[@"bundleId"]);
-            } else {
-                value = [service read:@"clear_app_events" arguments:@{@"bundleId": request[@"bundleId"] ?: @""}];
-            }
-        });
-        sendResult(fd, value);
-        return;
-    }
-    if (!deviceRoute) { sendHTTP(fd, 404, @"Not Found", nil); return; }
     NSDictionary *validated=IDHValidateDeviceRequest(request);
     if(![validated[@"ok"] boolValue]) {
         id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;

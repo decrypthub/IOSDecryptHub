@@ -18,6 +18,16 @@ NSString *const IDHSessionStateDirectory = @"/private/var/db/idhjd-v1";
 NSString *const IDHSessionModePath = @"/private/var/db/idhjd-v1/enabled";
 NSString *const IDHSessionRemotePath = @"/private/var/db/idhjd-v1/listen-remote";
 
+NSString *IDHSessionClientSocketPath(void) {
+    NSString *home = NSHomeDirectory().stringByStandardizingPath;
+    NSString *parent = home.stringByDeletingLastPathComponent;
+    if (([parent isEqual:@"/var/mobile/Containers/Data/Application"] ||
+         [parent isEqual:@"/private/var/mobile/Containers/Data/Application"]) &&
+        [[NSUUID alloc] initWithUUIDString:home.lastPathComponent])
+        return [home stringByAppendingPathComponent:@".idh3/s"];
+    return IDHSessionSocketPath;
+}
+
 BOOL IDHSessionModeEnabled(void) {
     struct stat info;
     return lstat(IDHSessionModePath.fileSystemRepresentation, &info) == 0 &&
@@ -142,7 +152,7 @@ NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeo
         int flags=fcntl(fd,F_GETFL,0);
         if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0)return nil;
         struct sockaddr_un address={.sun_family=AF_UNIX};
-        if(strlcpy(address.sun_path,IDHSessionSocketPath.fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
+        if(strlcpy(address.sun_path,IDHSessionClientSocketPath().fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
             errno=ENAMETOOLONG;return nil;
         }
         lastRequestStage="connect";

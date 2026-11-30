@@ -3,6 +3,7 @@
 // 扫同样的目录、写同样的两份名单、走同样的 kill+uiopen 重启路径。
 
 #import "idh_device_apps.h"
+#import "idh_container_transport.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <dlfcn.h>
@@ -126,9 +127,20 @@ NSDictionary *idh_apps_list(void) {
     return @{@"ok": @YES, @"apps": apps, @"scope": idh_scope_read() ?: @[]};
 }
 
+NSString *idh_scope_preferences_path(void) {
+#if IDH_ROOT_HIDE
+    NSString *root=IDHSessionExecutablePath(getpid());
+    if(!root)return nil;
+    for(int i=0;i<4;i++)root=root.stringByDeletingLastPathComponent;
+    return [root stringByAppendingPathComponent:[DH_LOADER_PREFS substringFromIndex:1]];
+#else
+    return DH_LOADER_PREFS;
+#endif
+}
+
 NSArray *idh_scope_read(void) {
     // loader 权威副本是 prefs plist；读不到再回退 jb config（与 loader 同优先级）
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:DH_LOADER_PREFS];
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:idh_scope_preferences_path()];
     id bundles = prefs[DH_KEY_BUNDLES];
     if (![bundles isKindOfClass:NSArray.class]) {
         bundles = [NSArray arrayWithContentsOfFile:idh_config_path() ?: @""];
@@ -161,10 +173,10 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
         if (![scope containsObject:item]) [scope addObject:item];
     }
     // prefs plist 保留 updaterRequest 等其它键（与 Manager 写路径同语义）
-    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:DH_LOADER_PREFS] mutableCopy]
+    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:idh_scope_preferences_path()] mutableCopy]
         ?: [NSMutableDictionary dictionary];
     prefs[DH_KEY_BUNDLES] = scope;
-    if (![prefs writeToFile:DH_LOADER_PREFS atomically:YES])
+    if (![prefs writeToFile:idh_scope_preferences_path() atomically:YES])
         return @{@"ok": @NO, @"error": @"prefs_write_failed"};
     // jb 侧 config 是 loader 的兜底镜像，尽力写：逐候选尝试，全部失败不否决已生效的 prefs。
     // RootHide user/501 域里 jbroot 归 root，mobile 写不进，镜像未更新属预期。
@@ -174,6 +186,7 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         if ([scope writeToFile:path atomically:YES]) { mirrored = YES; break; }
     }
+    IDHRefreshContainerTransport(IDHSessionModeEnabled()?scope:@[]);
     return @{@"ok": @YES, @"scope": scope, @"configMirror": @(mirrored)};
 }
 

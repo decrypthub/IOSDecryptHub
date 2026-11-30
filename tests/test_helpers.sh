@@ -67,11 +67,13 @@ dh_write_results() {
     local pass_count="$2"
     local fail_count="$3"
     local platform="$4"
+    local skip_count="${5:-0}"
     local status="passed"
     local ended_epoch duration_seconds
     ended_epoch=$(date +%s)
     duration_seconds=$((ended_epoch - DH_TEST_STARTED_EPOCH))
     [[ "$fail_count" -gt 0 ]] && status="failed"
+    [[ "$fail_count" -eq 0 && "$pass_count" -eq 0 && "$skip_count" -gt 0 ]] && status="skipped"
 
     jq -n \
         --arg suite "$suite" \
@@ -80,9 +82,10 @@ dh_write_results() {
         --arg runId "$(basename "$RESULT_DIR")" \
         --argjson passed "$pass_count" \
         --argjson failed "$fail_count" \
+        --argjson skipped "$skip_count" \
         --argjson durationSeconds "$duration_seconds" \
         '{schema_version:1, run_id:$runId, suite:$suite, platform:$platform,
-          status:$status, passed:$passed, failed:$failed, duration_seconds:$durationSeconds}' \
+          status:$status, passed:$passed, failed:$failed, skipped:$skipped, duration_seconds:$durationSeconds}' \
         > "$RESULT_DIR/manifest.json"
 
     jq -n --argjson durationSeconds "$duration_seconds" \
@@ -99,7 +102,9 @@ dh_write_results() {
             > "$RESULT_DIR/diagnostics.json"
     fi
 
-    if [[ "$fail_count" -eq 0 ]]; then
+    if [[ "$fail_count" -eq 0 && "$skip_count" -gt 0 && "$pass_count" -eq 0 ]]; then
+        printf '<testsuite name="%s" tests="1" failures="0" skipped="1"><testcase name="owned fixture"><skipped/></testcase></testsuite>\n' "$suite" > "$RESULT_DIR/junit.xml"
+    elif [[ "$fail_count" -eq 0 ]]; then
         printf '<testsuite name="%s" tests="%d" failures="0"><testcase name="all assertions"/></testsuite>\n' \
             "$suite" "$pass_count" > "$RESULT_DIR/junit.xml"
     else
@@ -109,33 +114,3 @@ dh_write_results() {
     fi
 }
 
-# ---------- 真机（越狱）辅助 ----------
-# 真机不走本机端口探测：MCP 直接打在设备 IP 的 8088 上（与 idh 的连接方式一致）。
-dh_device_mcp() { # dh_device_mcp <host> <json>
-    curl -sf --connect-timeout 2 --max-time 6 -X POST "http://$1:8088/api/mcp" \
-        -H 'Content-Type: application/json' -d "$2"
-}
-
-dh_device_wait_mcp() { # dh_device_wait_mcp <host> <bundleid> [timeout_s]
-    local host="$1" want="$2" timeout="${3:-30}" got
-    local attempts=$(( timeout * 2 ))
-    for ((i = 0; i < attempts; i++)); do
-        got=$(dh_device_mcp "$host" \
-            '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_stats","arguments":{}}}' \
-            2>/dev/null | jq -r '.result.structuredContent.process.bundleId // empty' 2>/dev/null || true)
-        [[ "$got" = "$want" ]] && return 0
-        sleep 0.5
-    done
-    return 1
-}
-
-# 当前已捕获事件的算法名集合（清空后调用即可知道本次触发了什么）
-dh_device_algorithms() { # dh_device_algorithms <host>
-    dh_device_mcp "$1" \
-        '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query_events","arguments":{"limit":1000}}}' \
-        2>/dev/null | jq -r '[.result.structuredContent.events[].algorithm] | unique | .[]' 2>/dev/null || true
-}
-
-dh_device_tool() { # dh_device_tool <host> <tool> <json-args>
-    dh_device_mcp "$1" "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}"
-}

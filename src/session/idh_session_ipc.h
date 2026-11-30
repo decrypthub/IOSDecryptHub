@@ -24,6 +24,8 @@ extern NSString *const IDHSessionStateDirectory;
 extern NSString *const IDHSessionModePath;
 extern NSString *const IDHSessionRemotePath;
 
+// Sandboxed Apps use only their own container endpoint; Manager/non-container callers use the service endpoint.
+NSString *IDHSessionClientSocketPath(void);
 BOOL IDHSessionModeEnabled(void);
 NSString *IDHSessionExecutablePath(pid_t pid);
 NSDictionary *IDHSessionRequest(NSDictionary *request);

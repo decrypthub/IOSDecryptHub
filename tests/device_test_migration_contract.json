@@ -1,0 +1,152 @@
+{
+  "files": [
+    {
+      "old": "analysis_mcp_test.py",
+      "new": "analysis_device_test.py",
+      "testMethods": 6,
+      "assertionSites": 37,
+      "originalSHA256": "4722838e013dcea5e47448a2e985ede4841b39c8910732a115b4e0e6438408a4",
+      "newSHA256": "3acd7c828a7c70dd117194b5d41c3670333e56234d96895ba11d1326ff193381",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 37,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "dispatch_entry_mcp_test.py",
+      "new": "dispatch_entry_device_test.py",
+      "testMethods": 5,
+      "assertionSites": 32,
+      "originalSHA256": "830c66b280c102ba4d6555bc0a0598ee28487d3d59fbaf5567a5f25c8efacc50",
+      "newSHA256": "908b6ba51a9ddfa4e039627569bd5f5926dac9d04642bc46ad01fb0519fa80e9",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 32,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "flow_diagnostics_mcp_test.py",
+      "new": "flow_diagnostics_device_test.py",
+      "testMethods": 2,
+      "assertionSites": 21,
+      "originalSHA256": "bef06d48778806114d870d91b18d602cdfcdcee9f82188e436ebe33a39f23be8",
+      "newSHA256": "6f82df15ba00aaad2e0175793803ce6fb83b32022c849edb4f1146be55abb17d",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 21,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "flow_mcp_test.py",
+      "new": "flow_device_test.py",
+      "testMethods": 3,
+      "assertionSites": 24,
+      "originalSHA256": "ae9c8b350642796584bd8b661d1f53fa03e5ad43d764299904ecb763b4c1b771",
+      "newSHA256": "3a0ddf3070f6d0f6752c16fd403f43a210c621fefea7fcf7bd6ae2e9b487acb6",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 24,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "hook_mcp_test.py",
+      "new": "hook_device_test.py",
+      "testMethods": 2,
+      "assertionSites": 7,
+      "originalSHA256": "32efcb6356ad54ce1b970ce815314cfd2c10649adf51c2df9dbe2d254f14f49b",
+      "newSHA256": "b8baab9b1c421a660ed47cbf4e0e55690fb5caf1c4390b2361a5fee0cde2aad0",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 7,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "live_trace_mcp_test.py",
+      "new": "live_trace_device_test.py",
+      "testMethods": 3,
+      "assertionSites": 16,
+      "originalSHA256": "0829568498ccf400d501f7fada321916666bc4250498765e7be80a8a619f7e9a",
+      "newSHA256": "e7460a5276bf1d5108a35914ea07fe7f925b2a4ec921efcc064ed84d22163830",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 16,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "native_backend_mcp_test.py",
+      "new": "native_backend_device_test.py",
+      "testMethods": 3,
+      "assertionSites": 13,
+      "originalSHA256": "5b401b35ec41af16ab6eb16c550484f3f4b5e7c321fb17d2d209a62c9f25b019",
+      "newSHA256": "c43e66a48a05040248973c840dd0dbbdb47306cfa0e2bfed740c0d5e1c2ff668",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 15,
+      "extraCurrentTransportAssertions": 2
+    },
+    {
+      "old": "operation_flow_mcp_test.py",
+      "new": "operation_flow_device_test.py",
+      "testMethods": 4,
+      "assertionSites": 29,
+      "originalSHA256": "3ddd13a5f2df9637bc2dc269e5aca33f516492e6ecb1d475d1fd6d649f540c47",
+      "newSHA256": "1dafc08ca9e64397878ae727e451feafb74e03fb861ebb7be9c3712aaf0a9156",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 29,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "source_flow_mcp_test.py",
+      "new": "source_flow_device_test.py",
+      "testMethods": 2,
+      "assertionSites": 32,
+      "originalSHA256": "78ab65a3a8969abfdfcca103e42af93f81f4cdb7fa66d6154f74c842092c4897",
+      "newSHA256": "305a5f4547c65e54f1e1bdc14bb5b23423caf5d708598f8238f00978e074fc56",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 32,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "swift_flow_mcp_test.py",
+      "new": "swift_flow_device_test.py",
+      "testMethods": 5,
+      "assertionSites": 31,
+      "originalSHA256": "f6a2dce49607a987f08ef1becde5472dcb8d0269acf3fb2bf6faf996367e1a4f",
+      "newSHA256": "c1365d81a4792f1729fc4b4b7b8bfc5ab9f843244ce495cb8e044a44772c19a8",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 31,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "timer_flow_mcp_test.py",
+      "new": "timer_flow_device_test.py",
+      "testMethods": 5,
+      "assertionSites": 47,
+      "originalSHA256": "1cdbb0b4d9461e09422efd697824376af470cfd27f6f1dba9971b38702b3f04c",
+      "newSHA256": "9d8b66ef658925bc4bbb0f3db9caf6724310a953343f1088a0eb04e3f7123bac",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 47,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "unwind_recipe_mcp_test.py",
+      "new": "unwind_recipe_device_test.py",
+      "testMethods": 4,
+      "assertionSites": 36,
+      "originalSHA256": "5d0d17251a9ca0087ed1df7b3602187b585c535940d6abc80a2c3aabaa655212",
+      "newSHA256": "01d70a581277b345f29a20d0f180f04b10db3ea15a5bbd7a7d064ca16b391ab5",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 36,
+      "extraCurrentTransportAssertions": 0
+    },
+    {
+      "old": "vm_mapping_mcp_test.py",
+      "new": "vm_mapping_device_test.py",
+      "testMethods": 3,
+      "assertionSites": 18,
+      "originalSHA256": "643ac0ed4d93db22753bd5333d2d743089e9b417f4c14ca6e110b96dd40144bb",
+      "newSHA256": "e78b350c778c670d822ca8fe7a777890a931c13e0eb7c00ca6ee1925d71675a0",
+      "assertionSiteCountsUnchanged": true,
+      "currentAssertionSites": 18,
+      "extraCurrentTransportAssertions": 0
+    }
+  ],
+  "methods": 47,
+  "assertionSites": 343,
+  "oldAliasesRetained": false,
+  "currentAssertionSites": 345,
+  "originalAssertionSitesRetained": 343
+}

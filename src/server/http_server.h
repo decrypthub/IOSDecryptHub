@@ -21,7 +21,7 @@ void      dh_http_start(void);
 uint16_t  dh_http_port(void);
 // 形如 "http://127.0.0.1:8089/" (越狱版默认只绑回环; 状态目录有 listen-remote 标记才用 Wi-Fi IP)
 NSString *dh_http_url(void);
-// "loopback" | "any": 端口当前是否只对本机开放。MCP get_stats 报告这个值, 便于上层判断
+// "loopback" | "any": 端口当前是否只对本机开放。领域 get_stats 报告这个值, 便于上层判断
 // 「工具连不上」是网络暴露面被收紧还是服务没起来。
 const char *dh_http_listen_mode(void);
 

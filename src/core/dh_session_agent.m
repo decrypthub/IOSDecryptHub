@@ -57,7 +57,7 @@ static void setRecordingEnabled(BOOL enabled) {
 void dh_session_agent_prepare(void) {
     // Prime the authoritative document before installing collectors, without a multi-second constructor wait.
     setRecordingEnabled(NO);
-    if(!IDHSessionModeEnabled())return;
+    // Only the authenticated root service decides mode/scope; an App sandbox cannot read its private mode file.
     NSDictionary *reply=IDHSessionRequestWithTimeout(@{@"action":@"agent_bootstrap",@"processGeneration":DHProcessGeneration(),@"agentBuild":@DH_VERSION_STR},20);
     NSDictionary *delivery=reply[@"appSettings"];
     NSDictionary *settings=DHAppSettingsValidate([delivery isKindOfClass:NSDictionary.class]?delivery[@"settings"]:nil);
@@ -128,10 +128,7 @@ static BOOL syncAgent(void) {
     int saved = dh_in_hook;
     dh_in_hook = 1;
     @try {
-        if (!IDHSessionModeEnabled()) {
-            setRecordingEnabled(NO);
-            return NO;
-        }
+        if (!atomic_load(&recording)) return NO;
         DHLogStore *store = [DHLogStore shared];
         NSMutableArray *categories = [NSMutableArray array];
         for (NSInteger category = DHCategoryDigest; category <= DHCategoryOther; category++) {
@@ -287,7 +284,7 @@ static void tick(void) {
     dh_in_hook = 1;
     @try {
         BOOL inScope = announcePresence();
-        if (!inScope || !IDHSessionModeEnabled()) {
+        if (!inScope) {
             setRecordingEnabled(NO);
             return;
         }
@@ -310,6 +307,6 @@ BOOL dh_session_agent_start(void) {
     dispatch_source_set_timer(syncTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
     dispatch_source_set_event_handler(syncTimer, ^{ tick(); });
     dispatch_resume(syncTimer);
-    return IDHSessionModeEnabled();
+    return YES; // heartbeat scheduled; capture remains fail-closed until root confirmation.
 }
 #endif

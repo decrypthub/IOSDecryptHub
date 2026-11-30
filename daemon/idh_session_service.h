@@ -4,6 +4,7 @@
 - (instancetype)initWithManagerExecutable:(NSString *)path scopePreferences:(NSString *)scopePath;
 @property (nonatomic, copy) NSString *apiStatus;
 - (void)expire;
+- (NSArray<NSString *> *)enabledAgentBundles;
 - (NSDictionary *)health;
 - (NSDictionary *)productContract;
 // Shared domain request path; call outside the state queue.

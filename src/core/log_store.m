@@ -859,7 +859,7 @@ static BOOL dh_noise_entry_matches_board(DHLogEntry *entry, DHNoiseBoard board) 
     if (newEntry == nil) return;
     if (oldEntry == nil) { [self append:newEntry]; return; }
     newEntry.eventContext = oldEntry.eventContext;
-    newEntry.eventPayload = oldEntry.eventPayload;
+    if (!newEntry.eventPayload) newEntry.eventPayload = oldEntry.eventPayload;
     if (!newEntry.eventContext && !oldEntry.restoredFromJournal) DHStampEvent(newEntry);
     // tid/tsMs 与 append 同理: 必须在调用(被 hook)线程取, 即 dispatch 之前。
     if (newEntry.timestampMs == 0) {
