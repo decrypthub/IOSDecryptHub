@@ -816,20 +816,11 @@ static void handle_connection(int fd) {
 // listen + accept loop
 // ============================================================
 
-// 监听地址。注入进程的 HTTP 面带文件/符号/Dump/事件接口且没有鉴权, 绑到 0.0.0.0
-// 等于把目标 App 的沙箱开给同网段任何一台机器。越狱整包已经由 idhjd 承担设备入口,
-// idhjd 自己默认只绑回环, 所以进程内端口跟随同一口径: 默认回环, 只有 idhjd 的
-// listen-remote 标记(显式接受同网段直连)存在才放开局域网。标记在启动时读一次,
-// 加/删标记后需重启目标 App 生效。
-//
-#import "../session/idh_session_ipc.h"   // IDHSessionRemotePath: 与 idhjd 共用同一个标记路径
-
-static BOOL dh_listen_remote_enabled(void) {
-    static BOOL enabled = NO;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ enabled = (access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0); });
-    return enabled;
-}
+// Agent HTTP is an internal tool-proxy upstream, never a second LAN ingress.
+// idhjd owns the user's LAN switch and validates target/generation before proxying.
+// A root-owned marker is not reliably readable by an ordinary sandbox App and must
+// not be cached here: turning LAN OFF must not require restarting the target App.
+static BOOL dh_listen_remote_enabled(void) { return NO; }
 
 static const char *dh_listen_mode_name(void) {
     return dh_listen_remote_enabled() ? "any" : "loopback";
@@ -843,7 +834,7 @@ static int try_bind(uint16_t port) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = dh_listen_remote_enabled() ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
     if (listen(fd, DH_HTTP_BACKLOG) != 0) { close(fd); return -1; }
