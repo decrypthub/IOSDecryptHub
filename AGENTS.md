@@ -69,3 +69,10 @@ main 为 1.28.28 开发代码，包含 Inline Hook、QBDI Trace 与后续运行�
 ## v1.27.6 实现快照（历史）
 
 已恢复组织正式 a94a396 的完整 v1。v1.27.6 按安装包架构检查 APT 源，安装与回退由包管理器负责；daemon 拒绝旧单引擎安装/回滚，updated.sh 不再应用旧 staging。Mac 本地回归和 make deb 双环境验证通过。当前管理 daemon 仍是一次性进程；常驻分析服务、新 Manager、scope IPC、Inline / Trace 未实现。未在手机验收安装、升级与包管理器跳转。
+
+## 文档索引闭环（用户明确要求，2026-11-30）
+
+<!-- IDH-DOCS-FIRST -->
+聚合工作区先读 [IDH文档总索引](../docs/INDEX.md)，选择正确源码profile，再读对应实现模块页；查找和排障也适用。独立检出时先读 [本仓索引](docs/INDEX.md)。不得把私有候选的实现当成main。
+
+改实现后同步更新模块文档、入口/合同/验证状态和代码映射，跑 IDH/docs/tools/check_idh_docs.py --check。先按索引点读，只有证据不足才扩大搜索；文档任务不无故触发构建/真机全回归。默认不新开子Agent。
