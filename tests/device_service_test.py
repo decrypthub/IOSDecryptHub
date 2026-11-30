@@ -5,6 +5,7 @@ control are fixtures; production domain routing, result validation, SQLite,
 settings CAS, HTTP parser and frame byte transfer are executed unchanged.
 """
 from pathlib import Path
+from capability_source import read_capability_source
 import json, subprocess, sys, tempfile
 if sys.platform != "darwin":
     print("SKIP: device service contract requires macOS Foundation")
@@ -27,8 +28,8 @@ def function(text, needle):
             if not depth: return text[start:i+1]
     raise AssertionError(needle)
 
-core=(root/"src/core/dh_capability_dispatch.m").read_text()
-metadata=function(core,"static NSArray *operation_definitions(void)")
+core=read_capability_source(root)
+metadata=function(core,"NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void)")
 public=function(core,"+ (NSArray<NSDictionary *> *)operations").replace("+ (NSArray<NSDictionary *> *)operations","static NSArray *public_operations(void)",1)
 fixture=r'''#import <Foundation/Foundation.h>
 #import <stdatomic.h>
@@ -74,6 +75,11 @@ int main(void){@autoreleasepool{
  NSDictionary *local=[service localDeviceRequest:request(@"get_session_settings",@{}) executable:manager queue:queue];CHECK([local[@"ok"] boolValue]);
  NSDictionary *remote=http(service,queue,@"POST",@"/api/device",request(@"get_session_settings",@{}));CHECK([remote[@"status"] intValue]==200 && [remote[@"body"] isEqual:local]);
  NSDictionary *denied=[service localDeviceRequest:request(@"get_session_settings",@{}) executable:@"/other/App" queue:queue];CHECK([denied[@"error"][@"code"] isEqual:@"manager_required"]);
+ for(NSString *retired in @[@"/api/device-profile",@"/api/sessions",@"/api/session-settings",@"/api/injection-scope",@"/api/apps",@"/api/apps/owned.demo/settings",@"/api/apps/owned.demo/events",@"/api/apps/relaunch",@"/api/apps/clear"]){
+  CHECK([http(service,queue,@"GET",retired,nil)[@"status"] intValue]==404);
+  CHECK([http(service,queue,@"POST",retired,@{@"bundleId":@"owned.demo",@"add":@[@"owned.demo"]})[@"status"] intValue]==404);
+ }
+ CHECK(controlCalls==0);
  CHECK([http(service,queue,@"GET",@"/api/mcp",nil)[@"status"] intValue]==404);CHECK([http(service,queue,@"GET",@"/",nil)[@"status"] intValue]==404);
  CHECK([http(service,queue,@"POST",@"/api/device",@{@"jsonrpc":@"2.0",@"id":@1,@"method":@"tools/list"})[@"status"] intValue]==400);
  for(NSDictionary *op in IDHDeviceOperations()){

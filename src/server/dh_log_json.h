@@ -1,6 +1,6 @@
 // dh_log_json.h — 日志条目 -> JSON 字典的共享成型逻辑
 //
-// http_server (面板 /api/logs) 与 mcp_server (取证工具) 共用同一套字段成型, 避免两处漂移。
+// HTTP 资源适配与事件领域 共用同一套字段成型, 避免两处漂移。
 
 #ifndef DH_LOG_JSON_H
 #define DH_LOG_JSON_H

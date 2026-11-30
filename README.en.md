@@ -1,5 +1,7 @@
 # IOSDecryptHub · Jailbreak edition
 
+> Current builds are jailbreak-only: rootless / RootHide. `make` builds the internal rootless Agent; `make deb` builds complete packages. The phone exposes the domain device API; standard MCP belongs to `idh-cli` on the computer. There is no dev/TrollStore product, phone MCP server, embedded full analysis page, or floating UI in this tree. See [native boundaries](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md). Older dated sections are historical, not compatibility build routes.
+
 An independent jailbreak runtime-analysis project for rootless / RootHide iOS devices. The product is one complete deb containing a persistent daemon, a phone Manager app, an injection loader and the Agent, updated together through an APT repository.
 
 The [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore) is a separate project. Each project maintains its own main branch, versions and releases.

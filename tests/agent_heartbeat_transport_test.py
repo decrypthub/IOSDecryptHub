@@ -6,6 +6,7 @@ Agent timer/queues/TLS and wait_events/get_diag handlers are production code.
 Use --sdk-root to test the separately owned production Manager client verbatim.
 """
 from pathlib import Path
+from capability_source import read_capability_source
 import argparse
 import hashlib
 import json
@@ -47,7 +48,7 @@ def function(text, needle):
     raise AssertionError(needle)
 
 
-core = (root / "src/core/dh_capability_dispatch.m").read_text()
+core = read_capability_source(root)
 daemon = (root / "daemon/idhjd.m").read_text()
 agent = (options.baseline_agent or root / "src/core/dh_session_agent.m").read_text()
 fixture = r'''
@@ -247,7 +248,7 @@ for key, value in {
     "WAIT_EVENTS": function(core, "static NSDictionary *tool_wait_events("),
     "GET_DIAG": function(core, "static NSDictionary *tool_get_diag("),
     "GUARDED": core[core.index("static BOOL tool_is_heavy"):core.index("// Public domain boundary")],
-    "METADATA": function(core, "static NSArray *operation_definitions(void)"),
+    "METADATA": function(core, "NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void)"),
     "OPERATIONS": function(core, "+ (NSArray<NSDictionary *> *)operations"),
     "EXECUTE": function(core, "+ (NSDictionary *)execute:"),
     "AGENT": agent,

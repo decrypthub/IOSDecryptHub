@@ -1,0 +1,66 @@
+// resources domain: owns runtime behavior, independent of transport and clients.
+#import "dh_capability_domains.h"
+#import "dh_capability_common.h"
+#import "dh_files.h"
+#import "dump_manager.h"
+#import "hook_keychain.h"
+#include <string.h>
+#include <math.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <dlfcn.h>
+
+static NSDictionary *tool_list_keychain_items(NSDictionary *args) {
+    NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)]
+        ? [args[@"limit"] integerValue] : 200;
+    return tool_ok(dh_keychain_items(limit));
+}
+
+// get_stats —— 取证总览: 事件计数 / 捕获开关 / 进程 / 健康 / 落盘量 / 噪声
+static NSDictionary *tool_list_files(NSDictionary *args) {
+    NSString *path = [args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : nil;
+    NSError *err = nil;
+    NSDictionary *d = dh_files_list_dict(path, &err);
+    if (!d) return tool_err(err.localizedDescription ?: @"list failed");
+    return tool_ok(d);
+}
+
+// read_file —— 沙箱文件预览 (UTF-8 文本或 Hex Dump)
+static NSDictionary *tool_read_file(NSDictionary *args) {
+    NSString *path = args[@"path"];
+    if (![path isKindOfClass:NSString.class]) return tool_err(@"missing 'path'");
+    NSUInteger limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] unsignedIntegerValue] : 4096;
+    NSError *err = nil;
+    NSDictionary *d = dh_files_preview_dict(path, limit, &err);
+    if (!d) return tool_err(err.localizedDescription ?: @"read failed");
+    return tool_ok(d);
+}
+
+// dump_status —— 可砸壳镜像清单 + 当前砸壳任务状态
+static NSDictionary *tool_dump_status(NSDictionary *args) {
+    return tool_ok(@{
+        @"dump_images": [[DHDumpManager shared] listImagesDict] ?: @{},
+        @"task_status": [[DHDumpManager shared] statusDict] ?: @{},
+    });
+}
+
+// start_dump —— 触发砸壳 (异步, 轮询 dump_status)
+static NSDictionary *tool_start_dump(NSDictionary *args) {
+    NSString *mode = [args[@"mode"] isKindOfClass:NSString.class] ? args[@"mode"] : @"bin";
+    if (![[DHDumpManager shared] startDump:mode])
+        return tool_err(@"dump already running or invalid mode (use 'bin' or 'ipa')");
+    return tool_ok(@{@"started": @YES, @"mode": mode, @"note": @"poll dump_status for progress"});
+}
+
+
+NSDictionary *DHCapabilityResourcesExecute(NSString *name, NSDictionary *args) {
+    if ([name isEqualToString:@"list_files"]) return tool_list_files(args);
+    if ([name isEqualToString:@"read_file"]) return tool_read_file(args);
+    if ([name isEqualToString:@"dump_status"]) return tool_dump_status(args);
+    if ([name isEqualToString:@"list_keychain_items"]) return tool_list_keychain_items(args);
+    if ([name isEqualToString:@"start_dump"]) return tool_start_dump(args);
+    return nil;
+}

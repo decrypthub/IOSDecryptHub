@@ -31,7 +31,7 @@
 
 // 宿主进程剩余可用内存 (iOS 13+)。0 表示未知(不拦截)。
 // 注意: os_proc_available_memory 在 macOS 上被标记为 unavailable, 不能只在运行时判断,
-// 必须用编译期分支 —— 否则 mac 变体 / test-mcp 直接编译失败。
+// 必须用编译期分支 —— 否则 macOS 夹具 / 二进制分析测试 直接编译失败。
 static uint64_t analysis_available_memory(void) {
 #if TARGET_OS_OSX
     return 0;   // macOS: 无此 API, 视为未知
@@ -1080,7 +1080,7 @@ int analysis_find_xrefs(const char *image_query,
         } else if (in_range(tgt, oc_lo, oc_hi)) {
             kind = "call_objc_stub";
             resolved = tgt;
-            name_at(tgt, rname, sizeof(rname), &roff);   // 拿不到就空串, MCP 层回退 objc_stub@
+            name_at(tgt, rname, sizeof(rname), &roff);   // 拿不到就空串, 符号领域回退 objc_stub@
         } else {
             name_at(tgt, rname, sizeof(rname), &roff);
         }

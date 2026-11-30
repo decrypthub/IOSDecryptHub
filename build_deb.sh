@@ -9,7 +9,8 @@
 #   IOSDecryptHubLoader.dylib  ElleKit 注入加载器（读名单 → dlopen 引擎，无 hook）
 #   decrypt_helper.dylib       运行时分析引擎（本仓 src/ 编译产物）
 #   IOSDecryptHubManager.app   管理器 App（唯一入口：应用开关 / 更新 / 关于）
-#   IOSDecryptHubUpdated       updater daemon，一次性进程（检查/安装/回滚），见 AGENTS.md
+#   IOSDecryptHubUpdated       整包更新 helper（检查/安装/回滚）
+#   idhjd                     常驻设备领域服务（会话/配置/存储/路由）
 #
 # 设置面板（PreferenceBundle）已移除：与管理器 App 功能重复，只保留 App 一个入口。
 #
@@ -251,7 +252,7 @@ Package: ${PKG_NAME}
 Name: IOSDecryptHub
 Version: ${VERSION}
 Architecture: ${ARCHITECTURE}
-Description: iOS 运行时安全分析工具 — 注入目标 App 后实时查看加解密明文、密钥、文件与网络行为（WebUI + MCP）
+Description: iOS 运行时安全分析工具 — 注入目标 App 后实时查看加解密明文、密钥、文件与网络行为（设备能力 API；电脑 CLI 提供标准 MCP）
 Maintainer: IOSDecryptHub
 Author: IOSDecryptHub
 Section: Tweaks

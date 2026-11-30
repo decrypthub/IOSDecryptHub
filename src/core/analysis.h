@@ -1,7 +1,7 @@
 // analysis.h — 二进制分析模块 (capstone 反汇编 + 进程内存读取 + Mach-O 镜像枚举)
 //
-// 对 capstone 与项目现有的 macho_dump 能力做统一包装, 供 MCP 工具调用。
-// 符号表枚举不在这里 —— MCP 层直接用 dh_symtab (与 /api/symbols 同一条路径)。
+// 对 capstone 与项目现有的 macho_dump 能力做统一包装, 供能力领域调用。
+// 符号表枚举不在这里 —— 符号领域直接用 dh_symtab (与 /api/symbols 同一条路径)。
 
 #ifndef ANALYSIS_H
 #define ANALYSIS_H
@@ -17,7 +17,7 @@ extern "C" {
 // 反汇编
 // ============================================================
 
-// 结构化操作数。保留常用寄存器/立即数/内存字段，避免 MCP 调用方重新解析 op_str。
+// 结构化操作数。保留常用寄存器/立即数/内存字段，避免 调用方重新解析 op_str。
 // 固定上限保证注入进程内的内存占用可预测；ARM64 当前最多 8 个操作数。
 #define ANALYSIS_MAX_OPERANDS 8
 

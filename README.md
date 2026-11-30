@@ -1,5 +1,7 @@
 # IOSDecryptHub · 越狱版
 
+> 当前构建仅 rootless / RootHide；默认 `make` 构建 rootless 内部 Agent，`make deb` 构建两类完整包。手机只提供领域能力 API，标准 MCP 由电脑 `idh-cli` 提供；本仓不再包含 dev/TrollStore 产品、手机 MCP、进程完整网页或浮窗。构建与领域入口见 [原生边界](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md)。下文带旧版本日期的记录用于追溯，不是兼容构建入口。
+
 独立的 iOS 越狱运行时分析项目。面向 rootless / RootHide，以一个 deb 整包交付常驻守护程序、手机 Manager UI、注入 Loader 与 Agent 引擎，支持通过 APT 越狱源统一更新。
 
 本仓是 **IOSDecryptHub 越狱版正式主仓**，承接原 IOSDecryptHubJB 的开发历史。巨魔版独立维护于 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore)，两个版本分别维护自己的 main、版本和发布。

@@ -1,15 +1,12 @@
 // main.m - IOSDecryptHub (Decrypt Helper)
-// 注入入口: 在 dylib 被加载时安装所有 hook 并初始化悬浮窗 UI。
-// 悬浮窗只负责状态与基础控制，日志查看和分析统一由 Web 控制台完成。
+// 越狱 Agent 入口：安装采集能力，登记设备会话并启动受身份围栏保护的资源适配。
+// 无进程内分析 UI；调用方通过 idhjd 领域接口访问能力。
 
 #import <Foundation/Foundation.h>
 #if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #endif
 #import "log_store.h"
-#if !DH_DEVICE_SESSIONS
-#import "ui_float.h"
-#endif
 #import "http_server.h"
 #import "dh_health.h"
 #import "dh_capture.h"
@@ -67,9 +64,7 @@ static void dh_bootstrap(void) {
     dh_noise_init();
     dh_spoof_init();
     dh_webkit_probe_reset();
-#if DH_DEVICE_SESSIONS
     dh_session_agent_prepare();
-#endif
     // 安装 hook —— 尽早完成, 否则早期发生的加解密会漏抓.
     dh_install_all_hooks();
     dh_diag_append(DH_DIAG_GENERAL, "INFO", "Hook初始化流程结束；原入口就绪状态见实时回执，不代表所有路径已覆盖");
@@ -78,21 +73,12 @@ static void dh_bootstrap(void) {
     // 本地 HTTP 服务放到后台起: constructor 处在宿主 launch 的看门狗预算里
     // (实测 B站 launch 阶段被 0x8badf00d 杀掉), 起 socket/线程不该抢这段时间。
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-#if DH_DEVICE_SESSIONS
         // 设备服务固定使用 8088；进程内文件、符号和 Dump 工具继续在后续端口提供服务。
         (void)dh_session_agent_start();
-#endif
         dh_http_start();
     });
 
 #if __has_include(<UIKit/UIKit.h>)
-#if !DH_DEVICE_SESSIONS
-    // UI 必须等 UIApplication 实例化后再做; 用 didFinishLaunching 通知做后置初始化.
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
-                                                       object:nil queue:nil usingBlock:^(NSNotification *_) {
-        dh_ui_install_floating();
-    }];
-#endif
     // 进入后台/退出前把批量缓冲刷盘, 避免 App 被挂起/终止时丢掉最后一批低价值事件。
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification
                                                        object:nil queue:nil usingBlock:^(NSNotification *_) {
@@ -102,12 +88,6 @@ static void dh_bootstrap(void) {
                                                        object:nil queue:nil usingBlock:^(NSNotification *_) {
         [[DHLogStore shared] flush];
     }];
-#if !DH_DEVICE_SESSIONS
-    // 一些 app 加载 dylib 时 UIApplication 已经存在, 直接尝试创建一次, 失败也无所谓.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        dh_ui_install_floating();
-    });
-#endif
 #endif
 
     NSLog(@"[IOSDecryptHub] 日志文件: %@", [[DHLogStore shared] logFilePath]);
