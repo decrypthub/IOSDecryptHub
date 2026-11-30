@@ -1,19 +1,40 @@
 #import "idh_session_ipc.h"
+#include "idh_mach_transport.h"
 #if DH_DEVICE_SESSIONS
 #include "../hooks/behavior/hook_network.h"
 #endif
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <math.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <stdatomic.h>
+#include <string.h>
+#import <os/log.h>
 
 NSString *const IDHSessionSocketPath = @"/private/var/run/idhjd-v1.sock";
 NSString *const IDHSessionStateDirectory = @"/private/var/db/idhjd-v1";
 NSString *const IDHSessionModePath = @"/private/var/db/idhjd-v1/enabled";
 NSString *const IDHSessionRemotePath = @"/private/var/db/idhjd-v1/listen-remote";
+
+typedef struct { const char *selection; int error; } LoaderSelectionDiagnostic;
+static _Thread_local LoaderSelectionDiagnostic loaderSelectionDiagnostic;
+static void noteLoaderSelection(const char *selection,int error) {
+    int savedError=errno;
+    if(loaderSelectionDiagnostic.selection)
+        loaderSelectionDiagnostic=(LoaderSelectionDiagnostic){selection,error};
+    errno=savedError;
+}
+
+NSString *IDHSessionClientSocketPath(void) {
+    // Manager's current privileged Unix endpoint only. Ordinary Apps use Mach.
+    return IDHSessionSocketPath;
+}
 
 BOOL IDHSessionModeEnabled(void) {
     struct stat info;
@@ -39,17 +60,30 @@ void IDHSessionConfigureSocket(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
+static _Thread_local NSTimeInterval requestDeadline;
+static BOOL waitReady(int fd, short events, NSTimeInterval deadline) {
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        NSTimeInterval remaining=deadline-NSProcessInfo.processInfo.systemUptime;
+        if(remaining<=0){errno=ETIMEDOUT;return NO;}
+        struct pollfd item={.fd=fd,.events=events};
+        int result=poll(&item,1,(int)ceil(remaining*1000));
+        if(result<0 && errno==EINTR)continue;
+        if(result==0){errno=ETIMEDOUT;return NO;}
+        if(result<0)return NO;
+        if(item.revents & (events|POLLHUP))return YES;
+        errno=(item.revents&POLLNVAL)?EBADF:EIO;return NO;
+    } errno=ETIMEDOUT;return NO;
+}
 static BOOL transfer(int fd, void *bytes, size_t length, BOOL sending) {
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
-    size_t offset = 0;
-    while (offset < length && NSProcessInfo.processInfo.systemUptime < deadline) {
-        char *buffer = (char *)bytes + offset;
-        ssize_t count = sending ? send(fd, buffer, length - offset, 0) : recv(fd, buffer, length - offset, 0);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return NO;
-        offset += (size_t)count;
-    }
-    return offset == length;
+    NSTimeInterval deadline=requestDeadline>0?requestDeadline:NSProcessInfo.processInfo.systemUptime+2;
+    size_t offset=0;
+    while(offset<length) {
+        if(!waitReady(fd,sending?POLLOUT:POLLIN,deadline))return NO;
+        char *buffer=(char *)bytes+offset;
+        ssize_t count=sending?send(fd,buffer,length-offset,MSG_DONTWAIT):recv(fd,buffer,length-offset,MSG_DONTWAIT);
+        if(count<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
+        if(count<=0){if(!count)errno=ECONNRESET;return NO;}offset+=(size_t)count;
+    } return YES;
 }
 
 BOOL IDHSessionReadBytes(int fd, void *bytes, size_t length) {
@@ -60,43 +94,150 @@ BOOL IDHSessionWriteBytes(int fd, const void *bytes, size_t length) {
     return transfer(fd, (void *)bytes, length, YES);
 }
 
+static uint32_t frameClass(NSDictionary *message) {
+    return [message[@"action"] isEqual:@"agent_sync"] ? IDH_SESSION_FRAME_EVENT : IDH_SESSION_FRAME_CONTROL;
+}
+
+static uint32_t frameBudget(uint32_t kind) {
+    if (kind == IDH_SESSION_FRAME_EVENT) return IDH_SESSION_MAX_EVENT_BYTES;
+    if (kind == IDH_SESSION_FRAME_CONTROL) return IDH_SESSION_MAX_CONTROL_BYTES;
+    return 0;
+}
+
 NSDictionary *IDHSessionReadFrame(int fd) {
-    uint32_t header;
-    if (!IDHSessionReadBytes(fd, &header, sizeof(header))) return nil;
-    uint32_t length = ntohl(header);
-    if (length == 0 || length > IDH_SESSION_MAX_MESSAGE) return nil;
+    uint32_t header[3];
+    if (!IDHSessionReadBytes(fd, header, sizeof(header))) return nil;
+    uint32_t magic = ntohl(header[0]), kind = ntohl(header[1]), length = ntohl(header[2]);
+    uint32_t budget = frameBudget(kind);
+    // Validate before allocating; protocol1 and unknown classes are not accepted.
+    if (magic != IDH_SESSION_FRAME_MAGIC || !budget || !length || length > budget) {errno=EPROTO;return nil;}
     NSMutableData *json = [NSMutableData dataWithLength:length];
     if (!IDHSessionReadBytes(fd, json.mutableBytes, length)) return nil;
     id value = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
-    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+    if (![value isKindOfClass:NSDictionary.class] || frameClass(value) != kind) {errno=EPROTO;return nil;}
+    return value;
 }
 
 BOOL IDHSessionWriteFrame(int fd, NSDictionary *response) {
+    if (![response isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:response]) {errno=EINVAL;return NO;}
     NSData *json = [NSJSONSerialization dataWithJSONObject:response options:0 error:NULL];
-    if (!json.length || json.length > IDH_SESSION_MAX_MESSAGE) return NO;
-    uint32_t header = htonl((uint32_t)json.length);
-    return IDHSessionWriteBytes(fd, &header, sizeof(header)) &&
+    uint32_t kind = frameClass(response);
+    if (!json.length || json.length > frameBudget(kind)) {errno=EMSGSIZE;return NO;}
+    uint32_t header[3] = {htonl(IDH_SESSION_FRAME_MAGIC), htonl(kind), htonl((uint32_t)json.length)};
+    return IDHSessionWriteBytes(fd, header, sizeof(header)) &&
         IDHSessionWriteBytes(fd, json.bytes, json.length);
 }
 
-NSDictionary *IDHSessionRequest(NSDictionary *request) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return nil;
-#if DH_DEVICE_SESSIONS
-    // 会话批次与确认帧属于 Agent 自身的 IPC，不进入目标的网络记录。
-    dh_net_mark_internal_fd(fd);
-#endif
-    IDHSessionConfigureSocket(fd);
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    strlcpy(address.sun_path, IDHSessionSocketPath.fileSystemRepresentation, sizeof(address.sun_path));
-    uid_t uid;
-    gid_t gid;
-    NSDictionary *response = nil;
-    if (connect(fd, (void *)&address, sizeof(address)) == 0 && getpeereid(fd, &uid, &gid) == 0 && uid == 0) {
-        NSMutableDictionary *message = [request mutableCopy];
-        message[@"protocol"] = @(IDH_SESSION_PROTOCOL);
-        if (IDHSessionWriteFrame(fd, message)) response = IDHSessionReadFrame(fd);
+static _Thread_local const char *lastRequestStage;
+static _Thread_local int lastRequestError;
+static _Thread_local BOOL lastRequestTimeout;
+static _Thread_local unsigned lastRequestBudget;
+
+// Only the bounded startup RPC is observable; Agent/event traffic never logs here.
+static unsigned loaderDiagnosticAttempt(NSDictionary *request) {
+    if (![request[@"action"] isEqual:@"loader_bootstrap"]) return 0;
+    static _Atomic unsigned issued;
+    unsigned value=atomic_load_explicit(&issued,memory_order_relaxed);
+    while(value<13) {
+        if(atomic_compare_exchange_weak_explicit(&issued,&value,value+1,
+                memory_order_relaxed,memory_order_relaxed))return value+1;
     }
-    close(fd);
+    return 0;
+}
+
+static void logLoaderBootstrap(unsigned attempt,NSString *endpoint,const char *stage,
+                               int error,BOOL timedOut,NSDictionary *reply) {
+    if(!attempt)return;
+    int savedError=errno;
+    const char *endpointName=!endpoint?"unselected":
+        ([endpoint hasPrefix:@"mach:"]?"mach":([endpoint isEqualToString:IDHSessionSocketPath]?"global":"container"));
+    const char *stageName=stage?:"reply";
+    if(stage && !strcmp(stage,"read") && error==EPROTO)stageName="parse";
+    const char *selection=loaderSelectionDiagnostic.selection?:"not_checked";
+    int selectionError=loaderSelectionDiagnostic.error;
+    // Copy only typed root policy booleans; malformed/absent fields are unknown.
+    id ok=reply[@"ok"],scope=reply[@"scopeEnabled"];
+    int replyOK=[ok isKindOfClass:NSNumber.class]?[ok boolValue]:-1;
+    int scopeEnabled=[scope isKindOfClass:NSNumber.class]?[scope boolValue]:-1;
+    pid_t pid=getpid();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        os_log_with_type(OS_LOG_DEFAULT,OS_LOG_TYPE_DEFAULT,
+            "[IOSDecryptHub] loader_bootstrap pid=%d attempt=%u endpoint=%{public}s container=%{public}s container_errno=%d stage=%{public}s errno=%d timeout=%d reply_ok=%d scopeEnabled=%d",
+            pid,attempt,endpointName,selection,selectionError,stageName,error,(int)timedOut,replyOK,scopeEnabled);
+    });
+    errno=savedError;
+}
+
+NSDictionary *IDHSessionRequestFailureInfo(void) {
+    if (!lastRequestStage) return nil;
+    return @{@"stage":@(lastRequestStage), @"errno":@(lastRequestError),
+             @"timeout":@(lastRequestTimeout), @"budgetMs":@(lastRequestBudget)};
+}
+
+NSDictionary *IDHSessionRequest(NSDictionary *request) { return IDHSessionRequestWithTimeout(request,2000); }
+NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeoutMs) {
+    lastRequestStage="request";lastRequestError=EINVAL;lastRequestTimeout=NO;lastRequestBudget=timeoutMs;
+    if (![request isKindOfClass:NSDictionary.class]) return nil;
+    unsigned diagnosticAttempt=loaderDiagnosticAttempt(request);
+    LoaderSelectionDiagnostic savedSelection=loaderSelectionDiagnostic;
+    loaderSelectionDiagnostic=(LoaderSelectionDiagnostic){diagnosticAttempt?"not_checked":NULL,0};
+    unsigned maximum=[request[@"action"] isEqual:@"device_request"]?IDH_SESSION_DEVICE_REQUEST_TIMEOUT_MS:2000U;
+    if(!timeoutMs || timeoutMs>maximum){lastRequestStage="budget";
+        logLoaderBootstrap(diagnosticAttempt,nil,lastRequestStage,lastRequestError,lastRequestTimeout,nil);
+        loaderSelectionDiagnostic=savedSelection;
+        return nil;}
+    NSTimeInterval savedDeadline=requestDeadline;
+    requestDeadline=NSProcessInfo.processInfo.systemUptime+(double)timeoutMs/1000;
+    BOOL useMach=![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.iosdecrypthub.manager"];
+    noteLoaderSelection(useMach?"mach":"global",0);
+    lastRequestStage=useMach?"mach_open":"socket";
+    int fd=-1;
+    NSDictionary *response=nil;
+    NSString *selectedEndpoint=useMach?@"mach:cy:com.decrypthub.idhjd.ipc.v4":IDHSessionClientSocketPath();
+    @try {
+        if(useMach) {
+            IDHMachPeer daemon;
+            fd=IDHMachClientOpen(IDH_MACH_SERVICE,MIN(timeoutMs,2000U),&daemon);
+            if(fd<0)return nil; // no path-based fallback or permission expansion
+        } else {
+            fd=socket(AF_UNIX,SOCK_STREAM,0);
+            if(fd<0)return nil;
+            struct sockaddr_un address={.sun_family=AF_UNIX};
+            if(strlcpy(address.sun_path,selectedEndpoint.fileSystemRepresentation,sizeof(address.sun_path))>=sizeof(address.sun_path)){
+                errno=ENAMETOOLONG;return nil;
+            }
+            int flags=fcntl(fd,F_GETFL,0);
+            if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0)return nil;
+            lastRequestStage="connect";
+            int connected=connect(fd,(void *)&address,sizeof(address));
+            if(connected<0 && (errno==EINPROGRESS || errno==EWOULDBLOCK) && waitReady(fd,POLLOUT,requestDeadline)) {
+                int error=0;socklen_t size=sizeof(error);
+                if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0){if(!error)connected=0;else errno=error;}
+            }
+            if(connected!=0)return nil;
+            lastRequestStage="peer";
+            uid_t uid;gid_t gid;
+            if(getpeereid(fd,&uid,&gid)!=0 || uid!=0){errno=EACCES;return nil;}
+        }
+#if DH_DEVICE_SESSIONS
+        dh_net_mark_internal_fd(fd);
+#endif
+        IDHSessionConfigureSocket(fd);
+        if(NSProcessInfo.processInfo.systemUptime>=requestDeadline){errno=ETIMEDOUT;return nil;}
+        NSMutableDictionary *message=[request mutableCopy];message[@"protocol"]=@(IDH_SESSION_PROTOCOL);
+        lastRequestStage="write";
+        if(!IDHSessionWriteFrame(fd,message))return nil;
+        lastRequestStage="read";
+        response=IDHSessionReadFrame(fd);
+        if(response){lastRequestStage=NULL;lastRequestError=0;}
+    } @finally {
+        if(lastRequestStage){
+            lastRequestTimeout=errno==ETIMEDOUT || NSProcessInfo.processInfo.systemUptime>=requestDeadline;
+            lastRequestError=lastRequestTimeout?ETIMEDOUT:errno;
+        }
+        if(fd>=0)close(fd);requestDeadline=savedDeadline;
+        logLoaderBootstrap(diagnosticAttempt,selectedEndpoint,lastRequestStage,lastRequestError,lastRequestTimeout,response);
+        loaderSelectionDiagnostic=savedSelection;
+    }
     return response;
 }

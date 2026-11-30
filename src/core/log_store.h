@@ -22,6 +22,12 @@ typedef NS_ENUM(NSInteger, DHCategory) {
     DHCategoryOther,
 };
 
+// Same category group as PC: category8 carries PBKDF2 and custom runtime records.
+// One predicate is shared by local reading, pause and clear; raw category IDs stay unchanged.
+static inline BOOL DHCategoryIsCryptoGroup(NSInteger category) {
+    return (category >= DHCategoryDigest && category <= DHCategoryAsymmetric) || category == DHCategoryOther;
+}
+
 // 单条日志
 @interface DHLogEntry : NSObject
 @property (nonatomic, assign) DHCategory category;
@@ -83,6 +89,10 @@ typedef NS_ENUM(NSInteger, DHCategory) {
 
 // 清空 (内存 + 文件)
 - (void)clearAll;
+// Clear the current event view only. Keep sequence IDs, pending writes and disk history.
+- (void)clearMemoryEvents;
+// -1 clears all categories; a concrete category clears that memory bucket only.
+- (void)clearMemoryEventsForCategory:(NSInteger)category;
 // 仅清某分类的内存日志 (0..7 或 -2 加密组 或 -3 系统组=文件+模块), 不动落盘文件
 - (void)clearCategory:(NSInteger)cat;
 
@@ -113,6 +123,8 @@ typedef NS_ENUM(NSInteger, DHCategory) {
 // 事件管线健康指标: pending(已派发未处理条数)、dropped(因积压丢弃条数)、
 // droppedByCategory(按分类丢弃明细)、rss(宿主进程常驻内存字节)、soft/hardLimit、
 // journalBytes(结构化日志大小)、restoredEvents(本次启动回载的事件数)。
+// persistence: 实际/首选目录、fallback 原因、三种文件各自的当前失败与历史
+// NSError/直接捕获的 POSIX 错误；成功重试不清除进程级 sticky 健康告警。
 // 用于验证「长时间运行不积累」并让上层看到背压发生在什么时候。
 - (NSDictionary<NSString *, id> *)pipelineStats;
 

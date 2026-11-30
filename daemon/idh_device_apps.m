@@ -1,8 +1,8 @@
 // idh_device_apps.m — idhjd 的设备应用管理与注入范围实现。
-// 与 updater(daemon/main.m) 是两个进程，这里自包含同语义实现：
-// 扫同样的目录、写同样的两份名单、走同样的 kill+uiopen 重启路径。
+// idhjd 是注入范围唯一写者；Manager/CLI/Loader通过同一领域服务读取和变更。
 
 #import "idh_device_apps.h"
+#import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -23,28 +23,7 @@ static NSString *idh_bootstrap_root(void) {
     return root.length ? root : nil;
 }
 
-static NSArray *idh_config_candidates(void) {
-    // RootHide 的 user/501 域里进程自身路径不可解析（dladdr 给的是 .jbroot 绝对路径，
-    // 但该前缀在该域挂载视图外）；/var/jb 在所有域内都指向 jbroot，作兜底候选。
-    NSString *root = idh_bootstrap_root();
-    NSMutableArray *candidates = [NSMutableArray array];
-    if (root.length) [candidates addObject:[root stringByAppendingPathComponent:DH_CONFIG_REL]];
-    [candidates addObject:[@"/var/jb" stringByAppendingPathComponent:DH_CONFIG_REL]];
-    [candidates addObject:[@"/" stringByAppendingPathComponent:DH_CONFIG_REL]];
-    return candidates;
-}
 
-static NSString *idh_config_path(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *path in idh_config_candidates()) {
-        NSString *dir = [path stringByDeletingLastPathComponent];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:dir isDirectory:&isDir] && isDir) return path;
-        if ([fm createDirectoryAtPath:dir withIntermediateDirectories:YES
-                           attributes:nil error:nil]) return path;
-    }
-    return idh_config_candidates().firstObject;
-}
 
 // bundleID -> @{name, execName, appPath, kind}
 static NSDictionary *idh_app_map(void) {
@@ -125,13 +104,21 @@ NSDictionary *idh_apps_list(void) {
     return @{@"ok": @YES, @"apps": apps, @"scope": idh_scope_read() ?: @[]};
 }
 
+NSString *idh_scope_preferences_path(void) {
+#if IDH_ROOT_HIDE
+    NSString *root=IDHSessionExecutablePath(getpid());
+    if(!root)return nil;
+    for(int i=0;i<4;i++)root=root.stringByDeletingLastPathComponent;
+    return [root stringByAppendingPathComponent:[DH_LOADER_PREFS substringFromIndex:1]];
+#else
+    return DH_LOADER_PREFS;
+#endif
+}
+
 NSArray *idh_scope_read(void) {
-    // loader 权威副本是 prefs plist；读不到再回退 jb config（与 loader 同优先级）
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:DH_LOADER_PREFS];
+    // 当前单真源；缺失/不可读/错误类型不从旧镜像导入历史范围。
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:idh_scope_preferences_path()];
     id bundles = prefs[DH_KEY_BUNDLES];
-    if (![bundles isKindOfClass:NSArray.class]) {
-        bundles = [NSArray arrayWithContentsOfFile:idh_config_path() ?: @""];
-    }
     if (![bundles isKindOfClass:NSArray.class]) return @[];
     NSMutableArray *scope = [NSMutableArray arrayWithCapacity:[bundles count]];
     for (id item in bundles) {
@@ -159,51 +146,13 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
                                               @"bundleId": [item isKindOfClass:NSString.class] ? item : @""};
         if (![scope containsObject:item]) [scope addObject:item];
     }
-    // prefs plist 保留 updaterRequest 等其它键（与 Manager 写路径同语义）
-    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:DH_LOADER_PREFS] mutableCopy]
+    // 只由领域服务修改范围；保留用户现存的其它键，不清理历史字段。
+    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:idh_scope_preferences_path()] mutableCopy]
         ?: [NSMutableDictionary dictionary];
     prefs[DH_KEY_BUNDLES] = scope;
-    if (![prefs writeToFile:DH_LOADER_PREFS atomically:YES])
+    if (![prefs writeToFile:idh_scope_preferences_path() atomically:YES])
         return @{@"ok": @NO, @"error": @"prefs_write_failed"};
-    // jb 侧 config 是 loader 的兜底镜像，尽力写：逐候选尝试，全部失败不否决已生效的 prefs。
-    // RootHide user/501 域里 jbroot 归 root，mobile 写不进，镜像未更新属预期。
-    BOOL mirrored = NO;
-    for (NSString *path in idh_config_candidates()) {
-        [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-                                  withIntermediateDirectories:YES attributes:nil error:nil];
-        if ([scope writeToFile:path atomically:YES]) { mirrored = YES; break; }
-    }
-    return @{@"ok": @YES, @"scope": scope, @"configMirror": @(mirrored)};
-}
-
-static NSArray *idh_kill_named(NSSet *names) {
-    NSMutableArray *killed = [NSMutableArray array];
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-    size_t len = 0;
-    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return killed;
-    struct kinfo_proc *procs = malloc(len);
-    if (!procs) return killed;
-    if (sysctl(mib, 4, procs, &len, NULL, 0) == 0) {
-        pid_t selfPid = getpid();
-        size_t n = len / sizeof(struct kinfo_proc);
-        for (size_t i = 0; i < n; i++) {
-            pid_t pid = procs[i].kp_proc.p_pid;
-            if (pid <= 1 || pid == selfPid) continue;
-            char comm[MAXCOMLEN + 1];
-            memcpy(comm, procs[i].kp_proc.p_comm, MAXCOMLEN);
-            comm[MAXCOMLEN] = '\0';
-            for (NSString *name in names) {
-                const char *want = name.UTF8String;
-                if (!want || !want[0]) continue;
-                BOOL match = (strlen(want) <= MAXCOMLEN - 1)
-                    ? (strcmp(comm, want) == 0) : (strncmp(comm, want, MAXCOMLEN - 1) == 0);
-                if (match && kill(pid, SIGKILL) == 0 && ![killed containsObject:name])
-                    [killed addObject:name];
-            }
-        }
-    }
-    free(procs);
-    return killed;
+    return @{@"ok": @YES, @"scope": scope};
 }
 
 static BOOL idh_reap_child(pid_t pid, int attempts) {
@@ -231,9 +180,16 @@ static void idh_close_inherited_fds(void) {
 static BOOL idh_spawn_mobile(NSString *execPath, NSString *execName) {
     char path[PATH_MAX];
     if (![execPath getFileSystemRepresentation:path maxLength:sizeof(path)]) return NO;
-    gid_t groups[32] = {501};
+    // Darwin getgrouplist uses signed int[], while setgroups accepts gid_t[].
+    // Do not alias those pointers (different signedness in the iPhoneOS SDK).
+    int discoveredGroups[32] = {501};
     int groupCount = 32;
-    if (getgrouplist("mobile", 501, groups, &groupCount) < 0) groupCount = 1;
+    if (getgrouplist("mobile", 501, discoveredGroups, &groupCount) < 0) {
+        groupCount = 1;
+        discoveredGroups[0] = 501;
+    }
+    gid_t groups[32];
+    for (int i = 0; i < groupCount; i++) groups[i] = (gid_t)discoveredGroups[i];
     pid_t pid = fork();
     if (pid < 0) return NO;
     if (pid == 0) {
@@ -295,18 +251,55 @@ static BOOL idh_uiopen(NSString *bundleID, NSString *execName) {
     return NO;
 }
 
-NSDictionary *idh_app_relaunch(NSString *bundleID) {
-    if (![bundleID isKindOfClass:NSString.class] || !bundleID.length || bundleID.length > 255)
-        return @{@"ok": @NO, @"error": @"invalid_arguments"};
-    NSDictionary *meta = idh_app_map()[bundleID];
-    NSString *execName = meta[@"execName"];
-    if (!execName.length) return @{@"ok": @NO, @"error": @"unknown_bundle_id"};
-    NSArray *killed = idh_kill_named([NSSet setWithObject:execName]);
-    BOOL relaunched = idh_uiopen(bundleID, execName);
-    if (!relaunched && [meta[@"kind"] isEqualToString:@"jb"])
-        relaunched = idh_spawn_mobile([meta[@"appPath"] stringByAppendingPathComponent:execName], execName);
-    return @{@"ok": @YES, @"relaunched": @(relaunched), @"killed": killed};
+NSDictionary *idh_app_control(NSString *bundleID, BOOL relaunch, NSArray<NSNumber *> *expectedPids) {
+    if(!idh_valid_bundle(bundleID) || [bundleID isEqual:@"com.iosdecrypthub.manager"])
+        return @{@"ok":@NO,@"error":@"invalid_arguments"};
+    NSDictionary *meta=idh_app_map()[bundleID];NSString *execName=meta[@"execName"],*appPath=meta[@"appPath"];
+    if(!execName.length || !appPath.length)return @{@"ok":@NO,@"error":@"unknown_bundle_id"};
+    NSString *wanted=[[appPath stringByAppendingPathComponent:execName] stringByResolvingSymlinksInPath];
+    int mib[4]={CTL_KERN,KERN_PROC,KERN_PROC_ALL,0};size_t len=0;
+    if(sysctl(mib,4,NULL,&len,NULL,0)!=0 || !len)return @{@"ok":@NO,@"error":@"process_inventory_failed"};
+    struct kinfo_proc *procs=malloc(len);if(!procs)return @{@"ok":@NO,@"error":@"allocation_failed"};
+    if(sysctl(mib,4,procs,&len,NULL,0)!=0){free(procs);return @{@"ok":@NO,@"error":@"process_inventory_failed"};}
+    NSMutableArray *matched=[NSMutableArray new];
+    for(size_t i=0;i<len/sizeof(struct kinfo_proc);i++){
+        pid_t pid=procs[i].kp_proc.p_pid;if(pid<=1 || pid==getpid())continue;
+        NSString *path=IDHSessionExecutablePath(pid);
+        if(path && [[path stringByResolvingSymlinksInPath] isEqualToString:wanted])[matched addObject:@(pid)];
+    }
+    free(procs);
+    if(expectedPids && ![[NSSet setWithArray:expectedPids] isEqualToSet:[NSSet setWithArray:matched]])
+        return @{@"ok":@NO,@"error":@"stale_generation",@"observedPids":matched};
+    NSMutableArray *killed=[NSMutableArray new],*failed=[NSMutableArray new];
+    for(NSNumber *number in matched){
+        pid_t pid=number.intValue;NSString *path=IDHSessionExecutablePath(pid);
+        // Recheck exact ownership immediately before the signal; never fall back to comm/name.
+        if(!path || ![[path stringByResolvingSymlinksInPath] isEqualToString:wanted]){[failed addObject:number];continue;}
+        if(kill(pid,SIGKILL)==0)[killed addObject:number];
+        else if(errno!=ESRCH)[failed addObject:number];
+    }
+    if(failed.count)return @{@"ok":@NO,@"error":@"process_stop_failed",@"bundleId":bundleID,@"killedPids":killed,@"failedPids":failed};
+    NSMutableArray *remaining=[NSMutableArray new];
+    for(NSNumber *number in matched){
+        pid_t pid=number.intValue;
+        for(unsigned attempt=0;attempt<20;attempt++){
+            if(kill(pid,0)!=0 && errno==ESRCH)break;
+            usleep(10000);
+        }
+        NSString *path=IDHSessionExecutablePath(pid);
+        if(path && [[path stringByResolvingSymlinksInPath] isEqualToString:wanted])[remaining addObject:number];
+    }
+    if(remaining.count)return @{@"ok":@NO,@"error":@"process_still_running",@"bundleId":bundleID,@"remainingPids":remaining,@"killedPids":killed};
+    BOOL relaunched=NO;
+    if(relaunch){
+        relaunched=idh_uiopen(bundleID,execName);
+        if(!relaunched && [meta[@"kind"] isEqual:@"jb"])
+            relaunched=idh_spawn_mobile([appPath stringByAppendingPathComponent:execName],execName);
+        if(!relaunched)return @{@"ok":@NO,@"error":@"relaunch_failed",@"bundleId":bundleID,@"stopped":@YES,@"killedPids":killed};
+    }
+    return @{@"ok":@YES,@"bundleId":bundleID,@"stopped":@YES,@"relaunched":@(relaunched),@"matchedPids":matched,@"killedPids":killed,@"generationFenced":expectedPids?@YES:@NO};
 }
+NSDictionary *idh_app_relaunch(NSString *bundleID) { return idh_app_control(bundleID,YES,nil); }
 
 // UIKit 私有类目走 MobileIcons，任意进程可用；idhjd 不链 UIKit，用时 dlopen + NSInvocation。
 static id idh_uikit_icon(Class cls, NSString *bid, int format) {

@@ -1,4 +1,4 @@
-// dh_log_json.m — 日志条目 JSON 成型 (从 http_server 抽出, 供面板与 MCP 共用)
+// dh_log_json.m — 日志条目 JSON 成型 (从 http_server 抽出, 供事件领域与资源适配共用)
 
 #import <Foundation/Foundation.h>
 #import "dh_log_json.h"
@@ -7,7 +7,7 @@
 
 // 分类短名单一真相源 —— 顺序必须与 DHCategory 枚举一致。
 // 加分类只改这里(和 log_store.h 枚举 + dh_capture.h 的 DH_CAP_CAT_COUNT), 其余处(http byCat/
-// pausedByCat / mcp get_stats / category_from_string / web CAT_CLS)全部由此派生, 不再各自硬编码。
+// pausedByCat / 能力 get_stats / category_from_string / web CAT_CLS)全部由此派生, 不再各自硬编码。
 static const char *kCategoryNames[] = {
     "digest", "hmac", "sym", "asym", "file", "sys", "net", "keychain", "other",
 };

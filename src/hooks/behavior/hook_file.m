@@ -12,12 +12,14 @@
 #import <errno.h>
 #import <sys/mman.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_FILE
 #import "dh_health.h"
 #import "dh_capture.h"
 #import "dh_dlsym_redirect.h"
 #import "dh_spoof.h"
+#import "hook_network.h"
 
 static BOOL dh_is_app_file(const char *p) {
     if (!p || !*p) return NO;
@@ -67,11 +69,13 @@ static int hooked_open(const char *path, int flags, ...) {
     // 不在 hook_env 重复 rebind)。仅非递归路径生效, 防伪装自身记录/写盘触发的 open。
     if (!dh_in_hook && dh_spoof_jb_should_hide_path(path)) {
         dh_in_hook = 1;
+        if (dh_capture_operation_enabled(DH_OP_ENV_PATH)) {
         DHLogEntry *e = [DHLogEntry new];
         e.category = DHCategorySystem; e.algorithm = @"open"; e.operation = @"已隐藏";
         e.detail = [NSString stringWithUTF8String:path] ?: @"?";
         e.timestamp = DHTimestampNow(); e.callStack = DHCallStackFiltered();
         [[DHLogStore shared] append:e];
+        }
         dh_in_hook = 0;
         errno = ENOENT;
         return -1;
@@ -83,22 +87,21 @@ static int hooked_open(const char *path, int flags, ...) {
         dispatch_semaphore_wait(gFdLock, DISPATCH_TIME_FOREVER);
         gFdPath[@(fd)] = [NSString stringWithUTF8String:path] ?: @"?";   // fd 映射始终维护(write 需要)
         dispatch_semaphore_signal(gFdLock);
-        if (dh_capture_sub_enabled(DH_CAP_FILE_OPEN)) file_log(@"open", path, flags_desc(flags));
+        if (dh_capture_operation_enabled(DH_OP_FILE_OPEN)) file_log(@"open", path, flags_desc(flags));
         dh_in_hook = 0;
     }
     return fd;
 }
 
 // ---------- write (只记被跟踪的沙盒文件 fd) ----------
-static ssize_t (*orig_write)(int, const void *, size_t);
-static ssize_t hooked_write(int fd, const void *buf, size_t n) {
-    ssize_t r = orig_write(fd, buf, n);
+static void file_log_write(int fd, ssize_t r) {
     if (!dh_in_hook && gFdPath) {
         dh_in_hook = 1;
+        @try {
         dispatch_semaphore_wait(gFdLock, DISPATCH_TIME_FOREVER);
         NSString *path = gFdPath[@(fd)];
         dispatch_semaphore_signal(gFdLock);
-        if (path && r > 0 && dh_capture_sub_enabled(DH_CAP_FILE_WRITE)) {
+        if (path && r > 0 && dh_capture_operation_enabled(DH_OP_FILE_WRITE)) {
             DHLogEntry *e = [DHLogEntry new];
             e.category  = DHCategoryFile;
             e.algorithm = @"write";
@@ -108,26 +111,43 @@ static ssize_t hooked_write(int fd, const void *buf, size_t n) {
             e.callStack = DHCallStackFiltered();
             [[DHLogStore shared] append:e];
         }
-        dh_in_hook = 0;
+        } @finally { dh_in_hook = 0; }
     }
+}
+
+static ssize_t (*orig_write)(int, const void *, size_t);
+static ssize_t hooked_write(int fd, const void *buf, size_t n) {
+    int socketFD = dh_net_shared_fd_is_socket(fd);
+    ssize_t r = orig_write(fd, buf, n); // the single real write
+    int saved = errno;
+    @try {
+        if (!dh_in_hook) {
+            if (socketFD) dh_net_observe_shared_write(fd, buf, r);
+            else file_log_write(fd, r);
+        }
+    } @catch (__unused NSException *e) {
+        dh_capture_note_skipped(socketFD ? DH_OP_NETWORK_SEND : DH_OP_FILE_WRITE, DH_SKIP_ERROR);
+    }
+    errno = saved;
     return r;
 }
 
 // ---------- read / pread (只 dump 被跟踪的沙盒文件 fd 读出的内容) ----------
-// read 超高频: 先查 gFdPath 命中 (未跟踪 fd 直接跳过), 再决定是否 dump。单条内容上限
+// 共享入口先按实际 SO_TYPE 分派; 文件观察再查 gFdPath (未跟踪 fd 跳过)。单条内容上限
 // 1MB, 防个别巨读撑爆内存/UI。
 #define DH_READ_DUMP_CAP (1u << 20)
 
-static void file_log_read(int fd, const void *buf, ssize_t r) {
-    if (dh_in_hook || !gFdPath || r <= 0) return;
+static void file_log_read(int fd, const void *buf, ssize_t r, dh_cap_operation leaf) {
+    if (dh_in_hook || !gFdPath || r <= 0 || !dh_capture_operation_enabled(leaf)) return;
     dh_in_hook = 1;
+    @try {
     dispatch_semaphore_wait(gFdLock, DISPATCH_TIME_FOREVER);
     NSString *path = gFdPath[@(fd)];
     dispatch_semaphore_signal(gFdLock);
-    if (path && dh_capture_sub_enabled(DH_CAP_FILE_READ)) {
+    if (path && dh_capture_operation_enabled(leaf)) {
         DHLogEntry *e = [DHLogEntry new];
         e.category  = DHCategoryFile;
-        e.algorithm = @"read";
+        e.algorithm = leaf==DH_OP_FILE_PREAD ? @"pread" : @"read";
         e.operation = [NSString stringWithFormat:@"%zd bytes", r];
         e.detail    = path;
         NSUInteger cap = (NSUInteger)r < DH_READ_DUMP_CAP ? (NSUInteger)r : DH_READ_DUMP_CAP;
@@ -136,20 +156,30 @@ static void file_log_read(int fd, const void *buf, ssize_t r) {
         e.callStack = DHCallStackFiltered();
         [[DHLogStore shared] append:e];
     }
-    dh_in_hook = 0;
+    } @finally { dh_in_hook = 0; }
 }
 
 static ssize_t (*orig_read)(int, void *, size_t);
 static ssize_t hooked_read(int fd, void *buf, size_t n) {
-    ssize_t r = orig_read(fd, buf, n);
-    file_log_read(fd, buf, r);
+    int socketFD = dh_net_shared_fd_is_socket(fd);
+    ssize_t r = orig_read(fd, buf, n); // the single real read
+    int saved = errno;
+    @try {
+        if (!dh_in_hook) {
+            if (socketFD) dh_net_observe_shared_read(fd, buf, r);
+            else file_log_read(fd, buf, r, DH_OP_FILE_READ);
+        }
+    } @catch (__unused NSException *e) {
+        dh_capture_note_skipped(socketFD ? DH_OP_NETWORK_RECEIVE : DH_OP_FILE_READ, DH_SKIP_ERROR);
+    }
+    errno = saved;
     return r;
 }
 
 static ssize_t (*orig_pread)(int, void *, size_t, off_t);
 static ssize_t hooked_pread(int fd, void *buf, size_t n, off_t off) {
     ssize_t r = orig_pread(fd, buf, n, off);
-    file_log_read(fd, buf, r);
+    file_log_read(fd, buf, r, DH_OP_FILE_PREAD);
     return r;
 }
 
@@ -162,7 +192,7 @@ static void *hooked_mmap(void *addr, size_t len, int prot, int flags, int fd, of
         dispatch_semaphore_wait(gFdLock, DISPATCH_TIME_FOREVER);
         NSString *path = gFdPath[@(fd)];
         dispatch_semaphore_signal(gFdLock);
-        if (path && dh_capture_sub_enabled(DH_CAP_FILE_MMAP)) {
+        if (path && dh_capture_operation_enabled(DH_OP_FILE_MMAP)) {
             file_log(@"mmap", path.fileSystemRepresentation,
                      [NSString stringWithFormat:@"%zu bytes @ off %lld", len, (long long)off]);
         }
@@ -174,19 +204,26 @@ static void *hooked_mmap(void *addr, size_t len, int prot, int flags, int fd, of
 // ---------- close (清理 fd 映射, 防 fd 复用误配; 清理不会递归, 无需 dh_in_hook) ----------
 static int (*orig_close)(int);
 static int hooked_close(int fd) {
+    int incoming = errno;
+    uint64_t token = dh_net_shared_close_token(fd);
     if (gFdPath) {
         dispatch_semaphore_wait(gFdLock, DISPATCH_TIME_FOREVER);
         [gFdPath removeObjectForKey:@(fd)];
         dispatch_semaphore_signal(gFdLock);
     }
-    return orig_close(fd);
+    errno = incoming;
+    int r = orig_close(fd); // the single real close
+    int saved = errno;
+    dh_net_observe_shared_close(fd, token, r);
+    errno = saved;
+    return r;
 }
 
 // ---------- unlink / rename ----------
 static int (*orig_unlink)(const char *);
 static int hooked_unlink(const char *path) {
     int r = orig_unlink(path);
-    if (!dh_in_hook && dh_is_app_file(path) && dh_capture_sub_enabled(DH_CAP_FILE_UNLINK)) {
+    if (!dh_in_hook && dh_is_app_file(path) && dh_capture_operation_enabled(DH_OP_FILE_UNLINK)) {
         dh_in_hook = 1; file_log(@"unlink", path, @"删除"); dh_in_hook = 0;
     }
     return r;
@@ -195,7 +232,7 @@ static int hooked_unlink(const char *path) {
 static int (*orig_rename)(const char *, const char *);
 static int hooked_rename(const char *from, const char *to) {
     int r = orig_rename(from, to);
-    if (!dh_in_hook && (dh_is_app_file(from) || dh_is_app_file(to)) && dh_capture_sub_enabled(DH_CAP_FILE_RENAME)) {
+    if (!dh_in_hook && (dh_is_app_file(from) || dh_is_app_file(to)) && dh_capture_operation_enabled(DH_OP_FILE_RENAME)) {
         dh_in_hook = 1;
         file_log(@"rename", to, [NSString stringWithFormat:@"%s -> %s", from ?: "?", to ?: "?"]);
         dh_in_hook = 0;
@@ -214,7 +251,7 @@ void dh_install_file_hooks(void) {
         {"unlink", hooked_unlink, (void **)&orig_unlink},
         {"rename", hooked_rename, (void **)&orig_rename},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     for (size_t k = 0; k < sizeof(r)/sizeof(r[0]); k++)
         if (r[k].replaced && *(void **)r[k].replaced == NULL) dh_health_hook_fail(DH_DIAG_FILE, r[k].name);

@@ -6,6 +6,9 @@
 // 会通过 sendActionsForControlEvents: 模拟点击对应按钮(即使该 tab 当前隐藏)。
 
 #import <UIKit/UIKit.h>
+#if IDH_AB_DIAGNOSTICS
+#import "../tests/lan_ab/IDHLanABProbe.h"
+#endif
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <CommonCrypto/CommonCryptor.h>
@@ -247,8 +250,10 @@ static NSDictionary *dh_selfcheck(void) {
     return out;
 }
 
-static NSString *gPluginLoad = @"pending";
-static void dh_ensure_plugin(void);
+static NSString *gPluginLoad = @"daemon-controlled";
+#if !IDH_AB_DIAGNOSTICS
+// No independent self-load entry.
+#endif
 static void dh_write_status(void) {
     @autoreleasepool {
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
@@ -291,11 +296,13 @@ static void dh_write_status(void) {
 
 // 进程一启动就写一次：真机常出现"URL 拉起只进后台、UI 不初始化"的情况，
 // 放到构造函数里才能保证无论前台/后台都拿到注入与端口的第一手事实。
+#if !IDH_AB_DIAGNOSTICS
 __attribute__((constructor))
 static void dh_status_boot_probe(void) {
-    dh_ensure_plugin();
+    // No constructor-side self-loading; use the installed Loader.
     dh_write_status();
 }
+#endif
 
 static void do_dlopen(void) {
     void *h1 = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY); if (h1) dlclose(h1);
@@ -1012,7 +1019,13 @@ static NSString *chk_device_info(void) {
       options:(UISceneConnectionOptions *)connectionOptions {
     UIWindowScene *ws = (UIWindowScene *)scene;
     self.window = [[UIWindow alloc] initWithWindowScene:ws];
+#if IDH_AB_DIAGNOSTICS
+    // A/B build: do not instantiate TestVC (its status timer and startup request
+    // would contaminate a passive pre-request observation).
+    self.window.rootViewController = IDHLanABMakeViewController();
+#else
     self.window.rootViewController = [TestVC new];
+#endif
     [self.window makeKeyAndVisible];
     if (connectionOptions.URLContexts.count) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
@@ -1020,12 +1033,17 @@ static NSString *chk_device_info(void) {
     }
 }
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+#if IDH_AB_DIAGNOSTICS
+    for (UIOpenURLContext *ctx in URLContexts)
+        IDHLanABOpenURL(self.window.rootViewController, ctx.URL);
+#else
     TestVC *vc = (TestVC *)self.window.rootViewController;
     if (![vc isKindOfClass:[TestVC class]]) return;
     for (UIOpenURLContext *ctx in URLContexts) {
         NSString *key = ctx.URL.host ?: [ctx.URL.path stringByReplacingOccurrencesOfString:@"/" withString:@""];
         [vc triggerByKey:key];
     }
+#endif
 }
 @end
 
@@ -1042,38 +1060,13 @@ static NSString *chk_device_info(void) {
 }
 @end
 
-static void dh_ensure_plugin(void) {
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "decrypt_helper")) {
-            gPluginLoad = @"already";
-            return;
-        }
-    }
-    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithObjects:
-        @"/var/jb/usr/lib/IOSDecryptHub/decrypt_helper.dylib",
-        @"/usr/lib/IOSDecryptHub/decrypt_helper.dylib", nil];
-    NSString *dir = [[NSBundle mainBundle] executablePath].stringByDeletingLastPathComponent;
-    for (int i = 0; i < 8 && dir.length > 1; i++) {
-        [paths addObject:[dir stringByAppendingPathComponent:@"usr/lib/IOSDecryptHub/decrypt_helper.dylib"]];
-        dir = dir.stringByDeletingLastPathComponent;
-    }
-    NSMutableString *last = [NSMutableString string];
-    for (NSString *path in paths) {
-        if (dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL)) {
-            gPluginLoad = @"ok";
-            return;
-        }
-        const char *err = dlerror();
-        [last appendFormat:@"%s | %@", err ?: "?", path];
-    }
-    gPluginLoad = last.length ? last : @"not-found";
-}
+
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
-        dh_ensure_plugin();
+#if !IDH_AB_DIAGNOSTICS
+        // Agent loading is exclusively controlled by the installed Loader + daemon scope.
+#endif
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
 }

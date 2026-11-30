@@ -469,59 +469,6 @@ static void dh_do_check(void) {
     dh_log("检查更新: 本地 %s 最新 %s", dh_local_version().UTF8String, ((NSString *)tag).UTF8String);
 }
 
-static void dh_do_set_enabled(id raw) {
-    NSMutableArray<NSString *> *bundles = [NSMutableArray array];
-    if ([raw isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)raw) {
-            if (![item isKindOfClass:[NSString class]]) continue;
-            NSString *bid = item;
-            if (bid.length == 0 || bid.length > 256) continue;
-            [bundles addObject:bid];
-            if (bundles.count >= 4096) break;
-        }
-    }
-    [bundles sortUsingSelector:@selector(compare:)];
-    NSString *dir = [g_engine_dir stringByAppendingPathComponent:@"config"];
-    NSString *path = [dir stringByAppendingPathComponent:@"enabledBundles.plist"];
-    mkdir(dir.fileSystemRepresentation, 0777);
-    NSError *serErr = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{DH_KEY_BUNDLES: bundles}
-        format:NSPropertyListXMLFormat_v1_0 options:0 error:&serErr];
-    BOOL ok = NO;
-    if (data) {
-        NSString *tmp = [path stringByAppendingString:@".new"];
-        int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-        if (fd >= 0) {
-            const uint8_t *buf = data.bytes;
-            NSUInteger left = data.length;
-            BOOL wrote = YES;
-            while (left) {
-                ssize_t n = write(fd, buf, left);
-                if (n <= 0) { wrote = NO; break; }
-                buf += (NSUInteger)n;
-                left -= (NSUInteger)n;
-            }
-            fsync(fd);
-            close(fd);
-            if (wrote && rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) {
-                ok = YES;
-            } else {
-                unlink(tmp.fileSystemRepresentation);
-            }
-        }
-    }
-    if (ok) {
-        chown(dir.fileSystemRepresentation, 501, 501);
-        chown(path.fileSystemRepresentation, 501, 501);
-        chmod(dir.fileSystemRepresentation, 0777);
-        chmod(path.fileSystemRepresentation, 0666);
-        dh_log("已写入启用名单 %lu 项", (unsigned long)bundles.count);
-        dh_record_op(DH_REQ_SET_ENABLED, nil, @"ok", nil, nil);
-    } else {
-        dh_log("写入启用名单失败: %s", path.UTF8String ?: "");
-        dh_record_op(DH_REQ_SET_ENABLED, nil, @"error", @"write failed", nil);
-    }
-}
 
 #pragma mark - 请求处理
 
@@ -537,37 +484,13 @@ static void dh_process_request(void) {
     dh_ensure_request_file();
     NSMutableDictionary *req = [(dh_read_plist(DH_REQUEST_PATH) ?: @{}) mutableCopy];
     NSString *action = req[@"action"];
-    BOOL fromLoaderPrefs = NO;
-    if (![action isKindOfClass:[NSString class]] || [action isEqualToString:DH_REQ_NONE]) {
-        // roothide: App 的 /var/mobile 写入可能落在容器视图，request 文件到不了
-        // daemon。loader prefs 是 App 与 daemon 都稳定使用的通道，这里兜底读取。
-        NSString *loaderPath = dh_jb_path(@"var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist");
-        if (!loaderPath.length) loaderPath = DH_LOADER_PREFS;
-        NSDictionary *loader = dh_read_plist(loaderPath) ?: dh_read_plist(DH_LOADER_PREFS);
-        NSDictionary *pending = loader[@"updaterRequest"];
-        if ([pending isKindOfClass:[NSDictionary class]]) {
-            req = [pending mutableCopy];
-            action = req[@"action"];
-            fromLoaderPrefs = YES;
-        }
-    }
     if (![action isKindOfClass:[NSString class]] || [action isEqualToString:DH_REQ_NONE]) {
         return;
     }
     // 先清零再执行：本次写入会再次触发 WatchPaths，但下次进来 action=none 直接返回，不会循环
     req[@"action"] = DH_REQ_NONE;
-    if (fromLoaderPrefs) {
-        NSString *loaderPath = dh_jb_path(@"var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist");
-        if (!loaderPath.length) loaderPath = DH_LOADER_PREFS;
-        NSMutableDictionary *loader = [(dh_read_plist(loaderPath) ?: @{}) mutableCopy];
-        [loader removeObjectForKey:@"updaterRequest"];
-        dh_write_plist(loader, loaderPath);
-        chown(loaderPath.fileSystemRepresentation, 501, 501);
-        chmod(loaderPath.fileSystemRepresentation, 0644);
-    } else {
-        dh_write_plist(req, DH_REQUEST_PATH);
-    }
-    dh_log("处理请求: %s%s", action.UTF8String, fromLoaderPrefs ? " (loader-prefs)" : "");
+    dh_write_plist(req, DH_REQUEST_PATH);
+    dh_log("处理请求: %s", action.UTF8String);
     if ([action isEqualToString:DH_REQ_CHECK]) {
         dh_do_check();
     } else if (DHPackageManagerRequired(action)) {
@@ -578,8 +501,7 @@ static void dh_process_request(void) {
     } else if ([action isEqualToString:DH_REQ_STOP]) {
         id bundle = req[@"bundle"];
         dh_do_stop([bundle isKindOfClass:[NSString class]] ? bundle : nil);
-    } else if ([action isEqualToString:DH_REQ_SET_ENABLED]) {
-        dh_do_set_enabled(req[DH_KEY_BUNDLES]);
+
     } else {
         dh_log("未知请求: %s，已忽略", action.UTF8String);
     }

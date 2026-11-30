@@ -17,6 +17,7 @@
 #import <Security/Security.h>
 #import <stdatomic.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "hook_keychain.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_GENERAL
@@ -103,7 +104,7 @@ static _Atomic int g_kc_internal;   // 面板/工具自己的枚举查询不记�
 
 static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     OSStatus st = orig_SecItemCopyMatching(query, result);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN) &&
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_QUERY) &&
         atomic_load_explicit(&g_kc_internal, memory_order_relaxed) == 0) {
         NSData *out = (st == errSecSuccess && result) ? kc_extract_result_data(*result) : nil;
         kc_log(@"SecItemCopyMatching", kc_summarize(query), nil, out ? [out copy] : nil, st);
@@ -115,7 +116,7 @@ static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *res
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
 static OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = orig_SecItemAdd(attributes, result);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN)) {
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_ADD)) {
         NSData *val = kc_value_data(attributes);
         kc_log(@"SecItemAdd", kc_summarize(attributes), val ? [val copy] : nil, nil, st);
     }
@@ -126,7 +127,7 @@ static OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
 static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
     OSStatus st = orig_SecItemUpdate(query, attributesToUpdate);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN)) {
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_UPDATE)) {
         NSData *val = kc_value_data(attributesToUpdate);
         NSString *summary = [NSString stringWithFormat:@"%@ ⇒ %@",
                              kc_summarize(query), kc_summarize(attributesToUpdate)];
@@ -139,7 +140,7 @@ static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attr
 static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
 static OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = orig_SecItemDelete(query);
-    if (dh_capture_sub_enabled(DH_CAP_KEYCHAIN)) {
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_DELETE)) {
         kc_log(@"SecItemDelete", kc_summarize(query), nil, nil, st);
     }
     return st;
@@ -152,7 +153,7 @@ void dh_install_keychain_hooks(void) {
         {"SecItemUpdate",       hooked_SecItemUpdate,       (void **)&orig_SecItemUpdate},
         {"SecItemDelete",       hooked_SecItemDelete,       (void **)&orig_SecItemDelete},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 同 hook_asymmetric: Security.framework 可能注入后才加载, 不做安装后自检。
 }

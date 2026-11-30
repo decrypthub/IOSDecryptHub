@@ -1,5 +1,15 @@
 # IOSDecryptHub：越狱项目、手机常驻服务与整包交付
 
+## 2026-11-28 LAN 原生最终收口（本工作树）
+
+已把能力执行实现拆为 9 个真实领域编译单元与独立 schema catalog，统一 dispatcher 只保留路由/校验/执行策略。
+JB 构建只接受 rootless / RootHide；删除本仓内非产品 dev/TrollStore/手机 MCP/完整网页与浮窗源码，独立 TrollStore 仓不变。
+保留全部 93 当前设备/进程操作及资源 HTTP 的实际来源 G/PID 围栏。结构与原始函数等价检查不冒充整包/设备验收。
+详见 [原生领域与越狱构建边界](NATIVE_DOMAIN_BOUNDARY_2026-11-28.md)。
+
+> 2026-11-28 现行主线：以[能力解耦与ADH界面对齐](ARCHITECTURE_DECOUPLING_2026-11-28.md)及 `contracts/idh-device-v1.json` 为准。设备核心是可被本机/远程多种客户端复用的能力底座，不依赖CLI、UI或MCP。MCP只由CLI对外适配；当前Manager精简但不限制未来手机UI/AI接入。下文旧“手机提供Web/MCP、Manager完整分析”的定位为历史设计，不再作为本轮实现要求。当前手机实装仍为此前1.29.3，2.0.0集成候选未部署。
+
+
 > 2026-11-16 仓库归属更新：越狱版正式主仓为 `decrypthub/IOSDecryptHub`，承接原 IOSDecryptHubJB 全部开发历史；巨魔版为 `decrypthub/IOSDecryptHubTrollStore`。下文带日期的旧仓归属、`legacy-public` 与“旧公开仓不覆盖”描述保留为迁移历史，不再代表当前开发入口。产品边界与验收要求不变，详见 [仓库整合说明](./REPOSITORY_CONSOLIDATION_2026-11-16.md)。
 
 日期：2026-10-25。状态：架构与产品交付设计，尚未实现新版守护程序 / Manager / 整包构建。

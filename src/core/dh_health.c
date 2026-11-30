@@ -17,6 +17,20 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_hook_names[256] = {0};   // 拼接没挂上的符号名
 static char g_http_reason[128] = {0};
 static char g_summary[512]     = {0};
+static char g_persist_surface[32] = {0};
+static char g_persist_stage[64] = {0};
+static unsigned g_persist_surfaces = 0;
+
+static _Atomic unsigned g_transport_snapshot = 0;
+void dh_health_transport_set(unsigned port, const char *listen) {
+    unsigned mode = listen && !strcmp(listen,"loopback") ? 1U : listen && !strcmp(listen,"any") ? 2U : 0U;
+    unsigned snapshot = port && port <= 65535 && mode ? (mode << 16) | port : 0;
+    atomic_store(&g_transport_snapshot,snapshot);
+}
+dh_transport_snapshot dh_health_transport_get(void) {
+    unsigned value=atomic_load(&g_transport_snapshot);
+    return (dh_transport_snapshot){value & 0xffffU,(value >> 16)==1?"loopback":(value >> 16)==2?"any":"not-listening"};
+}
 
 __thread int dh_in_hook = 0;   // 见 dh_health.h: hook 记录路径的递归保护标志
 
@@ -163,9 +177,21 @@ void dh_health_hook_fail(int board, const char *sym) {
 }
 
 void dh_health_persist_fail(int err) {
+    dh_health_persist_fail_at("log", "unspecified", err);
+}
+
+void dh_health_persist_fail_at(const char *surface, const char *stage, int err) {
     atomic_store(&g_persist_failed, 1);
     atomic_store(&g_persist_errno, err);
-    char m[64]; snprintf(m, sizeof(m), "日志落盘失败 errno=%d", err);
+    pthread_mutex_lock(&g_lock);
+    strlcpy(g_persist_surface, surface ? surface : "unknown", sizeof(g_persist_surface));
+    strlcpy(g_persist_stage, stage ? stage : "unknown", sizeof(g_persist_stage));
+    if (surface && !strcmp(surface, "log")) g_persist_surfaces |= 1;
+    if (surface && !strcmp(surface, "journal")) g_persist_surfaces |= 2;
+    if (surface && !strcmp(surface, "clearMarks")) g_persist_surfaces |= 4;
+    pthread_mutex_unlock(&g_lock);
+    char m[192]; snprintf(m, sizeof(m), "日志落盘失败 surface=%s stage=%s errno=%d",
+                          surface ? surface : "unknown", stage ? stage : "unknown", err);
     fprintf(stderr, "[IOSDecryptHub/ERR] %s\n", m);
     dh_diag_append(DH_DIAG_GENERAL, "ERR", m);
 }
@@ -208,8 +234,12 @@ const char *dh_health_summary(void) {
     }
     if (atomic_load(&g_persist_failed)) {
         if (g_summary[0]) strlcat(g_summary, " · ", sizeof(g_summary));
-        char tmp[64];
-        snprintf(tmp, sizeof(tmp), "落盘失败(errno=%d)", atomic_load(&g_persist_errno));
+        char tmp[224];
+        snprintf(tmp, sizeof(tmp), "落盘失败[%s%s%s](%s:%s errno=%d)",
+                 (g_persist_surfaces & 1) ? "log" : "",
+                 (g_persist_surfaces & 2) ? ((g_persist_surfaces & 1) ? ",journal" : "journal") : "",
+                 (g_persist_surfaces & 4) ? ((g_persist_surfaces & 3) ? ",clearMarks" : "clearMarks") : "",
+                 g_persist_surface, g_persist_stage, atomic_load(&g_persist_errno));
         strlcat(g_summary, tmp, sizeof(g_summary));
     }
     pthread_mutex_unlock(&g_lock);

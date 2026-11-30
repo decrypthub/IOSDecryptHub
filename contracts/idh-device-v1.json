@@ -1,0 +1,98 @@
+{
+  "protocol": "idh.device/1",
+  "endpoint": "POST /api/device",
+  "request": {
+    "protocol": "idh.device/1",
+    "requestId": "nonempty string <=128 UTF-8 bytes",
+    "operation": "existing domain operation ID or capabilities.list",
+    "arguments": "object; existing operation schema, no CLI/UI/MCP fields"
+  },
+  "success": {
+    "protocol": "idh.device/1",
+    "requestId": "exact request ID",
+    "ok": true,
+    "data": "domain result object"
+  },
+  "failure": {
+    "protocol": "idh.device/1",
+    "requestId": "request ID or null for malformed input",
+    "ok": false,
+    "error": {
+      "code": "stable domain code",
+      "message": "human readable message",
+      "details": "optional object"
+    }
+  },
+  "catalogue": {
+    "operation": "capabilities.list",
+    "arguments": {
+      "bundleId": "optional; select actual registered Agent",
+      "processGeneration": "optional exact generation"
+    },
+    "data": {
+      "operations": [
+        {
+          "name": "existing operation ID",
+          "description": "domain description",
+          "inputSchema": "JSON schema object",
+          "readOnly": "actual boolean",
+          "requiresProcess": "actual boolean"
+        }
+      ],
+      "source": "device / selected process identity, explicit unavailable state"
+    }
+  },
+  "bounds": {
+    "requestBytes": 65536,
+    "responseBytes": 4194304
+  },
+  "transport": {
+    "malformed_http": 400,
+    "valid_operation_response_http": 200,
+    "missing_route_http": 404,
+    "no_jsonrpc_mcp_fields": true
+  },
+  "contract": {
+    "contractVersion": 3,
+    "settingsSchemaVersion": 2,
+    "ipcProtocol": 3,
+    "deviceApiVersion": 1,
+    "minimumOSVersion": "15.0",
+    "productVersion": "2.0.0"
+  },
+  "cliVersion": "1.0.0",
+  "compatibility": "none; jailbreak /api/mcp and in-process MCP/page are removed, not retained as fallback; independent TrollStore remains outside this task",
+  "authority": "native contracts/idh-device-v1.json; copied byte-identically to CLI, never cross-repo runtime imports",
+  "additionalDeviceOperations": [
+    {
+      "name": "get_session_settings",
+      "purpose": "existing session-limit snapshot",
+      "readOnly": true
+    },
+    {
+      "name": "set_session_settings",
+      "purpose": "existing session-limit update with existing validation/revision semantics",
+      "readOnly": false
+    },
+    {
+      "name": "stop_app",
+      "purpose": "existing stop-App business exposed as domain operation; explicit user confirmation and optional exact processGenerations fence",
+      "readOnly": false
+    }
+  ],
+  "processControlSemantics": {
+    "agentRegistry": "health.apps is a leased Agent registry, not OS process enumeration",
+    "explicitEmptyGenerations": "Fence the observed empty Agent set, then control the exact App executable by OS identity; never reinterpret as expectedPids=[]",
+    "nonEmptyGenerations": "Exact current Agent-generation and PID ownership fencing remains required",
+    "writes": "Explicit confirmation; stale state rejects without automatic write retry"
+  },
+  "processResourceReceipt": {
+    "headers": [
+      "X-IDH-Process-Generation",
+      "X-IDH-Process-Pid"
+    ],
+    "authority": "Actual receiving Agent source, never reflection of expected request metadata",
+    "validation": "daemon and CLI validate bound bundle/generation/PID before forwarding success, error, or binary body",
+    "scope": "shared Files, Symbols, Dump process HTTP resources"
+  }
+}

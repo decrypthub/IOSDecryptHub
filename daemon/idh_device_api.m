@@ -1,0 +1,98 @@
+#import "idh_device_api.h"
+
+static NSArray *device_definitions(void) {
+    return @[
+        @{@"name":@"generate_device_profile",@"description":@"Generate six device-profile draft fields without enabling, saving or applying any setting.",@"inputSchema":@{@"type":@"object",@"additionalProperties":@NO,@"properties":@{}}},
+        @{@"name":@"get_app_settings",@"description":@"Read complete schema2 App settings, revision, active process generations, actual acknowledgements and Hook methods.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId"],@"additionalProperties":@NO,@"properties":@{@"bundleId":@{@"type":@"string"}}}},
+        @{@"name":@"set_app_settings",@"description":@"Atomically save one complete schema2 settings document using revision and the exact observed process-generation set. Does not restart Apps. No old-schema conversion.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"bundleId",@"revision",@"settings",@"processGenerations"],@"additionalProperties":@NO,
+            @"properties":@{@"bundleId":@{@"type":@"string"},@"revision":@{@"type":@"string"},@"settings":@{@"type":@"object"},
+                @"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}}}}},
+
+        @{@"name": @"list_installed_apps", @"description": @"List installed apps, current injection scope, and per-app stored event summaries.",
+          @"inputSchema": @{@"type": @"object", @"properties": @{}}},
+        @{@"name": @"read_app_events", @"description": @"Read an app's stored events. Omit after/before to read the latest slice; pass before=oldestSeq to page older events, or after=latestSeq to poll newer events.",
+          @"inputSchema": @{@"type": @"object", @"required": @[@"bundle_id"], @"properties": @{
+              @"bundle_id": @{@"type": @"string", @"description": @"App bundle identifier"},
+              @"categories": @{@"type": @"array", @"items": @{@"type": @"integer", @"minimum": @0, @"maximum": @8}},
+              @"after": @{@"type": @"integer", @"minimum": @0},
+              @"before": @{@"type": @"integer", @"minimum": @1},
+              @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @500},
+          }}},
+        @{@"name": @"clear_app_events", @"description": @"Delete all stored events on the device for one app bundle.",
+          @"inputSchema": @{@"type": @"object", @"required": @[@"bundleId"], @"properties": @{
+              @"bundleId": @{@"type": @"string"},
+          }}},
+        @{@"name": @"get_injection_scope", @"description": @"Read the enabled bundle list the loader injects into.",
+          @"inputSchema": @{@"type": @"object", @"properties": @{}}},
+
+
+        @{@"name": @"set_injection_scope", @"description": @"Add or remove bundle IDs from the injection scope (writes take effect on next app launch).",
+          @"inputSchema": @{@"type": @"object", @"properties": @{
+              @"add": @{@"type": @"array", @"items": @{@"type": @"string"}},
+              @"remove": @{@"type": @"array", @"items": @{@"type": @"string"}},
+          }}},
+        @{@"name": @"relaunch_app", @"description": @"Kill a target app by bundle ID and reopen it so scope changes apply.",
+          @"inputSchema": @{@"type": @"object", @"required": @[@"bundleId"], @"properties": @{
+              @"bundleId": @{@"type": @"string"},
+              @"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}},
+          }}},
+        @{@"name": @"get_process_identity",
+          @"description": @"Read one live process. Multiple processes of one app are selected by processGeneration.",
+          @"inputSchema": @{@"type": @"object", @"required": @[@"bundleId"], @"properties": @{
+              @"bundleId": @{@"type": @"string"},
+              @"processGeneration": @{@"type": @"string"},
+          }}},
+        @{@"name":@"stop_app",@"description":@"Explicitly stop one installed application after exact executable ownership checks. Optional processGenerations fences the observed process set; never restarts or shells out.",@"inputSchema":@{@"type":@"object",@"required":@[@"bundleId"],@"additionalProperties":@NO,@"properties":@{@"bundleId":@{@"type":@"string"},@"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}}}}},
+        @{@"name":@"get_session_settings",@"description":@"Read persisted device-session limits and revision.",@"inputSchema":@{@"type":@"object",@"additionalProperties":@NO,@"properties":@{}}},
+        @{@"name":@"set_session_settings",@"description":@"Persist device-session limits using the observed revision; never change injection or application capture settings.",@"inputSchema":@{@"type":@"object",@"required":@[@"revision",@"deviceSession"],@"additionalProperties":@NO,@"properties":@{@"revision":@{@"type":@"string"},@"deviceSession":@{@"type":@"object"}}}},
+    ];
+}
+
+NSArray<NSDictionary *> *IDHDeviceOperations(void) {
+    static NSArray *operations;static dispatch_once_t once;
+    dispatch_once(&once, ^{
+    NSMutableArray *out = [NSMutableArray new];
+    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings"]];
+    for(NSDictionary *d in device_definitions())
+        [out addObject:@{@"name":d[@"name"],@"description":d[@"description"],@"inputSchema":IDHCapabilityStrictSchema(d[@"inputSchema"]),
+            @"readOnly":[reads containsObject:d[@"name"]]?@YES:@NO,@"requiresProcess":@NO,@"origin":@"device"}];
+    operations=[out copy];
+    });
+    return operations;
+}
+NSDictionary *IDHValidateDeviceRequest(id raw) {
+    if(![raw isKindOfClass:NSDictionary.class])return IDHCapabilityError(@"invalid_request",nil);
+    NSDictionary *r=raw;
+    if(r.count!=4 || ![r[@"protocol"] isEqual:IDH_DEVICE_PROTOCOL] ||
+       ![r[@"requestId"] isKindOfClass:NSString.class] || ![r[@"requestId"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ||
+       [r[@"requestId"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>128 ||
+       ![r[@"operation"] isKindOfClass:NSString.class] || ![r[@"operation"] length] ||
+       [r[@"operation"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>64 ||
+       ![r[@"arguments"] isKindOfClass:NSDictionary.class])return IDHCapabilityError(@"invalid_request",nil);
+    NSCharacterSet *allowed=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_."];
+    if([r[@"operation"] rangeOfCharacterFromSet:allowed.invertedSet].location!=NSNotFound)return IDHCapabilityError(@"invalid_operation",nil);
+    if(![NSJSONSerialization isValidJSONObject:r])return IDHCapabilityError(@"invalid_request",nil);
+    NSData *encoded=[NSJSONSerialization dataWithJSONObject:r options:0 error:NULL];
+    if(!encoded || encoded.length>IDH_DEVICE_REQUEST_LIMIT)return IDHCapabilityError(@"too_large",@{@"limitBytes":@(IDH_DEVICE_REQUEST_LIMIT)});
+    return IDHCapabilitySuccess(r);
+}
+NSDictionary *IDHDeviceResponse(id requestId, NSDictionary *result) {
+    if(!IDHCapabilityResultIsValid(result))result=IDHCapabilityError(@"invalid_capability_result",nil);
+    NSMutableDictionary *reply=[result mutableCopy];reply[@"protocol"]=IDH_DEVICE_PROTOCOL;
+    reply[@"requestId"]=[requestId isKindOfClass:NSString.class]?requestId:NSNull.null;
+    NSData *encoded=[NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
+    if(!encoded || encoded.length>IDH_DEVICE_RESPONSE_LIMIT){
+        reply=[IDHCapabilityError(@"too_large",@{@"limitBytes":@(IDH_DEVICE_RESPONSE_LIMIT)}) mutableCopy];
+        reply[@"protocol"]=IDH_DEVICE_PROTOCOL;reply[@"requestId"]=[requestId isKindOfClass:NSString.class]?requestId:NSNull.null;
+    }
+    return reply;
+}
+NSDictionary *IDHDomainFromBusinessResult(NSDictionary *result) {
+    if(![result isKindOfClass:NSDictionary.class])return IDHCapabilityError(@"invalid_business_result",nil);
+    if([result[@"ok"] isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)result[@"ok"])==CFBooleanGetTypeID() && [result[@"ok"] boolValue])
+        return IDHCapabilitySuccess(result);
+    NSString *code=[result[@"error"] isKindOfClass:NSString.class]?result[@"error"]:@"operation_failed";
+    return IDHCapabilityError(code,result);
+}

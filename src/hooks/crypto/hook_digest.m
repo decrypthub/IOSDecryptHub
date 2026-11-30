@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -18,7 +19,15 @@
 #import "dh_dlsym_redirect.h"
 
 // =================== ctx <-> buffer 关联 ===================
-static NSMapTable *gCtxBuffers = nil;     // weak->strong 不合适 (ctx 是裸指针), 用 strong->strong with manual cleanup
+@interface DHDigestCaptureContext : NSObject
+@property (nonatomic, strong) NSMutableData *bytes;
+@property (nonatomic) unsigned long long epoch;
+@property (nonatomic) dh_cap_digest leaf;
+@end
+@implementation DHDigestCaptureContext
+@end
+
+static NSMapTable *gCtxBuffers = nil;     // ctx 是裸指针，手动维护生命周期
 static dispatch_semaphore_t gCtxLock = nil;
 
 static void digest_ctx_init(void) {
@@ -30,39 +39,45 @@ static void digest_ctx_init(void) {
     });
 }
 
-static void digest_ctx_reset(void *ctx) {
+static void digest_ctx_reset(void *ctx, dh_cap_digest leaf) {
     digest_ctx_init();
     dispatch_semaphore_wait(gCtxLock, DISPATCH_TIME_FOREVER);
-    [gCtxBuffers setObject:[NSMutableData data] forKey:(__bridge id)ctx];
+    [gCtxBuffers removeObjectForKey:(__bridge id)ctx];
+    if (dh_capture_digest_enabled(leaf)) {
+        DHDigestCaptureContext *state = [DHDigestCaptureContext new];
+        state.bytes = [NSMutableData data];
+        state.epoch = dh_capture_digest_epoch(leaf);
+        state.leaf = leaf;
+        [gCtxBuffers setObject:state forKey:(__bridge id)ctx];
+    }
     dispatch_semaphore_signal(gCtxLock);
 }
 
-static void digest_ctx_append(void *ctx, const void *data, NSUInteger len) {
+static void digest_ctx_append(void *ctx, const void *data, NSUInteger len, dh_cap_digest leaf) {
     if (!data || len == 0) return;
     digest_ctx_init();
     dispatch_semaphore_wait(gCtxLock, DISPATCH_TIME_FOREVER);
-    NSMutableData *buf = [gCtxBuffers objectForKey:(__bridge id)ctx];
-    if (!buf) {
-        buf = [NSMutableData data];
-        [gCtxBuffers setObject:buf forKey:(__bridge id)ctx];
-    }
-    [buf appendBytes:data length:len];
+    DHDigestCaptureContext *state = [gCtxBuffers objectForKey:(__bridge id)ctx];
+    if (state && state.leaf == leaf && dh_capture_digest_enabled(leaf) &&
+        state.epoch == dh_capture_digest_epoch(leaf)) [state.bytes appendBytes:data length:len];
+    else [gCtxBuffers removeObjectForKey:(__bridge id)ctx];
     dispatch_semaphore_signal(gCtxLock);
 }
 
-static NSData *digest_ctx_take(void *ctx) {
+static NSData *digest_ctx_take(void *ctx, dh_cap_digest leaf) {
     digest_ctx_init();
     dispatch_semaphore_wait(gCtxLock, DISPATCH_TIME_FOREVER);
-    NSMutableData *buf = [gCtxBuffers objectForKey:(__bridge id)ctx];
-    NSData *snap = buf ? [buf copy] : nil;
+    DHDigestCaptureContext *state = [gCtxBuffers objectForKey:(__bridge id)ctx];
+    NSData *snap = state && state.leaf == leaf && dh_capture_digest_enabled(leaf) &&
+        state.epoch == dh_capture_digest_epoch(leaf) ? [state.bytes copy] : nil;
     [gCtxBuffers removeObjectForKey:(__bridge id)ctx];
     dispatch_semaphore_signal(gCtxLock);
     return snap;
 }
 
 // =================== 通用记录函数 ===================
-static void log_digest(NSString *algo, NSData *input, const void *md, size_t mdLen) {
-    if (!dh_capture_sub_enabled(DH_CAP_DIGEST)) return;   // 捕获开关: 摘要族关闭则源头不记
+static void log_digest(dh_cap_digest leaf, NSString *algo, NSData *input, const void *md, size_t mdLen) {
+    if (!dh_capture_digest_enabled(leaf) || !input || !md) return;
     DHLogEntry *e = [DHLogEntry new];
     e.category   = DHCategoryDigest;
     e.algorithm  = algo;
@@ -75,54 +90,64 @@ static void log_digest(NSString *algo, NSData *input, const void *md, size_t mdL
 }
 
 // =================== one-shot hook ===================
-#define DEF_ONESHOT(NAME, ALG_STR, LEN)                                                   \
+#define DEF_ONESHOT(NAME, LEAF, ALG_STR, LEN)                                             \
     static unsigned char *(*orig_##NAME)(const void *, CC_LONG, unsigned char *);          \
     static unsigned char *hooked_##NAME(const void *data, CC_LONG len, unsigned char *md) {\
         unsigned char *r = orig_##NAME(data, len, md);                                     \
+        if (!dh_capture_digest_enabled(LEAF) || !r) return r;                              \
         NSData *in = [NSData dataWithBytes:data length:len];                               \
-        log_digest(@ALG_STR, in, md, LEN);                                                 \
+        log_digest(LEAF, @ALG_STR, in, r, LEN);                                             \
         return r;                                                                          \
     }
 
-DEF_ONESHOT(CC_MD2,    "MD2",     CC_MD2_DIGEST_LENGTH)
-DEF_ONESHOT(CC_MD4,    "MD4",     CC_MD4_DIGEST_LENGTH)
-DEF_ONESHOT(CC_MD5,    "MD5",     CC_MD5_DIGEST_LENGTH)
-DEF_ONESHOT(CC_SHA1,   "SHA1",    CC_SHA1_DIGEST_LENGTH)
-DEF_ONESHOT(CC_SHA224, "SHA224",  CC_SHA224_DIGEST_LENGTH)
-DEF_ONESHOT(CC_SHA256, "SHA256",  CC_SHA256_DIGEST_LENGTH)
-DEF_ONESHOT(CC_SHA384, "SHA384",  CC_SHA384_DIGEST_LENGTH)
-DEF_ONESHOT(CC_SHA512, "SHA512",  CC_SHA512_DIGEST_LENGTH)
+DEF_ONESHOT(CC_MD2, DH_DIGEST_MD2, "MD2",     CC_MD2_DIGEST_LENGTH)
+DEF_ONESHOT(CC_MD4, DH_DIGEST_MD4, "MD4",     CC_MD4_DIGEST_LENGTH)
+DEF_ONESHOT(CC_MD5, DH_DIGEST_MD5, "MD5",     CC_MD5_DIGEST_LENGTH)
+DEF_ONESHOT(CC_SHA1, DH_DIGEST_SHA1, "SHA1",    CC_SHA1_DIGEST_LENGTH)
+DEF_ONESHOT(CC_SHA224, DH_DIGEST_SHA224, "SHA224",  CC_SHA224_DIGEST_LENGTH)
+DEF_ONESHOT(CC_SHA256, DH_DIGEST_SHA256, "SHA256",  CC_SHA256_DIGEST_LENGTH)
+DEF_ONESHOT(CC_SHA384, DH_DIGEST_SHA384, "SHA384",  CC_SHA384_DIGEST_LENGTH)
+DEF_ONESHOT(CC_SHA512, DH_DIGEST_SHA512, "SHA512",  CC_SHA512_DIGEST_LENGTH)
 
 // =================== streaming hook 模板 ===================
 // CC_<X>_Init(ctx); CC_<X>_Update(ctx, data, len); CC_<X>_Final(md, ctx);
-#define DEF_STREAM(NAME, CTX_T, ALG_STR, LEN)                                                          \
+#define DEF_STREAM(NAME, LEAF, CTX_T, ALG_STR, LEN)                                                    \
     static int (*orig_##NAME##_Init)(CTX_T *);                                                          \
     static int (*orig_##NAME##_Update)(CTX_T *, const void *, CC_LONG);                                 \
     static int (*orig_##NAME##_Final)(unsigned char *, CTX_T *);                                        \
     static int hooked_##NAME##_Init(CTX_T *c) {                                                         \
         int r = orig_##NAME##_Init(c);                                                                  \
-        digest_ctx_reset(c);                                                                            \
+        digest_ctx_reset(c, LEAF);                                                                      \
         return r;                                                                                       \
     }                                                                                                   \
     static int hooked_##NAME##_Update(CTX_T *c, const void *data, CC_LONG len) {                        \
-        digest_ctx_append(c, data, len);                                                                \
+        digest_ctx_append(c, data, len, LEAF);                                                          \
         return orig_##NAME##_Update(c, data, len);                                                      \
     }                                                                                                   \
     static int hooked_##NAME##_Final(unsigned char *md, CTX_T *c) {                                     \
         int r = orig_##NAME##_Final(md, c);                                                             \
-        NSData *full = digest_ctx_take(c);                                                              \
-        log_digest(@ALG_STR " (streaming)", full, md, LEN);                                             \
+        NSData *full = digest_ctx_take(c, LEAF);                                                        \
+        if (r) log_digest(LEAF, @ALG_STR " (streaming)", full, md, LEN);                                 \
         return r;                                                                                       \
     }
 
-DEF_STREAM(CC_MD2,    CC_MD2_CTX,    "MD2",    CC_MD2_DIGEST_LENGTH)
-DEF_STREAM(CC_MD4,    CC_MD4_CTX,    "MD4",    CC_MD4_DIGEST_LENGTH)
-DEF_STREAM(CC_MD5,    CC_MD5_CTX,    "MD5",    CC_MD5_DIGEST_LENGTH)
-DEF_STREAM(CC_SHA1,   CC_SHA1_CTX,   "SHA1",   CC_SHA1_DIGEST_LENGTH)
-DEF_STREAM(CC_SHA224, CC_SHA256_CTX, "SHA224", CC_SHA224_DIGEST_LENGTH)
-DEF_STREAM(CC_SHA256, CC_SHA256_CTX, "SHA256", CC_SHA256_DIGEST_LENGTH)
-DEF_STREAM(CC_SHA384, CC_SHA512_CTX, "SHA384", CC_SHA384_DIGEST_LENGTH)
-DEF_STREAM(CC_SHA512, CC_SHA512_CTX, "SHA512", CC_SHA512_DIGEST_LENGTH)
+DEF_STREAM(CC_MD2, DH_DIGEST_MD2, CC_MD2_CTX,    "MD2",    CC_MD2_DIGEST_LENGTH)
+DEF_STREAM(CC_MD4, DH_DIGEST_MD4, CC_MD4_CTX,    "MD4",    CC_MD4_DIGEST_LENGTH)
+DEF_STREAM(CC_MD5, DH_DIGEST_MD5, CC_MD5_CTX,    "MD5",    CC_MD5_DIGEST_LENGTH)
+DEF_STREAM(CC_SHA1, DH_DIGEST_SHA1, CC_SHA1_CTX,   "SHA1",   CC_SHA1_DIGEST_LENGTH)
+DEF_STREAM(CC_SHA224, DH_DIGEST_SHA224, CC_SHA256_CTX, "SHA224", CC_SHA224_DIGEST_LENGTH)
+DEF_STREAM(CC_SHA256, DH_DIGEST_SHA256, CC_SHA256_CTX, "SHA256", CC_SHA256_DIGEST_LENGTH)
+DEF_STREAM(CC_SHA384, DH_DIGEST_SHA384, CC_SHA512_CTX, "SHA384", CC_SHA384_DIGEST_LENGTH)
+DEF_STREAM(CC_SHA512, DH_DIGEST_SHA512, CC_SHA512_CTX, "SHA512", CC_SHA512_DIGEST_LENGTH)
+
+// Report original-pointer readiness, not a claim that every image/import slot is covered.
+NSDictionary *DHDigestRuntimeBindings(void) {
+#define BINDINGS(NAME) @#NAME:(orig_##NAME ? @YES : @NO), @#NAME "_Init":(orig_##NAME##_Init ? @YES : @NO), \
+    @#NAME "_Update":(orig_##NAME##_Update ? @YES : @NO), @#NAME "_Final":(orig_##NAME##_Final ? @YES : @NO)
+    return @{ BINDINGS(CC_MD2), BINDINGS(CC_MD4), BINDINGS(CC_MD5), BINDINGS(CC_SHA1),
+              BINDINGS(CC_SHA224), BINDINGS(CC_SHA256), BINDINGS(CC_SHA384), BINDINGS(CC_SHA512) };
+#undef BINDINGS
+}
 
 // =================== 注册 ===================
 void dh_install_digest_hooks(void) {
@@ -162,7 +187,7 @@ void dh_install_digest_hooks(void) {
         {"CC_SHA512_Update",hooked_CC_SHA512_Update,  (void **)&orig_CC_SHA512_Update},
         {"CC_SHA512_Final", hooked_CC_SHA512_Final,   (void **)&orig_CC_SHA512_Final},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 安装后自检(fail-loud): 没匹配到的符号其 orig 指针仍为 NULL = 没挂上.
     // CommonCrypto 属 libSystem, 注入时必已加载, 此处检查可靠.

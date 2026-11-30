@@ -1,0 +1,1179 @@
+{
+  "originalAssertionSites": 166,
+  "classifications": {
+    "runner-failure-retained": 1,
+    "device-api-success-replaces-process-direct-stats": 1,
+    "same-rss-assertion-current-domain-field": 1,
+    "user-current-scope-inverts-old-html-success": 1,
+    "user-current-scope-inverts-old-phone-mcp-success": 1,
+    "same-domain-error-predicate-renamed": 10,
+    "retained-current-device-assertion": 148,
+    "explicit-strip-fixture-failure-replaces-implicit-launch-failure": 1,
+    "explicit-classic-fixture-failure-replaces-implicit-launch-failure": 1,
+    "no-implicit-compiler-environment-gated-current-classic-source": 1
+  },
+  "assertions": [
+    {
+      "line": 52,
+      "source": "ng \"测试运行器异常终止 (exit=$exit_code)\"",
+      "label": "测试运行器异常终止 (exit=$exit_code)",
+      "classification": "runner-failure-retained",
+      "currentLabel": "integration runner failed (exit=$status)"
+    },
+    {
+      "line": 93,
+      "source": "eq \"$(curl -s -o /dev/null -w '%{http_code}' \"$U/api/stats\")\"              \"200\" \"/api/stats 直连 → 200\"",
+      "label": "/api/stats 直连 → 200",
+      "classification": "device-api-success-replaces-process-direct-stats",
+      "currentLabel": "显式身份的设备 API 调用成功"
+    },
+    {
+      "line": 94,
+      "source": "eq \"$(curl -s \"$U/api/stats\" | jq -r '.pipeline.rss>0')\"                   \"true\" \"/api/stats 暴露 pipeline.rss\"",
+      "label": "/api/stats 暴露 pipeline.rss",
+      "classification": "same-rss-assertion-current-domain-field",
+      "currentLabel": "get_stats 暴露 pipeline.rss"
+    },
+    {
+      "line": 95,
+      "source": "eq \"$(curl -s -o /dev/null -w '%{http_code}' \"$U/\")\"                       \"200\" \"HTML 外壳 → 200\"",
+      "label": "HTML 外壳 → 200",
+      "classification": "user-current-scope-inverts-old-html-success",
+      "currentLabel": "设备不再托管完整手机 HTML"
+    },
+    {
+      "line": 96,
+      "source": "eq \"$(curl -s -o /dev/null -w '%{http_code}' -X POST \"$U/api/mcp\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}')\" \"200\" \"MCP 直连 → 200\"",
+      "label": "MCP 直连 → 200",
+      "classification": "user-current-scope-inverts-old-phone-mcp-success",
+      "currentLabel": "手机 MCP 端点已移除"
+    },
+    {
+      "line": 100,
+      "source": "eq \"$(jq -r '[.result.tools[].name] as $names |",
+      "label": "",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": ""
+    },
+    {
+      "line": 108,
+      "source": "eq \"$(jq -r '(.result.structuredContent.guidance.whenNoCryptoEvents | type) == \"array\" and (.result.structuredContent.guidance.whenNoCryptoEvents | length) >= 4' \"$RESULT_DIR/capabilities.json\")\" \\",
+      "label": ")",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": ")"
+    },
+    {
+      "line": 111,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].mnemonic' \"$RESULT_DIR/dh_disasm_stp.json\")\" \"stp\" \"disassemble fd7bbfa9 → stp\"",
+      "label": "disassemble fd7bbfa9 → stp",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "disassemble fd7bbfa9 → stp"
+    },
+    {
+      "line": 112,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].operands[0].type' \"$RESULT_DIR/dh_disasm_stp.json\")\" \"register\" \"结构化 operand 标记寄存器\"",
+      "label": "结构化 operand 标记寄存器",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "结构化 operand 标记寄存器"
+    },
+    {
+      "line": 113,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].operands[2].type' \"$RESULT_DIR/dh_disasm_stp.json\")\" \"memory\" \"结构化 operand 标记内存引用\"",
+      "label": "结构化 operand 标记内存引用",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "结构化 operand 标记内存引用"
+    },
+    {
+      "line": 114,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].operands[2].base' \"$RESULT_DIR/dh_disasm_stp.json\")\" \"sp\" \"内存 operand 返回基址寄存器\"",
+      "label": "内存 operand 返回基址寄存器",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "内存 operand 返回基址寄存器"
+    },
+    {
+      "line": 117,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].mnemonic' \"$RESULT_DIR/dh_disasm_ret.json\")\" \"ret\" \"disassemble 带空格 hex → ret (DHDataFromHex 容错)\"",
+      "label": "disassemble 带空格 hex → ret (DHDataFromHex 容错)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "disassemble 带空格 hex → ret (DHDataFromHex 容错)"
+    },
+    {
+      "line": 118,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].groups|index(\"return\")!=null' \"$RESULT_DIR/dh_disasm_ret.json\")\" \"true\" \"结构化分组识别 return\"",
+      "label": "结构化分组识别 return",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "结构化分组识别 return"
+    },
+    {
+      "line": 122,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[1].constant_build.value' \"$RESULT_DIR/dh_disasm_const.json\")\" \"0x0000000056781234\" \"MOVZ/MOVK 拼接 64 位常量\"",
+      "label": "MOVZ/MOVK 拼接 64 位常量",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "MOVZ/MOVK 拼接 64 位常量"
+    },
+    {
+      "line": 123,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[1].constant_build.complete' \"$RESULT_DIR/dh_disasm_const.json\")\" \"true\" \"MOVZ 起始的常量链标记完整\"",
+      "label": "MOVZ 起始的常量链标记完整",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "MOVZ 起始的常量链标记完整"
+    },
+    {
+      "line": 124,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[1].constant_build.instruction_count' \"$RESULT_DIR/dh_disasm_const.json\")\" \"2\" \"常量结果保留指令链长度\"",
+      "label": "常量结果保留指令链长度",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "常量结果保留指令链长度"
+    },
+    {
+      "line": 129,
+      "source": "eq \"$(jq -r '.result.structuredContent.symbol' <<<\"$MAIN_INFO\")\" \"main\" \"resolve_symbol 首选 symbol 参数\"",
+      "label": "resolve_symbol 首选 symbol 参数",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "resolve_symbol 首选 symbol 参数"
+    },
+    {
+      "line": 132,
+      "source": "eq \"$(jq -r '.result.structuredContent.resolved_start' \"$RESULT_DIR/dh_disasm_func.json\")\" \"$MAIN_ADDR\" \"函数中间地址自动归一到 main 入口\"",
+      "label": "函数中间地址自动归一到 main 入口",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "函数中间地址自动归一到 main 入口"
+    },
+    {
+      "line": 133,
+      "source": "eq \"$(jq -r '.result.structuredContent.requested_offset' \"$RESULT_DIR/dh_disasm_func.json\")\" \"4\" \"返回调用点相对函数入口偏移\"",
+      "label": "返回调用点相对函数入口偏移",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "返回调用点相对函数入口偏移"
+    },
+    {
+      "line": 134,
+      "source": "eq \"$(jq -r '.result.structuredContent.boundary_source' \"$RESULT_DIR/dh_disasm_func.json\")\" \"lc_function_starts\" \"函数边界来自 LC_FUNCTION_STARTS\"",
+      "label": "函数边界来自 LC_FUNCTION_STARTS",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "函数边界来自 LC_FUNCTION_STARTS"
+    },
+    {
+      "line": 135,
+      "source": "eq \"$(jq -r '.result.structuredContent.instructions[0].address' \"$RESULT_DIR/dh_disasm_func.json\")\" \"$MAIN_ADDR\" \"反汇编从真实函数入口开始\"",
+      "label": "反汇编从真实函数入口开始",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "反汇编从真实函数入口开始"
+    },
+    {
+      "line": 139,
+      "source": "ge \"$(jq '.result.structuredContent.total' \"$RESULT_DIR/dh_images.json\")\" 1 \"完整镜像地图可找到注入 dylib\"",
+      "label": "完整镜像地图可找到注入 dylib",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "完整镜像地图可找到注入 dylib"
+    },
+    {
+      "line": 140,
+      "source": "eq \"$(jq -r '.result.structuredContent.images[0].scope!=\"system\"' \"$RESULT_DIR/dh_images.json\")\" \"true\" \"注入 dylib 不误标为 system\"",
+      "label": "注入 dylib 不误标为 system",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "注入 dylib 不误标为 system"
+    },
+    {
+      "line": 141,
+      "source": "eq \"$(jq -r '.result.structuredContent.images[0].load_address|test(\"^0x\")' \"$RESULT_DIR/dh_images.json\")\" \"true\" \"镜像带 load_address\"",
+      "label": "镜像带 load_address",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "镜像带 load_address"
+    },
+    {
+      "line": 142,
+      "source": "eq \"$(jq -r '.result.structuredContent.images[0].text_size>0' \"$RESULT_DIR/dh_images.json\")\" \"true\" \"镜像带可执行范围\"",
+      "label": "镜像带可执行范围",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "镜像带可执行范围"
+    },
+    {
+      "line": 143,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"tools/call\",\"params\":{\"name\":\"list_loaded_images\",\"arguments\":{\"offset\":-1}}}' | jq -r '.result.isError')\" \"true\" \"镜像分页拒绝负 offset\"",
+      "label": "镜像分页拒绝负 offset",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "镜像分页拒绝负 offset"
+    },
+    {
+      "line": 147,
+      "source": "eq \"$(jq -r '.result.structuredContent.byCategory | has(\"net\")' \"$RESULT_DIR/dh_stats.json\")\" \"true\" \"get_stats.byCategory 含 net (分类表)\"",
+      "label": "get_stats.byCategory 含 net (分类表)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_stats.byCategory 含 net (分类表)"
+    },
+    {
+      "line": 148,
+      "source": "eq \"$(jq -r '.result.structuredContent.byCategory | has(\"keychain\")' \"$RESULT_DIR/dh_stats.json\")\" \"true\" \"get_stats.byCategory 含 keychain\"",
+      "label": "get_stats.byCategory 含 keychain",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_stats.byCategory 含 keychain"
+    },
+    {
+      "line": 149,
+      "source": "eq \"$(jq -r '.result.structuredContent.pipeline.pending|type' \"$RESULT_DIR/dh_stats.json\")\" \"number\" \"get_stats.pipeline 暴露 pending\"",
+      "label": "get_stats.pipeline 暴露 pending",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_stats.pipeline 暴露 pending"
+    },
+    {
+      "line": 150,
+      "source": "eq \"$(jq -r '.result.structuredContent.pipeline.dropped|type' \"$RESULT_DIR/dh_stats.json\")\" \"number\" \"get_stats.pipeline 暴露 dropped\"",
+      "label": "get_stats.pipeline 暴露 dropped",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_stats.pipeline 暴露 dropped"
+    },
+    {
+      "line": 151,
+      "source": "eq \"$(jq -r '.result.structuredContent.pipeline.rss>0' \"$RESULT_DIR/dh_stats.json\")\" \"true\" \"get_stats.pipeline 暴露 rss\"",
+      "label": "get_stats.pipeline 暴露 rss",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_stats.pipeline 暴露 rss"
+    },
+    {
+      "line": 153,
+      "source": "ge \"$(jq '.result.structuredContent.matched' \"$RESULT_DIR/dh_dig.json\")\" 1 \"query_events digest SHA256 ≥1\"",
+      "label": "query_events digest SHA256 ≥1",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "query_events digest SHA256 ≥1"
+    },
+    {
+      "line": 157,
+      "source": "eq \"$([ -n \"$OH\" ] && echo yes)\" \"yes\" \"get_event 返回 outputHex\"",
+      "label": "get_event 返回 outputHex",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_event 返回 outputHex"
+    },
+    {
+      "line": 160,
+      "source": "eq \"$(jq -r '.result.structuredContent.format' \"$RESULT_DIR/dh_export.json\")\" \"iosdecrypthub.events.v1\" \"export_events 返回稳定格式标识\"",
+      "label": "export_events 返回稳定格式标识",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "export_events 返回稳定格式标识"
+    },
+    {
+      "line": 161,
+      "source": "eq \"$(jq -r '.result.structuredContent.order' \"$RESULT_DIR/dh_export.json\")\" \"seq_ascending\" \"事件导出按 seq 升序\"",
+      "label": "事件导出按 seq 升序",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "事件导出按 seq 升序"
+    },
+    {
+      "line": 162,
+      "source": "eq \"$(jq -r '.result.structuredContent.events|length' \"$RESULT_DIR/dh_export.json\")\" \"1\" \"事件导出遵守分页 limit\"",
+      "label": "事件导出遵守分页 limit",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "事件导出遵守分页 limit"
+    },
+    {
+      "line": 163,
+      "source": "eq \"$(jq -r '.result.structuredContent.events[0] | (.inputHex|length)<=16 and (has(\"inputDump\")|not)' \"$RESULT_DIR/dh_export.json\")\" \"true\" \"批量导出限制 blob 且默认不重复 hexdump\"",
+      "label": "批量导出限制 blob 且默认不重复 hexdump",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "批量导出限制 blob 且默认不重复 hexdump"
+    },
+    {
+      "line": 164,
+      "source": "eq \"$(jq -r '.result.structuredContent.events[0] | if .input>8 then .inputTruncated==true else (has(\"inputTruncated\")|not) end' \"$RESULT_DIR/dh_export.json\")\" \"true\" \"blob 截断标记与原始长度一致\"",
+      "label": "blob 截断标记与原始长度一致",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "blob 截断标记与原始长度一致"
+    },
+    {
+      "line": 165,
+      "source": "eq \"$(jq -r '.result.structuredContent.events[0].callStackFrames|length>0' \"$RESULT_DIR/dh_export.json\")\" \"true\" \"批量导出包含结构化调用栈(>=1 帧)\"",
+      "label": "批量导出包含结构化调用栈(>=1 帧)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "批量导出包含结构化调用栈(>=1 帧)"
+    },
+    {
+      "line": 170,
+      "source": "eq \"$(jq -r '.result.structuredContent.cursor.has_more' \"$RESULT_DIR/dh_export_page1.json\")\" \"true\" \"多事件导出返回下一页游标\"",
+      "label": "多事件导出返回下一页游标",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "多事件导出返回下一页游标"
+    },
+    {
+      "line": 172,
+      "source": "eq \"$(jq --argjson prev \"${EXPORT_NEXT:-0}\" '.result.structuredContent.events[0].seq>$prev' \"$RESULT_DIR/dh_export_page2.json\")\" \"true\" \"下一页从 after_seq 之后继续\"",
+      "label": "下一页从 after_seq 之后继续",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "下一页从 after_seq 之后继续"
+    },
+    {
+      "line": 173,
+      "source": "eq \"$(jq -r '.result.structuredContent.cursor.snapshot_until_seq' \"$RESULT_DIR/dh_export_page2.json\")\" \"$EXPORT_UNTIL\" \"分页复用同一快照上界\"",
+      "label": "分页复用同一快照上界",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "分页复用同一快照上界"
+    },
+    {
+      "line": 176,
+      "source": "ge \"$(jq '.result.structuredContent.matched' \"$RESULT_DIR/dh_rev.json\")\" 1 \"output_hex 反查命中\"",
+      "label": "output_hex 反查命中",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "output_hex 反查命中"
+    },
+    {
+      "line": 177,
+      "source": "eq \"$(jq --arg s \"$DSEQ\" 'any(.result.structuredContent.events[]; (.seq|tostring)==$s)' \"$RESULT_DIR/dh_rev.json\")\" \"true\" \"反查结果含原 seq\"",
+      "label": "反查结果含原 seq",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "反查结果含原 seq"
+    },
+    {
+      "line": 184,
+      "source": "eq \"$(jq -r '.result.structuredContent.match.validatorOutputFound' \"$RESULT_DIR/dh_cor.json\")\" \"true\" \"correlate match=true\"",
+      "label": "correlate match=true",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "correlate match=true"
+    },
+    {
+      "line": 185,
+      "source": "eq \"$(jq -r '.result.structuredContent.match.matchedAlgorithm' \"$RESULT_DIR/dh_cor.json\")\" \"SHA256\" \"命中算法=SHA256\"",
+      "label": "命中算法=SHA256",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "命中算法=SHA256"
+    },
+    {
+      "line": 186,
+      "source": "eq \"$(jq -r '.result.structuredContent.match.matchedHeader' \"$RESULT_DIR/dh_cor.json\")\" \"X-Validator\" \"命中头=X-Validator\"",
+      "label": "命中头=X-Validator",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "命中头=X-Validator"
+    },
+    {
+      "line": 188,
+      "source": "ng \"无 net 事件, correlate 无法测 (网络探针可能未落库)\"",
+      "label": "无 net 事件, correlate 无法测 (网络探针可能未落库)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "无 net 事件, correlate 无法测 (网络探针可能未落库)"
+    },
+    {
+      "line": 193,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select(.algorithm==\"SOCKET\" and ((.preview // \"\") | contains(\"GET /api/stats\")))] | length > 0' \"$RESULT_DIR/dh_socket.json\")\" \"true\" \"raw socket send 被通用层记录\"",
+      "label": "raw socket send 被通用层记录",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "raw socket send 被通用层记录"
+    },
+    {
+      "line": 194,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select(.algorithm==\"SOCKET\" and .operation==\"send\" and ((.preview // \"\") | contains(\"GET /api/stats\")))] | length > 0' \"$RESULT_DIR/dh_socket.json\")\" \"true\" \"raw socket 请求行进入 input 预览\"",
+      "label": "raw socket 请求行进入 input 预览",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "raw socket 请求行进入 input 预览"
+    },
+    {
+      "line": 198,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select(.algorithm==\"WS\" and .operation==\"send\")] | length > 0' \"$RESULT_DIR/dh_ws.json\")\" \"true\" \"WebSocket send 帧被记录\"",
+      "label": "WebSocket send 帧被记录",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebSocket send 帧被记录"
+    },
+    {
+      "line": 199,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select(.algorithm==\"WS\" and .operation==\"recv\")] | length > 0' \"$RESULT_DIR/dh_ws.json\")\" \"true\" \"WebSocket recv 帧被记录\"",
+      "label": "WebSocket recv 帧被记录",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebSocket recv 帧被记录"
+    },
+    {
+      "line": 203,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select(.algorithm==\"NW\" and .operation==\"send\")] | length > 0' \"$RESULT_DIR/dh_nw.json\")\" \"true\" \"nw_connection_send 明文被记录\"",
+      "label": "nw_connection_send 明文被记录",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "nw_connection_send 明文被记录"
+    },
+    {
+      "line": 204,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select(.algorithm==\"NW\" and .operation==\"recv\" and ((.preview // \"\") | contains(\"HTTP/\")))] | length > 0' \"$RESULT_DIR/dh_nw.json\")\" \"true\" \"nw_connection_receive 明文被记录\"",
+      "label": "nw_connection_receive 明文被记录",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "nw_connection_receive 明文被记录"
+    },
+    {
+      "line": 209,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_xref.json\")\" 1 \"find_xrefs printf ≥1 调用点\"",
+      "label": "find_xrefs printf ≥1 调用点",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "find_xrefs printf ≥1 调用点"
+    },
+    {
+      "line": 210,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].kind' \"$RESULT_DIR/dh_xref.json\")\" \"call_import_stub\" \"printf 归类 call_import_stub\"",
+      "label": "printf 归类 call_import_stub",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "printf 归类 call_import_stub"
+    },
+    {
+      "line": 211,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].resolved_name' \"$RESULT_DIR/dh_xref.json\")\" \"printf\" \"stub 还原出 printf\"",
+      "label": "stub 还原出 printf",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "stub 还原出 printf"
+    },
+    {
+      "line": 212,
+      "source": "eq \"$(jq -r '.result.structuredContent.scan.scan_offset' \"$RESULT_DIR/dh_xref.json\")\" \"0\" \"xref 返回扫描 offset\"",
+      "label": "xref 返回扫描 offset",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "xref 返回扫描 offset"
+    },
+    {
+      "line": 213,
+      "source": "eq \"$(jq -r '.result.structuredContent.scan.bytes_read>0' \"$RESULT_DIR/dh_xref.json\")\" \"true\" \"xref 返回实际读取字节数\"",
+      "label": "xref 返回实际读取字节数",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "xref 返回实际读取字节数"
+    },
+    {
+      "line": 214,
+      "source": "eq \"$(jq -r '.result.structuredContent.scan.unreadable_pages' \"$RESULT_DIR/dh_xref.json\")\" \"0\" \"测试镜像无不可读页\"",
+      "label": "测试镜像无不可读页",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "测试镜像无不可读页"
+    },
+    {
+      "line": 216,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func|test(\"^main\\\\+0x\")' \"$RESULT_DIR/dh_xref.json\")\" \"true\" \"printf 调用点归属到 main+off\"",
+      "label": "printf 调用点归属到 main+off",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "printf 调用点归属到 main+off"
+    },
+    {
+      "line": 217,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func_start|test(\"^0x\")' \"$RESULT_DIR/dh_xref.json\")\" \"true\" \"带 from_func_start\"",
+      "label": "带 from_func_start",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "带 from_func_start"
+    },
+    {
+      "line": 218,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func_vmaddr|test(\"^0x\")' \"$RESULT_DIR/dh_xref.json\")\" \"true\" \"带 from_func_vmaddr(稳定 ID)\"",
+      "label": "带 from_func_vmaddr(稳定 ID)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "带 from_func_vmaddr(稳定 ID)"
+    },
+    {
+      "line": 221,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_xref2.json\")\" 1 \"find_xrefs objc_msgSend ≥1 调用点\"",
+      "label": "find_xrefs objc_msgSend ≥1 调用点",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "find_xrefs objc_msgSend ≥1 调用点"
+    },
+    {
+      "line": 222,
+      "source": "eq \"$(jq -r 'any(.result.structuredContent.results[]; .kind==\"call_objc_stub\")' \"$RESULT_DIR/dh_xref2.json\")\" \"true\" \"含 call_objc_stub\"",
+      "label": "含 call_objc_stub",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "含 call_objc_stub"
+    },
+    {
+      "line": 224,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"find_xrefs\",\"arguments\":{}}}' | jq -r '.result.isError')\" \"true\" \"无 symbol/address → isError\"",
+      "label": "无 symbol/address → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无 symbol/address → domain error"
+    },
+    {
+      "line": 227,
+      "source": "eq \"$(jq -r '.result.structuredContent.scan.scan_size' \"$RESULT_DIR/dh_xref_page.json\")\" \"64\" \"scan_size 控制单页字节数\"",
+      "label": "scan_size 控制单页字节数",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "scan_size 控制单页字节数"
+    },
+    {
+      "line": 228,
+      "source": "eq \"$(jq -r '.result.structuredContent.scan.has_more' \"$RESULT_DIR/dh_xref_page.json\")\" \"true\" \"小窗口提示 has_more\"",
+      "label": "小窗口提示 has_more",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "小窗口提示 has_more"
+    },
+    {
+      "line": 229,
+      "source": "eq \"$(jq -r '.result.structuredContent.scan.next_scan_offset' \"$RESULT_DIR/dh_xref_page.json\")\" \"64\" \"返回下一页 scan_offset\"",
+      "label": "返回下一页 scan_offset",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "返回下一页 scan_offset"
+    },
+    {
+      "line": 230,
+      "source": "eq \"$(jq -r '.result.structuredContent.truncated' \"$RESULT_DIR/dh_xref_page.json\")\" \"true\" \"未覆盖完整 __text 时 truncated=true\"",
+      "label": "未覆盖完整 __text 时 truncated=true",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "未覆盖完整 __text 时 truncated=true"
+    },
+    {
+      "line": 231,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"find_xrefs\",\"arguments\":{\"symbol\":\"printf\",\"scan_offset\":999999999}}}' | jq -r '.result.isError')\" \"true\" \"越界 scan_offset → isError\"",
+      "label": "越界 scan_offset → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "越界 scan_offset → domain error"
+    },
+    {
+      "line": 236,
+      "source": "eq \"$(jq -r '.result.structuredContent.found' \"$RESULT_DIR/dh_imp.json\")\" \"true\" \"resolve NSObject -description found\"",
+      "label": "resolve NSObject -description found",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "resolve NSObject -description found"
+    },
+    {
+      "line": 237,
+      "source": "eq \"$(jq -r '.result.structuredContent.imp|test(\"^0x\")' \"$RESULT_DIR/dh_imp.json\")\" \"true\" \"返回 imp 地址\"",
+      "label": "返回 imp 地址",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "返回 imp 地址"
+    },
+    {
+      "line": 238,
+      "source": "eq \"$(jq -r '.result.structuredContent.current_imp==.result.structuredContent.imp' \"$RESULT_DIR/dh_imp.json\")\" \"true\" \"兼容 imp 与 current_imp 一致\"",
+      "label": "兼容 imp 与 current_imp 一致",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "兼容 imp 与 current_imp 一致"
+    },
+    {
+      "line": 239,
+      "source": "eq \"$(jq -r '.result.structuredContent.imp_semantics' \"$RESULT_DIR/dh_imp.json\")\" \"current_runtime_implementation\" \"IMP 语义明确为当前实现\"",
+      "label": "IMP 语义明确为当前实现",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "IMP 语义明确为当前实现"
+    },
+    {
+      "line": 240,
+      "source": "eq \"$(jq -r '.result.structuredContent.original_imp_known' \"$RESULT_DIR/dh_imp.json\")\" \"false\" \"不宣称恢复第三方 swizzle 前 IMP\"",
+      "label": "不宣称恢复第三方 swizzle 前 IMP",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "不宣称恢复第三方 swizzle 前 IMP"
+    },
+    {
+      "line": 241,
+      "source": "eq \"$(jq -r '.result.structuredContent.symbol|test(\"description\")' \"$RESULT_DIR/dh_imp.json\")\" \"true\" \"dladdr 符号含 description\"",
+      "label": "dladdr 符号含 description",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "dladdr 符号含 description"
+    },
+    {
+      "line": 245,
+      "source": "eq \"$(jq -r '(.result.structuredContent.symbol // \"\")|test(\"description\")' \"$RESULT_DIR/dh_symbolicate.json\")\" \"true\" \"imp→symbolicate 交叉一致\"",
+      "label": "imp→symbolicate 交叉一致",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "imp→symbolicate 交叉一致"
+    },
+    {
+      "line": 247,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"objc_resolve_imp\",\"arguments\":{\"class\":\"NSString\",\"selector\":\"string\",\"method_type\":\"class\"}}}' | jq -r '.result.structuredContent.method_type')\" \"class\" \"类方法 method_type=class\"",
+      "label": "类方法 method_type=class",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "类方法 method_type=class"
+    },
+    {
+      "line": 249,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"objc_resolve_imp\",\"arguments\":{\"class\":\"NSMutableString\",\"selector\":\"length\"}}}' | jq -r '.result.structuredContent.resolving_class')\" \"NSString\" \"继承方法归属父类 NSString\"",
+      "label": "继承方法归属父类 NSString",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "继承方法归属父类 NSString"
+    },
+    {
+      "line": 251,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"objc_resolve_imp\",\"arguments\":{\"class\":\"NSObject\",\"selector\":\"dhNoSuchSelXYZ:\"}}}' | jq -r '.result.structuredContent.found')\" \"false\" \"未知 selector → found:false\"",
+      "label": "未知 selector → found:false",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "未知 selector → found:false"
+    },
+    {
+      "line": 253,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"objc_resolve_imp\",\"arguments\":{\"object\":\"0x1\",\"selector\":\"length\"}}}' | jq -r '.result.isError')\" \"true\" \"坏 object 地址 → isError(不崩)\"",
+      "label": "坏 object 地址 → isError(不崩)",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "坏 object 地址 → domain error(不崩)"
+    },
+    {
+      "line": 255,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"objc_resolve_imp\",\"arguments\":{\"class\":\"NSObject\"}}}' | jq -r '.result.isError')\" \"true\" \"无 selector → isError\"",
+      "label": "无 selector → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无 selector → domain error"
+    },
+    {
+      "line": 256,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\",\"params\":{\"name\":\"objc_resolve_imp\",\"arguments\":{\"selector\":\"length\"}}}' | jq -r '.result.isError')\" \"true\" \"无 class/object → isError\"",
+      "label": "无 class/object → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无 class/object → domain error"
+    },
+    {
+      "line": 260,
+      "source": "ge \"$(jq '.result.structuredContent.total' \"$RESULT_DIR/dh_methods.json\")\" 1 \"NSObject 声明 description\"",
+      "label": "NSObject 声明 description",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "NSObject 声明 description"
+    },
+    {
+      "line": 261,
+      "source": "eq \"$(jq -r '.result.structuredContent.methods[0].selector' \"$RESULT_DIR/dh_methods.json\")\" \"description\" \"方法实体返回 selector\"",
+      "label": "方法实体返回 selector",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "方法实体返回 selector"
+    },
+    {
+      "line": 262,
+      "source": "eq \"$(jq -r '.result.structuredContent.methods[0].current_imp|test(\"^0x\")' \"$RESULT_DIR/dh_methods.json\")\" \"true\" \"方法实体返回 current_imp\"",
+      "label": "方法实体返回 current_imp",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "方法实体返回 current_imp"
+    },
+    {
+      "line": 263,
+      "source": "eq \"$(jq -r '.result.structuredContent.methods[0].declared' \"$RESULT_DIR/dh_methods.json\")\" \"true\" \"明确只列自身声明方法\"",
+      "label": "明确只列自身声明方法",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "明确只列自身声明方法"
+    },
+    {
+      "line": 264,
+      "source": "eq \"$(jq -r '.result.structuredContent.methods[0]|has(\"class_image\") and has(\"imp_image\")' \"$RESULT_DIR/dh_methods.json\")\" \"true\" \"同时返回 class/IMP 镜像\"",
+      "label": "同时返回 class/IMP 镜像",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "同时返回 class/IMP 镜像"
+    },
+    {
+      "line": 265,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"find_objc_methods\",\"arguments\":{\"class\":\"NSObject\",\"offset\":1,\"limit\":1}}}' | jq '.result.structuredContent.shown')\" \"1\" \"ObjC 方法查询支持分页\"",
+      "label": "ObjC 方法查询支持分页",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "ObjC 方法查询支持分页"
+    },
+    {
+      "line": 266,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"find_objc_methods\",\"arguments\":{}}}' | jq -r '.result.isError')\" \"true\" \"ObjC 方法查询拒绝无过滤全扫\"",
+      "label": "ObjC 方法查询拒绝无过滤全扫",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "ObjC 方法查询拒绝无过滤全扫"
+    },
+    {
+      "line": 267,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"find_objc_methods\",\"arguments\":{\"class\":\"MCPServer\",\"selector\":\"handleMessage:\",\"match\":\"exact\",\"method_type\":\"class\"}}}' | jq -r '.result.structuredContent.methods[0].imp_image|test(\"decrypt_helper\\\\.mac\\\\.dylib\")')\" \"true\" \"隐藏策略下仍恢复 DecryptHub IMP 真实镜像名\"",
+      "label": "隐藏策略下仍恢复 DecryptHub IMP 真实镜像名",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "隐藏策略下仍恢复 DecryptHub IMP 真实镜像名"
+    },
+    {
+      "line": 272,
+      "source": "eq \"$(otool -l \"$RESULT_DIR/dh_er_stripped\" 2>/dev/null | grep -c FUNCTION_STARTS)\" \"1\" \"strip 后 LC_FUNCTION_STARTS 保留\"",
+      "label": "strip 后 LC_FUNCTION_STARTS 保留",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 后 LC_FUNCTION_STARTS 保留"
+    },
+    {
+      "line": 276,
+      "source": "ng \"strip 宿主 HTTP 服务未就绪\"",
+      "label": "strip 宿主 HTTP 服务未就绪",
+      "classification": "explicit-strip-fixture-failure-replaces-implicit-launch-failure",
+      "currentLabel": "strip actual fixture identity/source not ready"
+    },
+    {
+      "line": 281,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_xref3.json\")\" 1 \"strip 目标 printf ≥1 调用点\"",
+      "label": "strip 目标 printf ≥1 调用点",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 目标 printf ≥1 调用点"
+    },
+    {
+      "line": 282,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func|test(\"^sub_[0-9a-f]+\\\\+0x\")' \"$RESULT_DIR/dh_xref3.json\")\" \"true\" \"strip 后归属到 sub_xxx+off\"",
+      "label": "strip 后归属到 sub_xxx+off",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 后归属到 sub_xxx+off"
+    },
+    {
+      "line": 283,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].resolved_name' \"$RESULT_DIR/dh_xref3.json\")\" \"printf\" \"strip 后 import 仍还原 printf\"",
+      "label": "strip 后 import 仍还原 printf",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 后 import 仍还原 printf"
+    },
+    {
+      "line": 288,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_fref_s.json\")\" 1 \"strip: 内部 callees ≥1\"",
+      "label": "strip: 内部 callees ≥1",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip: 内部 callees ≥1"
+    },
+    {
+      "line": 289,
+      "source": "eq \"$(jq -r '[.result.structuredContent.results[].to_func]|all(test(\"^sub_\"))' \"$RESULT_DIR/dh_fref_s.json\")\" \"true\" \"strip 下 callees 归属到 sub_xxx\"",
+      "label": "strip 下 callees 归属到 sub_xxx",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 下 callees 归属到 sub_xxx"
+    },
+    {
+      "line": 290,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].to_func_vmaddr|test(\"^0x\")' \"$RESULT_DIR/dh_fref_s.json\")\" \"true\" \"strip 下带 to_func_vmaddr(稳定 ID)\"",
+      "label": "strip 下带 to_func_vmaddr(稳定 ID)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 下带 to_func_vmaddr(稳定 ID)"
+    },
+    {
+      "line": 294,
+      "source": "ge \"$(jq '.result.structuredContent.total' \"$RESULT_DIR/dh_lf_s.json\")\" 5 \"strip: list_functions total ≥5\"",
+      "label": "strip: list_functions total ≥5",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip: list_functions total ≥5"
+    },
+    {
+      "line": 295,
+      "source": "eq \"$(jq -r '[.result.structuredContent.functions[]|select(.has_symbol==false)]|length>0' \"$RESULT_DIR/dh_lf_s.json\")\" \"true\" \"strip 下含 sub_xxx(has_symbol=false)\"",
+      "label": "strip 下含 sub_xxx(has_symbol=false)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 下含 sub_xxx(has_symbol=false)"
+    },
+    {
+      "line": 299,
+      "source": "eq \"$(jq -r '.result.structuredContent.symbol_source' \"$RESULT_DIR/dh_sym_s.json\")\" \"lc_function_starts\" \"strip 地址拒绝最近导出伪符号\"",
+      "label": "strip 地址拒绝最近导出伪符号",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip 地址拒绝最近导出伪符号"
+    },
+    {
+      "line": 300,
+      "source": "eq \"$(jq -r '.result.structuredContent.confidence' \"$RESULT_DIR/dh_sym_s.json\")\" \"high\" \"FUNCTION_STARTS 归属为高置信\"",
+      "label": "FUNCTION_STARTS 归属为高置信",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "FUNCTION_STARTS 归属为高置信"
+    },
+    {
+      "line": 301,
+      "source": "eq \"$(jq -r '.result.structuredContent.symbol|test(\"^sub_[0-9a-f]+$\")' \"$RESULT_DIR/dh_sym_s.json\")\" \"true\" \"strip symbolicate 返回 synthetic sub_xxx\"",
+      "label": "strip symbolicate 返回 synthetic sub_xxx",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "strip symbolicate 返回 synthetic sub_xxx"
+    },
+    {
+      "line": 302,
+      "source": "eq \"$(jq -r '.result.structuredContent.function_start' \"$RESULT_DIR/dh_sym_s.json\")\" \"$FSTART\" \"symbolicate 返回真实函数入口\"",
+      "label": "symbolicate 返回真实函数入口",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "symbolicate 返回真实函数入口"
+    },
+    {
+      "line": 308,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_sref.json\")\" 1 \"find_string_refs AES ≥1 引用\"",
+      "label": "find_string_refs AES ≥1 引用",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "find_string_refs AES ≥1 引用"
+    },
+    {
+      "line": 309,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].indirect' \"$RESULT_DIR/dh_sref.json\")\" \"false\" \"direct ref indirect=false\"",
+      "label": "direct ref indirect=false",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "direct ref indirect=false"
+    },
+    {
+      "line": 310,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].section|test(\"__cstring\")' \"$RESULT_DIR/dh_sref.json\")\" \"true\" \"命中 __TEXT,__cstring\"",
+      "label": "命中 __TEXT,__cstring",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "命中 __TEXT,__cstring"
+    },
+    {
+      "line": 311,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].instruction|test(\"^add \")' \"$RESULT_DIR/dh_sref.json\")\" \"true\" \"指令是 ADRP+ADD 的 add\"",
+      "label": "指令是 ADRP+ADD 的 add",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "指令是 ADRP+ADD 的 add"
+    },
+    {
+      "line": 312,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func!=null' \"$RESULT_DIR/dh_sref.json\")\" \"true\" \"ref_site 有函数归属\"",
+      "label": "ref_site 有函数归属",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "ref_site 有函数归属"
+    },
+    {
+      "line": 316,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_sref_a.json\")\" 1 \"address 模式反查命中 ($SADDR)\"",
+      "label": "address 模式反查命中 ($SADDR)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "address 模式反查命中 ($SADDR)"
+    },
+    {
+      "line": 318,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"find_string_refs\",\"arguments\":{\"string\":\"ZZZ_NOPE_QWERTY_XYZZY\"}}}' | jq '.result.structuredContent.count')\" \"0\" \"不存在子串 → 0(不误把立即数当串)\"",
+      "label": "不存在子串 → 0(不误把立即数当串)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "不存在子串 → 0(不误把立即数当串)"
+    },
+    {
+      "line": 320,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"find_string_refs\",\"arguments\":{}}}' | jq -r '.result.isError')\" \"true\" \"无 string/address → isError\"",
+      "label": "无 string/address → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无 string/address → domain error"
+    },
+    {
+      "line": 325,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_selr.json\")\" 1 \"find_selector_refs dataWithBytes:length: ≥1\"",
+      "label": "find_selector_refs dataWithBytes:length: ≥1",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "find_selector_refs dataWithBytes:length: ≥1"
+    },
+    {
+      "line": 326,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].target_kind' \"$RESULT_DIR/dh_selr.json\")\" \"objc_stub\" \"path B kind=objc_stub\"",
+      "label": "path B kind=objc_stub",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "path B kind=objc_stub"
+    },
+    {
+      "line": 327,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].selector_source' \"$RESULT_DIR/dh_selr.json\")\" \"__objc_stubs\" \"selector_source=__objc_stubs\"",
+      "label": "selector_source=__objc_stubs",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "selector_source=__objc_stubs"
+    },
+    {
+      "line": 328,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func!=null' \"$RESULT_DIR/dh_selr.json\")\" \"true\" \"call_site 有函数归属\"",
+      "label": "call_site 有函数归属",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "call_site 有函数归属"
+    },
+    {
+      "line": 331,
+      "source": "eq \"$(jq -r '[.result.structuredContent.results[]|.target_kind]|unique|.[]' \"$RESULT_DIR/dh_selb.json\")\" \"objc_stub\" \"bytes 只命中 objc 调用(cstring 不误报)\"",
+      "label": "bytes 只命中 objc 调用(cstring 不误报)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "bytes 只命中 objc 调用(cstring 不误报)"
+    },
+    {
+      "line": 333,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"find_selector_refs\",\"arguments\":{\"selector\":\"nonexistentSelectorXYZ:\"}}}' | jq '.result.structuredContent.count')\" \"0\" \"不存在 selector → 0\"",
+      "label": "不存在 selector → 0",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "不存在 selector → 0"
+    },
+    {
+      "line": 335,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"find_selector_refs\",\"arguments\":{}}}' | jq -r '.result.isError')\" \"true\" \"无 selector → isError\"",
+      "label": "无 selector → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无 selector → domain error"
+    },
+    {
+      "line": 340,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_fref.json\")\" 1 \"callees of main ≥1 内部调用\"",
+      "label": "callees of main ≥1 内部调用",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "callees of main ≥1 内部调用"
+    },
+    {
+      "line": 341,
+      "source": "eq \"$(jq -r '[.result.structuredContent.results[].to_func]|any(test(\"^test_\"))' \"$RESULT_DIR/dh_fref.json\")\" \"true\" \"callees 含内部 test_* 函数\"",
+      "label": "callees 含内部 test_* 函数",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "callees 含内部 test_* 函数"
+    },
+    {
+      "line": 342,
+      "source": "eq \"$(jq -r '[.result.structuredContent.results[].to_func]|any(test(\"printf\"))' \"$RESULT_DIR/dh_fref.json\")\" \"false\" \"callees 不含 import stub printf(排除 stub)\"",
+      "label": "callees 不含 import stub printf(排除 stub)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "callees 不含 import stub printf(排除 stub)"
+    },
+    {
+      "line": 343,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].relation' \"$RESULT_DIR/dh_fref.json\")\" \"callee\" \"relation=callee\"",
+      "label": "relation=callee",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "relation=callee"
+    },
+    {
+      "line": 347,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_fref2.json\")\" 1 \"callers of test_network ≥1\"",
+      "label": "callers of test_network ≥1",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "callers of test_network ≥1"
+    },
+    {
+      "line": 348,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].from_func|test(\"^main\")' \"$RESULT_DIR/dh_fref2.json\")\" \"true\" \"test_network 的调用者是 main\"",
+      "label": "test_network 的调用者是 main",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "test_network 的调用者是 main"
+    },
+    {
+      "line": 349,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].relation' \"$RESULT_DIR/dh_fref2.json\")\" \"caller\" \"relation=caller\"",
+      "label": "relation=caller",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "relation=caller"
+    },
+    {
+      "line": 352,
+      "source": "eq \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_fref3.json\")\" \"0\" \"test_network 内部 callees=0(objc_stub/import 不算内部)\"",
+      "label": "test_network 内部 callees=0(objc_stub/import 不算内部)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "test_network 内部 callees=0(objc_stub/import 不算内部)"
+    },
+    {
+      "line": 354,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"tools/call\",\"params\":{\"name\":\"find_function_refs\",\"arguments\":{}}}' | jq -r '.result.isError')\" \"true\" \"无 target → isError\"",
+      "label": "无 target → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无 target → domain error"
+    },
+    {
+      "line": 355,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"tools/call\",\"params\":{\"name\":\"find_function_refs\",\"arguments\":{\"target\":\"0x1\"}}}' | jq -r '.result.isError')\" \"true\" \"无法归属地址 → isError\"",
+      "label": "无法归属地址 → isError",
+      "classification": "same-domain-error-predicate-renamed",
+      "currentLabel": "无法归属地址 → domain error"
+    },
+    {
+      "line": 359,
+      "source": "ge \"$(jq '.result.structuredContent.total' \"$RESULT_DIR/dh_lf.json\")\" 5 \"list_functions total ≥5\"",
+      "label": "list_functions total ≥5",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "list_functions total ≥5"
+    },
+    {
+      "line": 360,
+      "source": "eq \"$(jq -r '[.result.structuredContent.functions[]|select(.name==\"main\")]|length>0' \"$RESULT_DIR/dh_lf.json\")\" \"true\" \"含 main 函数\"",
+      "label": "含 main 函数",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "含 main 函数"
+    },
+    {
+      "line": 361,
+      "source": "eq \"$(jq -r '[.result.structuredContent.functions[]|select(.name==\"main\")][0].has_symbol' \"$RESULT_DIR/dh_lf.json\")\" \"true\" \"main has_symbol=true\"",
+      "label": "main has_symbol=true",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "main has_symbol=true"
+    },
+    {
+      "line": 362,
+      "source": "eq \"$(jq -r '[.result.structuredContent.functions[]|select(.name==\"main\")][0]|(.vmaddr|test(\"^0x\")) and (.size>0)' \"$RESULT_DIR/dh_lf.json\")\" \"true\" \"main 带 vmaddr 与 size>0\"",
+      "label": "main 带 vmaddr 与 size>0",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "main 带 vmaddr 与 size>0"
+    },
+    {
+      "line": 364,
+      "source": "eq \"$(jq -r '[.result.structuredContent.functions[]|.name]|all(test(\"test_\"))' <(mc '{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\",\"params\":{\"name\":\"list_functions\",\"arguments\":{\"query\":\"test_\"}}}'))\" \"true\" \"query=test_ 全部含 test_\"",
+      "label": "query=test_ 全部含 test_",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "query=test_ 全部含 test_"
+    },
+    {
+      "line": 366,
+      "source": "eq \"$(mc '{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"list_functions\",\"arguments\":{\"query\":\"test_\",\"offset\":2,\"limit\":2}}}' | jq '.result.structuredContent.shown')\" \"2\" \"分页 shown=2\"",
+      "label": "分页 shown=2",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "分页 shown=2"
+    },
+    {
+      "line": 376,
+      "source": "eq \"$(otool -l \"$RESULT_DIR/dh_er_classic\" 2>/dev/null | grep -c 'sectname __objc_stubs')\" \"0\" \"classic 变体无 __objc_stubs\"",
+      "label": "classic 变体无 __objc_stubs",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "classic 变体无 __objc_stubs"
+    },
+    {
+      "line": 380,
+      "source": "ng \"classic 宿主 HTTP 服务未就绪\"",
+      "label": "classic 宿主 HTTP 服务未就绪",
+      "classification": "explicit-classic-fixture-failure-replaces-implicit-launch-failure",
+      "currentLabel": "classic actual fixture identity/source not ready"
+    },
+    {
+      "line": 385,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_sref2.json\")\" 1 \"indirect: selector dataWithBytes ≥1 引用\"",
+      "label": "indirect: selector dataWithBytes ≥1 引用",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "indirect: selector dataWithBytes ≥1 引用"
+    },
+    {
+      "line": 386,
+      "source": "eq \"$(jq -r 'any(.result.structuredContent.results[]; .indirect==true)' \"$RESULT_DIR/dh_sref2.json\")\" \"true\" \"含 indirect=true(经 selref)\"",
+      "label": "含 indirect=true(经 selref)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "含 indirect=true(经 selref)"
+    },
+    {
+      "line": 387,
+      "source": "eq \"$(jq -r '[.result.structuredContent.results[]|select(.indirect==true)][0].string|test(\"dataWithBytes\")' \"$RESULT_DIR/dh_sref2.json\")\" \"true\" \"间接读出 selector 名\"",
+      "label": "间接读出 selector 名",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "间接读出 selector 名"
+    },
+    {
+      "line": 391,
+      "source": "ge \"$(jq '.result.structuredContent.count' \"$RESULT_DIR/dh_selr3.json\")\" 1 \"path A: classic selref ≥1 调用点\"",
+      "label": "path A: classic selref ≥1 调用点",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "path A: classic selref ≥1 调用点"
+    },
+    {
+      "line": 392,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].target_kind' \"$RESULT_DIR/dh_selr3.json\")\" \"objc_msgsend\" \"path A kind=objc_msgsend\"",
+      "label": "path A kind=objc_msgsend",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "path A kind=objc_msgsend"
+    },
+    {
+      "line": 393,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].selector_source' \"$RESULT_DIR/dh_selr3.json\")\" \"__objc_selrefs\" \"selector_source=__objc_selrefs\"",
+      "label": "selector_source=__objc_selrefs",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "selector_source=__objc_selrefs"
+    },
+    {
+      "line": 394,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].selector_load_site!=null' \"$RESULT_DIR/dh_selr3.json\")\" \"true\" \"带 selector_load_site\"",
+      "label": "带 selector_load_site",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "带 selector_load_site"
+    },
+    {
+      "line": 395,
+      "source": "eq \"$(jq -r '.result.structuredContent.results[0].selector_slot!=null' \"$RESULT_DIR/dh_selr3.json\")\" \"true\" \"带 selector_slot(__objc_selrefs)\"",
+      "label": "带 selector_slot(__objc_selrefs)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "带 selector_slot(__objc_selrefs)"
+    },
+    {
+      "line": 398,
+      "source": "ng \"classic 变体编译失败, 跳过 indirect 验证 (见 $RESULT_DIR/dh_classic_build.log)\"",
+      "label": "classic 变体编译失败, 跳过 indirect 验证 (见 $RESULT_DIR/dh_classic_build.log)",
+      "classification": "no-implicit-compiler-environment-gated-current-classic-source",
+      "currentLabel": "classic fixture needs explicit IDH_CLASSIC_* identity/binary and otool"
+    },
+    {
+      "line": 403,
+      "source": "eq \"$(jq -r '.result.structuredContent.diag|test(\"hook\")' \"$RESULT_DIR/diagnostics.json\")\" \"true\" \"get_diag 含 hook 时间线\"",
+      "label": "get_diag 含 hook 时间线",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_diag 含 hook 时间线"
+    },
+    {
+      "line": 405,
+      "source": "eq \"$(jq -r '.result.structuredContent.layers|type' \"$RESULT_DIR/coverage.json\")\" \"array\" \"覆盖自检返回 layers 数组\"",
+      "label": "覆盖自检返回 layers 数组",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "覆盖自检返回 layers 数组"
+    },
+    {
+      "line": 406,
+      "source": "eq \"$(jq -r '.result.structuredContent.blind_spots|type' \"$RESULT_DIR/coverage.json\")\" \"array\" \"覆盖自检返回 blind_spots 数组\"",
+      "label": "覆盖自检返回 blind_spots 数组",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "覆盖自检返回 blind_spots 数组"
+    },
+    {
+      "line": 407,
+      "source": "eq \"$(jq -r '[.result.structuredContent.layers[].layer]|index(\"NSURLSession (ObjC)\")!=null' \"$RESULT_DIR/coverage.json\")\" \"true\" \"覆盖自检包含 NSURLSession 层\"",
+      "label": "覆盖自检包含 NSURLSession 层",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "覆盖自检包含 NSURLSession 层"
+    },
+    {
+      "line": 409,
+      "source": "eq \"$(jq -r '.result.structuredContent.enabled' \"$RESULT_DIR/webkit_probe_get.json\")\" \"false\" \"WebKit JS 探针默认关闭\"",
+      "label": "WebKit JS 探针默认关闭",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebKit JS 探针默认关闭"
+    },
+    {
+      "line": 411,
+      "source": "eq \"$(jq -r '.result.structuredContent.enabled' \"$RESULT_DIR/webkit_probe_set.json\")\" \"true\" \"WebKit JS 探针可开启\"",
+      "label": "WebKit JS 探针可开启",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebKit JS 探针可开启"
+    },
+    {
+      "line": 412,
+      "source": "eq \"$(jq -r '.result.structuredContent.allow[0]' \"$RESULT_DIR/webkit_probe_set.json\")\" \"example.com\" \"WebKit JS 探针 allowlist 生效\"",
+      "label": "WebKit JS 探针 allowlist 生效",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebKit JS 探针 allowlist 生效"
+    },
+    {
+      "line": 414,
+      "source": "eq \"$(jq -r '.result.structuredContent.redact' \"$RESULT_DIR/webkit_probe_filter.json\")\" \"false\" \"WebKit JS 探针 redact 可关闭\"",
+      "label": "WebKit JS 探针 redact 可关闭",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebKit JS 探针 redact 可关闭"
+    },
+    {
+      "line": 415,
+      "source": "eq \"$(jq -r '.result.structuredContent.deny[0]' \"$RESULT_DIR/webkit_probe_filter.json\")\" \"127.0.0.1\" \"WebKit JS 探针 denylist 生效\"",
+      "label": "WebKit JS 探针 denylist 生效",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "WebKit JS 探针 denylist 生效"
+    },
+    {
+      "line": 418,
+      "source": "eq \"$(jq -r '.result.structuredContent.diag|test(\"heavy tool\")' \"$RESULT_DIR/diag_sys.json\")\" \"true\" \"get_diag(sys) 含重活审计(崩溃可归因)\"",
+      "label": "get_diag(sys) 含重活审计(崩溃可归因)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "get_diag(sys) 含重活审计(崩溃可归因)"
+    },
+    {
+      "line": 423,
+      "source": "eq \"$(jq -r '.result.structuredContent.slot>=0 and .result.structuredContent.describe_args' \"$RESULT_DIR/hook_import.json\")\" \"true\" \"hook_import(describe_args) 安装并启用\"",
+      "label": "hook_import(describe_args) 安装并启用",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "hook_import(describe_args) 安装并启用"
+    },
+    {
+      "line": 427,
+      "source": "eq \"$(jq -r '.result.structuredContent.slot>=0 and .result.structuredContent.capture.ptr_arg==1 and .result.structuredContent.capture.max_bytes==64' \"$RESULT_DIR/hook_capture.json\")\" \"true\" \"hook_import(capture_memory) 安装并回显配置\"",
+      "label": "hook_import(capture_memory) 安装并回显配置",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "hook_import(capture_memory) 安装并回显配置"
+    },
+    {
+      "line": 431,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select((.detail // \"\") | contains(\"captured arg1\")) | select(.inLen > 0)] | length > 0' \"$RESULT_DIR/hook_capture_events.json\")\" \"true\" \"capture_memory 命中瞬间记录了参数内存(inLen>0)\"",
+      "label": "capture_memory 命中瞬间记录了参数内存(inLen>0)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "capture_memory 命中瞬间记录了参数内存(inLen>0)"
+    },
+    {
+      "line": 434,
+      "source": "eq \"$(jq -r '.result.structuredContent.slot>=0 and .result.structuredContent.describe_args and .result.structuredContent.capture.ptr_arg==2' \"$RESULT_DIR/hook_method.json\")\" \"true\" \"hook_method(describe_args + capture_memory) 安装并启用\"",
+      "label": "hook_method(describe_args + capture_memory) 安装并启用",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "hook_method(describe_args + capture_memory) 安装并启用"
+    },
+    {
+      "line": 438,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[].detail // \"\"] | any(contains(\"arg0 =\"))' \"$RESULT_DIR/hook_events.json\")\" \"true\" \"method hook 记录了参数内容(反引用生效)\"",
+      "label": "method hook 记录了参数内容(反引用生效)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "method hook 记录了参数内容(反引用生效)"
+    },
+    {
+      "line": 439,
+      "source": "eq \"$(jq -r '[.result.structuredContent.events[] | select((.detail // \"\") | contains(\"captured arg2\")) | select(.inLen > 0)] | length > 0' \"$RESULT_DIR/hook_events.json\")\" \"true\" \"method hook capture_memory 命中瞬间记录了内存(inLen>0)\"",
+      "label": "method hook capture_memory 命中瞬间记录了内存(inLen>0)",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "method hook capture_memory 命中瞬间记录了内存(inLen>0)"
+    },
+    {
+      "line": 442,
+      "source": "ng \"测试过程中没有 jq/curl 执行错误\"",
+      "label": "测试过程中没有 jq/curl 执行错误",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "测试过程中没有 jq/curl 执行错误"
+    },
+    {
+      "line": 444,
+      "source": "ok \"测试过程中没有 jq/curl 执行错误\"",
+      "label": "测试过程中没有 jq/curl 执行错误",
+      "classification": "retained-current-device-assertion",
+      "currentLabel": "测试过程中没有 jq/curl 执行错误"
+    }
+  ]
+}

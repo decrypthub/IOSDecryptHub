@@ -1,5 +1,6 @@
 #import "idh_session_http.h"
 #import "idh_session_service.h"
+#import "idh_device_apps.h"
 #import "../src/session/idh_session_ipc.h"
 #import "../src/dh_shared.h"
 #include <arpa/inet.h>
@@ -10,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "../src/session/idh_mach_transport.h"
 
 static int unixListener(void) {
     struct stat info;
@@ -27,21 +29,21 @@ static int unixListener(void) {
     return -1;
 }
 
-static int httpListener(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    // 默认只绑回环（对齐 frida-server）。状态目录里放 listen-remote 标记文件才放开局域网，
-    // 等同 frida-server -l 0.0.0.0：需要 root 才能创建，属显式行为。
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(IDH_SESSION_PORT),
-                                  .sin_addr.s_addr = htonl(access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0
-                                                             ? INADDR_ANY : INADDR_LOOPBACK)};
-    if (!bind(fd, (void *)&address, sizeof(address)) && !listen(fd, 8)) return fd;
-    int error = errno;
-    close(fd);
-    errno = error;
-    return -1;
+#include "idh_http_listener.inc.m"
+
+static void handleVerifiedLocal(int fd, IDHSessionService *service, dispatch_queue_t stateQueue,
+                                NSString *executable, pid_t pid, NSData *credential) {
+    NSDictionary *message = executable ? IDHSessionReadFrame(fd) : nil;
+    if (!message) return;
+    __block NSDictionary *response;
+    if ([message[@"action"] isEqualToString:@"device_request"]) {
+        id version=message[@"protocol"];
+        if(![version isKindOfClass:NSNumber.class] || [version doubleValue] != IDH_SESSION_PROTOCOL)
+            response=@{@"ok":@NO,@"error":@"unsupported_protocol"};
+        else response = [service localDeviceRequest:message[@"request"] executable:executable queue:stateQueue];
+    } else
+        dispatch_sync(stateQueue, ^{ response = [service handleLocalMessage:message executable:executable pid:pid audit:credential]; });
+    IDHSessionWriteFrame(fd, response);
 }
 
 static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t stateQueue) {
@@ -56,12 +58,37 @@ static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t sta
         getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &audit, &auditSize) || auditSize != sizeof(audit) ||
         audit[5] != (uint32_t)pid) return;
     NSString *executable = IDHSessionExecutablePath(pid);
-    NSDictionary *message = executable ? IDHSessionReadFrame(fd) : nil;
-    if (!message) return;
     NSData *credential = [NSData dataWithBytes:audit length:sizeof(audit)];
-    __block NSDictionary *response;
-    dispatch_sync(stateQueue, ^{ response = [service handleLocalMessage:message executable:executable pid:pid audit:credential]; });
-    IDHSessionWriteFrame(fd, response);
+    handleVerifiedLocal(fd,service,stateQueue,executable,pid,credential);
+}
+
+static void serveMach(mach_port_t port, IDHSessionService *service, dispatch_queue_t stateQueue) {
+    dispatch_queue_t acceptQueue=dispatch_queue_create("com.iosdecrypthub.mach.accept",DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t workers=dispatch_semaphore_create(8);
+    dispatch_async(acceptQueue, ^{
+        for(;;) {
+            @autoreleasepool {
+                IDHMachPeer peer;
+                int fd=IDHMachServerAccept(port,1000,&peer);
+                if(fd<0)continue;
+                if(dispatch_semaphore_wait(workers,DISPATCH_TIME_NOW)){close(fd);continue;}
+                IDHSessionConfigureSocket(fd);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+                    @autoreleasepool {
+                        // Re-resolve in root from the kernel PID, not a supplied bundle/PID.
+                        NSString *executable=IDHSessionExecutablePath(peer.pid);
+                        char canonical[PATH_MAX];
+                        if(executable && realpath(peer.executable,canonical) &&
+                           [executable isEqualToString:@(canonical)]) {
+                            NSData *audit=[NSData dataWithBytes:peer.audit length:sizeof(peer.audit)];
+                            handleVerifiedLocal(fd,service,stateQueue,executable,peer.pid,audit);
+                        }
+                    }
+                    close(fd);dispatch_semaphore_signal(workers);
+                });
+            }
+        }
+    });
 }
 
 static dispatch_source_t serve(int fd, void (^handler)(int)) {
@@ -109,28 +136,32 @@ int main(void) {
             return 1;
         }
         // RootHide Manager's home is mobile inside the installed bootstrap.
-        NSString *scope = DH_LOADER_PREFS;
-#if IDH_ROOT_HIDE
-        scope = [prefix stringByAppendingPathComponent:DH_LOADER_PREFS];
-#endif
+        NSString *scope = idh_scope_preferences_path();
+        if(!scope.length)return 1;
         IDHSessionService *service = [[IDHSessionService alloc] initWithManagerExecutable:@(canonical)
                                                                       scopePreferences:scope];
         if (!service) return 1;
         int fd = unixListener();
         if (fd < 0) { NSLog(@"idhjd: local listener failed: %s", strerror(errno)); return 1; }
+        mach_port_t machPort=IDHMachCheckIn(IDH_MACH_SERVICE);
+        if(machPort==MACH_PORT_NULL){NSLog(@"idhjd: Mach check-in failed in current launchd domain");return 1;}
         dispatch_queue_t state = dispatch_queue_create("com.iosdecrypthub.session.state", DISPATCH_QUEUE_SERIAL);
+        serveMach(machPort,service,state);
         dispatch_source_t local = serve(fd, ^(int client) { handleLocal(client, service, state); });
-        __block dispatch_source_t http;
+        IDHHTTPListener *http = [[IDHHTTPListener alloc] initWithPort:IDH_SESSION_PORT
+            handler:^(int client) { IDHSessionHandleHTTP(client, service, state); }];
+        service.remoteListenChange = ^NSDictionary *(BOOL enabled) { return [http setRemote:enabled]; };
+        NSDictionary *initial = [http setRemote:access(IDHSessionRemotePath.fileSystemRepresentation, F_OK) == 0];
+        service.remoteListen = [initial[@"remoteListen"] boolValue];
+        service.apiStatus = initial[@"apiStatus"];
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, state);
         dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
         dispatch_source_set_event_handler(timer, ^{
             @autoreleasepool {
                 [service expire];
-                if (!http) {
-                    int listener = httpListener();
-                    if (listener >= 0) http = serve(listener, ^(int client) { IDHSessionHandleHTTP(client, service, state); });
-                    service.mcpStatus = http ? @"listening" : (errno == EADDRINUSE ? @"port_busy" : @"listen_failed");
-                }
+                NSDictionary *listener = [http retry];
+                service.remoteListen = [listener[@"remoteListen"] boolValue];
+                service.apiStatus = listener[@"apiStatus"];
             }
         });
         dispatch_resume(timer);

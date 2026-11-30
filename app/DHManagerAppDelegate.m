@@ -14,7 +14,7 @@
     didFinishLaunchingWithOptions:(__unused NSDictionary *)options {
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     DHStatusViewController *status = [[DHStatusViewController alloc] init];
-    status.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"设备"
+    status.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"连接"
                                                     image:[UIImage systemImageNamed:@"iphone"]
                                                       tag:0];
     DHRootViewController *root = [[DHRootViewController alloc] initWithStyle:UITableViewStyleGrouped];
@@ -27,7 +27,7 @@
     for (UINavigationController *nav in @[statusNav, appsNav]) {
         nav.navigationBar.prefersLargeTitles = YES;
     }
-    tabs.viewControllers = @[statusNav, appsNav];
+    tabs.viewControllers = @[appsNav, statusNav];
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
     return YES;

@@ -11,6 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *bundleID;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy, nullable) NSString *bundlePath;
+/// A derived, read-only entry for stored records outside the manageable App list.
+@property (nonatomic, assign) BOOL historyOnly;
 @end
 
 /// 已安装的用户 App（按显示名排序，已过滤系统 App）：先走 LaunchServices，失败兜底扫容器目录

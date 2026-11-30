@@ -1,23 +1,35 @@
+#include "dh_capture_bindings.h"
 #if DH_DEVICE_SESSIONS
 #import "dh_session_agent.h"
 #import "dh_event.h"
 #import "dh_health.h"
 #import "log_store.h"
 #import "dh_log_json.h"
-#import "mcp_server.h"
-#import "http_server.h"
+#import "dh_capability_dispatch.h"
+#import "dh_capability_validation.h"
+#import "dh_capture_schema.h"
+#import "dh_capture.h"
+#import "dh_spoof.h"
+#import "dh_app_settings_schema.h"
+#import "dh_app_settings_runtime.h"
 #import "../session/idh_session_ipc.h"
+#import "../session/idh_capability_result.h"
 #include <os/lock.h>
 #include <stdatomic.h>
 
 static dispatch_source_t syncTimer;
 static dispatch_source_t syncWake;
+static dispatch_queue_t capabilityQueue;
+static dispatch_queue_t waitQueue;
+static atomic_bool capabilityInFlight;
+static atomic_bool waitInFlight;
 static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
 static atomic_bool recording;
 static NSMutableArray<NSDictionary *> *pending;
 static uint64_t nextSequence;
 static uint64_t dropped;
 static NSUInteger queuePeak;
+static NSString *appSettingsRevision;
 
 static NSString *clippedText(id value, NSUInteger maxChars) {
     if (![value isKindOfClass:NSString.class] || ![value length]) return nil;
@@ -26,6 +38,7 @@ static NSString *clippedText(id value, NSUInteger maxChars) {
 }
 
 static void setRecordingEnabled(BOOL enabled) {
+    dh_capture_set_ready(enabled);
     os_unfair_lock_lock(&stateLock);
     if (enabled) {
         if (!pending) {
@@ -42,7 +55,18 @@ static void setRecordingEnabled(BOOL enabled) {
 }
 
 void dh_session_agent_prepare(void) {
-    if (IDHSessionModeEnabled()) setRecordingEnabled(YES);
+    // Prime the authoritative document before installing collectors, without a multi-second constructor wait.
+    setRecordingEnabled(NO);
+    // Only the authenticated root service decides mode/scope; an App sandbox cannot read its private mode file.
+    NSDictionary *reply=IDHSessionRequestWithTimeout(@{@"action":@"agent_bootstrap",@"processGeneration":DHProcessGeneration(),@"agentBuild":@DH_VERSION_STR},20);
+    NSDictionary *delivery=reply[@"appSettings"];
+    NSDictionary *settings=DHAppSettingsValidate([delivery isKindOfClass:NSDictionary.class]?delivery[@"settings"]:nil);
+    NSString *revision=[delivery isKindOfClass:NSDictionary.class]?delivery[@"revision"]:nil;
+    if([reply[@"ok"] boolValue] && settings && ([revision isEqual:@"0"] || [[NSUUID alloc] initWithUUIDString:revision])) {
+        NSDictionary *applied=DHAppSettingsApplyRuntime(settings);
+        if([applied[@"ok"] boolValue]) {appSettingsRevision=[revision copy];setRecordingEnabled(YES);return;}
+    }
+    dh_diag_append(DH_DIAG_GENERAL,"WARN","startup settings not ready within bounded bootstrap; capture stays closed until asynchronous confirmation");
 }
 
 void dh_session_record(DHLogEntry *entry, BOOL update) {
@@ -104,10 +128,7 @@ static BOOL syncAgent(void) {
     int saved = dh_in_hook;
     dh_in_hook = 1;
     @try {
-        if (!IDHSessionModeEnabled()) {
-            setRecordingEnabled(NO);
-            return NO;
-        }
+        if (!atomic_load(&recording)) return NO;
         DHLogStore *store = [DHLogStore shared];
         NSMutableArray *categories = [NSMutableArray array];
         for (NSInteger category = DHCategoryDigest; category <= DHCategoryOther; category++) {
@@ -131,7 +152,7 @@ static BOOL syncAgent(void) {
 
         while (length > 1) {
             NSData *probe = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
-            if (probe.length && probe.length <= IDH_SESSION_MAX_MESSAGE - 4096) break;
+            if (probe.length && probe.length <= IDH_SESSION_MAX_EVENT_BYTES - 4096) break;
             length /= 2;
             request[@"events"] = [batch subarrayWithRange:NSMakeRange(0, length)];
         }
@@ -170,23 +191,54 @@ static void drain(void) {
     if (syncWake) dispatch_source_merge_data(syncWake, 1);
 }
 
-static void performCall(NSDictionary *call) {
-    NSString *generation = call[@"processGeneration"];
-    if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()]) {
-        IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
-                            @"id": call[@"id"] ?: @"", @"result": @{@"ok": @NO, @"error": @"stale_generation"}});
-        return;
-    }
-    NSDictionary *message = @{@"jsonrpc": @"2.0", @"id": call[@"id"] ?: @"", @"method": @"tools/call",
-                              @"params": @{@"name": call[@"name"] ?: @"", @"arguments": call[@"arguments"] ?: @{}}};
-    NSDictionary *handled = [MCPServer handleMessage:message];
-    NSDictionary *result = handled[@"result"];
-    if (![result isKindOfClass:NSDictionary.class]) result = @{@"ok": @NO, @"error": @"no_result"};
-    NSData *encoded = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
-    if (!encoded || encoded.length > IDH_SESSION_MAX_MESSAGE / 2)
-        result = @{@"ok": @NO, @"error": @"too_large"};
+static void sendCallResult(NSDictionary *call, NSDictionary *result) {
     IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
                         @"id": call[@"id"] ?: @"", @"result": result});
+}
+
+static void performCall(NSDictionary *call) {
+    // A separate execution queue must not inherit the heartbeat thread's TLS.
+    // Keep all IPC/serialization quiet; explicit tools set their own scope on
+    // their actual direct/heavy worker, and restore it in @finally.
+    int saved = dh_in_hook;
+    dh_in_hook = 1;
+    @try {
+        NSDictionary *result = IDHCapabilityExecuteSafely(call[@"name"], ^NSDictionary *{
+            NSString *generation = call[@"processGeneration"];
+            if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()])
+                return IDHCapabilityError(@"stale_generation", nil);
+            NSDictionary *value = [DHCapabilityDispatcher execute:call[@"name"] ?: @"" arguments:call[@"arguments"] ?: @{}];
+            if (!IDHCapabilityResultIsValid(value)) value = IDHCapabilityError(@"invalid_capability_result", nil);
+            NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+            if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_RESULT_BYTES)
+                value = IDHCapabilityError(@"too_large", @{@"limitBytes":@(IDH_SESSION_MAX_TOOL_RESULT_BYTES), @"actualBytes":@(encoded.length)});
+            return value;
+        });
+        sendCallResult(call, result);
+    } @finally {
+        dh_in_hook = saved;
+    }
+}
+
+static BOOL enqueueCall(NSDictionary *call) {
+    BOOL waiting = [call[@"name"] isEqual:@"wait_events"];
+    dispatch_queue_t queue = waiting ? waitQueue : capabilityQueue;
+    atomic_bool *slot = waiting ? &waitInFlight : &capabilityInFlight;
+    bool expected = false;
+    // One long-poll slot and one ordinary serial slot, zero queued requests.
+    // A legal 12s wait must not block get_stats or grow an unbounded backlog.
+    // The original dispatcher still owns heavy-tool serialization and TLS.
+    if (!queue || !atomic_compare_exchange_strong(slot, &expected, true)) {
+        sendCallResult(call, IDHCapabilityError(@"busy", @{@"maxInFlight":@2, @"lane":waiting?@"wait":@"ordinary"}));
+        return NO;
+    }
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            @try { performCall(call); }
+            @finally { atomic_store(slot, false); }
+        }
+    });
+    return YES;
 }
 
 static BOOL announcePresence(void) {
@@ -196,36 +248,65 @@ static BOOL announcePresence(void) {
         NSMutableDictionary *presence = [@{@"action": @"agent_presence",
                                            @"processGeneration": DHProcessGeneration(),
                                            @"agentBuild": @DH_VERSION_STR} mutableCopy];
-        uint16_t httpPort = dh_http_port();
+        unsigned httpPort = dh_health_transport_get().port;
         if (httpPort) presence[@"httpPort"] = @(httpPort);
-        NSDictionary *reply = IDHSessionRequest(presence);
+        presence[@"appSettings"]=DHAppSettingsRuntimeSnapshot();
+        presence[@"captureBindings"]=DHCaptureRuntimeBindings();
+        static unsigned long reportedOverflow;
+        unsigned long overflow=dh_capture_original_overflow();
+        if(overflow>reportedOverflow){reportedOverflow=overflow;dh_diag_append(DH_DIAG_GENERAL,"WARN","original-entry receipt registry capacity reached; some methods have no receipt");}
+        if (appSettingsRevision && dh_capture_ready()) presence[@"appSettingsRevision"]=appSettingsRevision;
+        NSDictionary *reply=IDHSessionRequest(presence);
+        NSDictionary *delivery=[reply[@"appSettings"] isKindOfClass:NSDictionary.class] ? reply[@"appSettings"] : nil;
+        NSDictionary *settings=DHAppSettingsValidate(delivery[@"settings"]);
+        NSString *revision=[delivery[@"revision"] isKindOfClass:NSString.class] ? delivery[@"revision"] : nil;
+        if (settings && ([revision isEqual:@"0"] || [[NSUUID alloc] initWithUUIDString:revision])) {
+            if (!appSettingsRevision || ![DHAppSettingsRuntimeSnapshot() isEqual:settings]) {
+                NSDictionary *applied=DHAppSettingsApplyRuntime(settings);
+                if ([applied[@"ok"] boolValue] && [applied[@"settings"] isEqual:settings]) appSettingsRevision=[revision copy];
+            } else appSettingsRevision=[revision copy];
+        }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
-        if (call) performCall(call);
-        return [reply[@"ok"] boolValue];
+        if (call) enqueueCall(call);
+        BOOL ready=[reply[@"ok"] boolValue] && [reply[@"scopeEnabled"] boolValue] && settings && [appSettingsRevision isEqual:revision] && [DHAppSettingsRuntimeSnapshot() isEqual:settings];
+        if(ready) dh_install_spoof_objc_hooks(); // Safe retry for frameworks loaded after bootstrap.
+        return ready;
     } @finally {
         dh_in_hook = saved;
     }
 }
 
 static void tick(void) {
-    BOOL inScope = announcePresence();
-    if (!inScope || !IDHSessionModeEnabled()) {
-        setRecordingEnabled(NO);
-        return;
+    // Cover the entire maintenance transaction, including the mode-file read
+    // after announcePresence restores its own scope. Explicit target tools
+    // still enter their separate dispatch_tool_scoped execution scope.
+    int saved = dh_in_hook;
+    dh_in_hook = 1;
+    @try {
+        BOOL inScope = announcePresence();
+        if (!inScope) {
+            setRecordingEnabled(NO);
+            return;
+        }
+        setRecordingEnabled(YES);
+        if (syncWake) dispatch_source_merge_data(syncWake, 1);
+    } @finally {
+        dh_in_hook = saved;
     }
-    setRecordingEnabled(YES);
-    drain();
 }
 
 BOOL dh_session_agent_start(void) {
-    dispatch_queue_t queue = dispatch_queue_create("com.iosdecrypthub.session.agent", DISPATCH_QUEUE_SERIAL);
-    syncWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, queue);
+    dispatch_queue_t heartbeatQueue = dispatch_queue_create("com.iosdecrypthub.session.heartbeat", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t deliveryQueue = dispatch_queue_create("com.iosdecrypthub.session.delivery", DISPATCH_QUEUE_SERIAL);
+    capabilityQueue = dispatch_queue_create("com.iosdecrypthub.session.capability", DISPATCH_QUEUE_SERIAL);
+    waitQueue = dispatch_queue_create("com.iosdecrypthub.session.wait", DISPATCH_QUEUE_SERIAL);
+    syncWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, deliveryQueue);
     dispatch_source_set_event_handler(syncWake, ^{ drain(); });
     dispatch_resume(syncWake);
-    syncTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    syncTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, heartbeatQueue);
     dispatch_source_set_timer(syncTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
     dispatch_source_set_event_handler(syncTimer, ^{ tick(); });
     dispatch_resume(syncTimer);
-    return IDHSessionModeEnabled();
+    return YES; // heartbeat scheduled; capture remains fail-closed until root confirmation.
 }
 #endif

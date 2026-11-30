@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -103,7 +104,7 @@ static CFDataRef (*orig_SecKeyCreateSignature)(SecKeyRef, SecKeyAlgorithm, CFDat
 static CFDataRef hooked_SecKeyCreateSignature(SecKeyRef key, SecKeyAlgorithm algorithm,
                                               CFDataRef dataToSign, CFErrorRef *error) {
     CFDataRef out = orig_SecKeyCreateSignature(key, algorithm, dataToSign, error);
-    if (!dh_capture_sub_enabled(DH_CAP_ASYMMETRIC)) return out;
+    if (!dh_capture_operation_enabled(DH_OP_ASYMMETRIC_SIGN)) return out;
     DHLogEntry *e = [DHLogEntry new];
     e.category   = DHCategoryAsymmetric;
     e.algorithm  = sec_alg_name(algorithm, key);
@@ -123,7 +124,7 @@ static Boolean hooked_SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm algor
                                             CFDataRef signedData, CFDataRef signature,
                                             CFErrorRef *error) {
     Boolean ok = orig_SecKeyVerifySignature(key, algorithm, signedData, signature, error);
-    if (!dh_capture_sub_enabled(DH_CAP_ASYMMETRIC)) return ok;
+    if (!dh_capture_operation_enabled(DH_OP_ASYMMETRIC_VERIFY)) return ok;
     DHLogEntry *e = [DHLogEntry new];
     e.category   = DHCategoryAsymmetric;
     e.algorithm  = sec_alg_name(algorithm, key);
@@ -142,7 +143,7 @@ static CFDataRef (*orig_SecKeyCreateEncryptedData)(SecKeyRef, SecKeyAlgorithm, C
 static CFDataRef hooked_SecKeyCreateEncryptedData(SecKeyRef key, SecKeyAlgorithm algorithm,
                                                   CFDataRef plaintext, CFErrorRef *error) {
     CFDataRef out = orig_SecKeyCreateEncryptedData(key, algorithm, plaintext, error);
-    if (!dh_capture_sub_enabled(DH_CAP_ASYMMETRIC)) return out;
+    if (!dh_capture_operation_enabled(DH_OP_ASYMMETRIC_ENCRYPT)) return out;
     DHLogEntry *e = [DHLogEntry new];
     e.category   = DHCategoryAsymmetric;
     e.algorithm  = sec_alg_name(algorithm, key);
@@ -161,7 +162,7 @@ static CFDataRef (*orig_SecKeyCreateDecryptedData)(SecKeyRef, SecKeyAlgorithm, C
 static CFDataRef hooked_SecKeyCreateDecryptedData(SecKeyRef key, SecKeyAlgorithm algorithm,
                                                   CFDataRef ciphertext, CFErrorRef *error) {
     CFDataRef out = orig_SecKeyCreateDecryptedData(key, algorithm, ciphertext, error);
-    if (!dh_capture_sub_enabled(DH_CAP_ASYMMETRIC)) return out;
+    if (!dh_capture_operation_enabled(DH_OP_ASYMMETRIC_DECRYPT)) return out;
     DHLogEntry *e = [DHLogEntry new];
     e.category   = DHCategoryAsymmetric;
     e.algorithm  = sec_alg_name(algorithm, key);
@@ -202,7 +203,7 @@ static OSStatus hooked_SecKeyEncrypt(SecKeyRef key, SecPadding padding,
                                      const uint8_t *plain, size_t plainLen,
                                      uint8_t *cipher, size_t *cipherLen) {
     OSStatus st = orig_SecKeyEncrypt ? orig_SecKeyEncrypt(key, padding, plain, plainLen, cipher, cipherLen) : errSecUnimplemented;
-    if (dh_capture_sub_enabled(DH_CAP_ASYMMETRIC) && plain && plainLen > 0) {
+    if (dh_capture_operation_enabled(DH_OP_ASYMMETRIC_ENCRYPT) && plain && plainLen > 0) {
         DHLogEntry *e = [DHLogEntry new];
         e.category   = DHCategoryAsymmetric;
         e.algorithm  = sec_legacy_alg_name(key, dh_padding_name(padding));
@@ -223,7 +224,7 @@ static OSStatus hooked_SecKeyDecrypt(SecKeyRef key, SecPadding padding,
                                      const uint8_t *cipher, size_t cipherLen,
                                      uint8_t *plain, size_t *plainLen) {
     OSStatus st = orig_SecKeyDecrypt ? orig_SecKeyDecrypt(key, padding, cipher, cipherLen, plain, plainLen) : errSecUnimplemented;
-    if (dh_capture_sub_enabled(DH_CAP_ASYMMETRIC) && cipher && cipherLen > 0) {
+    if (dh_capture_operation_enabled(DH_OP_ASYMMETRIC_DECRYPT) && cipher && cipherLen > 0) {
         DHLogEntry *e = [DHLogEntry new];
         e.category   = DHCategoryAsymmetric;
         e.algorithm  = sec_legacy_alg_name(key, dh_padding_name(padding));
@@ -244,7 +245,7 @@ static OSStatus hooked_SecKeyRawSign(SecKeyRef key, SecPadding padding,
                                      const uint8_t *data, size_t dataLen,
                                      uint8_t *sig, size_t *sigLen) {
     OSStatus st = orig_SecKeyRawSign ? orig_SecKeyRawSign(key, padding, data, dataLen, sig, sigLen) : errSecUnimplemented;
-    if (dh_capture_sub_enabled(DH_CAP_ASYMMETRIC) && data && dataLen > 0) {
+    if (dh_capture_operation_enabled(DH_OP_ASYMMETRIC_SIGN) && data && dataLen > 0) {
         DHLogEntry *e = [DHLogEntry new];
         e.category   = DHCategoryAsymmetric;
         e.algorithm  = sec_legacy_alg_name(key, dh_padding_name(padding));
@@ -265,7 +266,7 @@ static OSStatus hooked_SecKeyRawVerify(SecKeyRef key, SecPadding padding,
                                        const uint8_t *data, size_t dataLen,
                                        const uint8_t *sig, size_t sigLen) {
     OSStatus st = orig_SecKeyRawVerify ? orig_SecKeyRawVerify(key, padding, data, dataLen, sig, sigLen) : errSecUnimplemented;
-    if (dh_capture_sub_enabled(DH_CAP_ASYMMETRIC) && data && dataLen > 0) {
+    if (dh_capture_operation_enabled(DH_OP_ASYMMETRIC_VERIFY) && data && dataLen > 0) {
         DHLogEntry *e = [DHLogEntry new];
         e.category   = DHCategoryAsymmetric;
         e.algorithm  = sec_legacy_alg_name(key, dh_padding_name(padding));
@@ -292,7 +293,7 @@ void dh_install_asymmetric_hooks(void) {
         {"SecKeyRawSign",             hooked_SecKeyRawSign,             (void **)&orig_SecKeyRawSign},
         {"SecKeyRawVerify",           hooked_SecKeyRawVerify,           (void **)&orig_SecKeyRawVerify},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 注: 不在此做安装后自检 —— Security.framework 可能在 dylib 注入后才被宿主加载,
     // 此刻 orig 仍为 NULL 是正常的(随后 add-image 回调会补挂), 误报反而违背 fail-loud 初衷.

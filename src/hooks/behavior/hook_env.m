@@ -23,6 +23,7 @@
 #import <string.h>
 #import <errno.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_GENERAL
 #import "dh_health.h"
@@ -43,6 +44,12 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #endif
 
 static void env_log(NSString *api, NSString *op, NSString *detail) {
+    dh_cap_operation leaf = DH_OP_ENV_PATH;
+    if ([@[@"ptrace",@"csops",@"sysctl"] containsObject:api]) leaf=DH_OP_ENV_PROCESS;
+    else if ([@[@"sysctlbyname",@"uname"] containsObject:api]) leaf=DH_OP_ENV_SYSTEM;
+    else if ([api isEqual:@"getenv"]) leaf=DH_OP_ENV_VARIABLE;
+    if (!dh_capture_operation_enabled(leaf)) return;
+
     DHLogEntry *e = [DHLogEntry new];
     e.category  = DHCategorySystem;   // 复用系统板块, 靠 algorithm 区分
     e.algorithm = api;
@@ -225,6 +232,6 @@ void dh_install_env_hooks(void) {
         {"faccessat",     hooked_faccessat,     (void **)&orig_faccessat},
         {"fstatat",       hooked_fstatat,       (void **)&orig_fstatat},
     };
-    rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
 }

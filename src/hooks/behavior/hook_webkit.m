@@ -1,3 +1,4 @@
+#include "dh_capture_bindings.h"
 // hook_webkit.m — WKWebView 宿主 App 侧观测 (TrollStore / Jailbreak 共用)
 //
 // 边界:
@@ -31,7 +32,6 @@ static _Atomic int g_dh_wk_probe_enabled = 0;
 static _Atomic int g_dh_wk_probe_redact = 1;
 static NSArray<NSString *> *g_dh_wk_probe_allow = nil;
 static NSArray<NSString *> *g_dh_wk_probe_deny = nil;
-static NSString *g_dh_wk_probe_conf_path = nil;
 static NSRecursiveLock *g_dh_wk_probe_lock = nil;
 
 // ============================================================
@@ -60,7 +60,7 @@ static NSData *dh_wk_data(id object) {
 }
 
 static void dh_wk_log_algo(NSString *algorithm, NSString *operation, NSString *detail, id body) {
-    if (g_dh_wk_log_depth || !dh_capture_sub_enabled(DH_CAP_NETWORK)) return;
+    if (g_dh_wk_log_depth || !dh_capture_operation_enabled(DH_OP_NETWORK_WEBKIT)) return;
     g_dh_wk_log_depth++;
     @try {
         DHLogEntry *entry = [DHLogEntry new];
@@ -82,56 +82,32 @@ static void dh_wk_log(NSString *operation, NSString *detail, id body) {
 }
 
 static void dh_wk_probe_ensure_lock(void) {
-    if (!g_dh_wk_probe_lock) g_dh_wk_probe_lock = [NSRecursiveLock new];
+    static dispatch_once_t once;dispatch_once(&once,^{g_dh_wk_probe_lock=[NSRecursiveLock new];});
 }
 
-// 必须在锁内调用。
-static void dh_wk_probe_save_locked(void) {
-    if (!g_dh_wk_probe_conf_path) return;
-    NSDictionary *root = @{
-        @"enabled": atomic_load_explicit(&g_dh_wk_probe_enabled, memory_order_relaxed) != 0 ? @YES : @NO,
-        @"redact":  atomic_load_explicit(&g_dh_wk_probe_redact, memory_order_relaxed) != 0 ? @YES : @NO,
-        @"allow":   g_dh_wk_probe_allow ?: @[],
-        @"deny":    g_dh_wk_probe_deny ?: @[],
-    };
-    NSData *data = [NSJSONSerialization dataWithJSONObject:root
-                                                   options:NSJSONWritingPrettyPrinted
-                                                     error:nil];
-    if (!data) return;
-    int saved = dh_in_hook; dh_in_hook = 1;
-    [data writeToFile:g_dh_wk_probe_conf_path atomically:YES];
-    dh_in_hook = saved;
+// Active page instrumentation is an explicit process-lifetime task, not saved App settings.
+// No local preference file, environment override, automatic adoption, or old-config conversion.
+void dh_webkit_probe_reset(void) {
+    dh_wk_probe_ensure_lock();[g_dh_wk_probe_lock lock];
+    atomic_store(&g_dh_wk_probe_enabled,0);atomic_store(&g_dh_wk_probe_redact,1);
+    g_dh_wk_probe_allow=@[];g_dh_wk_probe_deny=@[];
+    [g_dh_wk_probe_lock unlock];
 }
-
-static void dh_wk_probe_apply_locked(NSDictionary *root) {
-    if (![root isKindOfClass:[NSDictionary class]]) return;
-    if (root[@"enabled"]) atomic_store(&g_dh_wk_probe_enabled, [root[@"enabled"] boolValue] ? 1 : 0);
-    if (root[@"redact"])  atomic_store(&g_dh_wk_probe_redact,  [root[@"redact"] boolValue] ? 1 : 0);
-    if ([root[@"allow"] isKindOfClass:[NSArray class]]) g_dh_wk_probe_allow = [root[@"allow"] copy];
-    if ([root[@"deny"]  isKindOfClass:[NSArray class]]) g_dh_wk_probe_deny  = [root[@"deny"] copy];
-}
-
-void dh_webkit_probe_load(NSString *confPath) {
-    dh_wk_probe_ensure_lock();
-    [g_dh_wk_probe_lock lock];
-    atomic_store(&g_dh_wk_probe_enabled, 0);   // 默认关闭
-    atomic_store(&g_dh_wk_probe_redact, 1);
-    g_dh_wk_probe_allow = @[];
-    g_dh_wk_probe_deny  = @[];
-    g_dh_wk_probe_conf_path = [confPath copy];
-    if (g_dh_wk_probe_conf_path) {
-        int saved = dh_in_hook; dh_in_hook = 1;
-        NSData *data = [NSData dataWithContentsOfFile:g_dh_wk_probe_conf_path];
-        dh_in_hook = saved;
-        if (data.length) {
-            NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            dh_wk_probe_apply_locked(root);
+static BOOL dh_wk_probe_valid_config(NSDictionary *root) {
+    if(![root isKindOfClass:NSDictionary.class] || root.count!=4)return NO;
+    for(NSString *key in @[@"enabled",@"redact"]) {
+        id value=root[key];if(![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)!=CFBooleanGetTypeID())return NO;
+    }
+    NSCharacterSet *invalid=[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.*-_"] invertedSet];
+    for(NSString *key in @[@"allow",@"deny"]) {
+        id value=root[key];if(![value isKindOfClass:NSArray.class] || [value count]>16)return NO;
+        NSMutableSet *seen=[NSMutableSet new];
+        for(id item in value) {
+            if(![item isKindOfClass:NSString.class] || ![item length] || [item length]>253 || [item rangeOfCharacterFromSet:invalid].location!=NSNotFound)return NO;
+            NSString *lower=[item lowercaseString];if([seen containsObject:lower])return NO;[seen addObject:lower];
         }
     }
-    // 仅供自动化测试/临时诊断使用: 环境变量优先于持久化配置。
-    const char *env = getenv("DH_WEBKIT_PROBE");
-    if (env && *env) atomic_store(&g_dh_wk_probe_enabled, (strcmp(env, "0") != 0) ? 1 : 0);
-    [g_dh_wk_probe_lock unlock];
+    return YES;
 }
 
 BOOL dh_webkit_probe_enabled(void) {
@@ -146,19 +122,20 @@ NSDictionary *dh_webkit_probe_snapshot(void) {
         @"redact":  atomic_load_explicit(&g_dh_wk_probe_redact, memory_order_relaxed) != 0 ? @YES : @NO,
         @"allow":   g_dh_wk_probe_allow ?: @[],
         @"deny":    g_dh_wk_probe_deny ?: @[],
-        @"note":    @"JS 网络探针仅对新创建的 WKWebView 生效；修改配置后需重新加载页面/重建 WebView。",
+        @"taskScope":@"process",@"persisted":@NO,
+        @"note":@"本次进程主动任务，默认关闭，退出进程即清除。仅新建WKWebView安装脚本；关闭停止回传，移除已有脚本需重建WebView。仍受网络/WebKit采集开关控制。",
     };
     [g_dh_wk_probe_lock unlock];
     return out;
 }
 
-void dh_webkit_probe_set_config(NSDictionary *changes) {
-    if (![changes isKindOfClass:[NSDictionary class]]) return;
-    dh_wk_probe_ensure_lock();
-    [g_dh_wk_probe_lock lock];
-    dh_wk_probe_apply_locked(changes);
-    dh_wk_probe_save_locked();
-    [g_dh_wk_probe_lock unlock];
+BOOL dh_webkit_probe_set_config(NSDictionary *changes) {
+    if(!dh_wk_probe_valid_config(changes))return NO;
+    dh_wk_probe_ensure_lock();[g_dh_wk_probe_lock lock];
+    atomic_store(&g_dh_wk_probe_enabled,[changes[@"enabled"] boolValue]?1:0);
+    atomic_store(&g_dh_wk_probe_redact,[changes[@"redact"] boolValue]?1:0);
+    g_dh_wk_probe_allow=[changes[@"allow"] copy];g_dh_wk_probe_deny=[changes[@"deny"] copy];
+    [g_dh_wk_probe_lock unlock];return YES;
 }
 
 static NSString *dh_wk_url_of(id object) {
@@ -218,6 +195,8 @@ static BOOL dh_wk_probe_host_matches(NSString *host, NSArray<NSString *> *patter
 }
 
 static BOOL dh_wk_probe_should_report(NSString *urlString) {
+    // The current process task owns policy, including messages from existing pages.
+    if (!dh_webkit_probe_enabled()) return NO;
     if (!urlString.length) return YES;
     dh_wk_probe_ensure_lock();
     [g_dh_wk_probe_lock lock];
@@ -291,25 +270,14 @@ static NSDictionary *dh_wk_probe_sanitize(NSDictionary *payload) {
 static _Thread_local int g_dh_wk_probe_installing = 0;
 
 static NSString *dh_wk_probe_js(void) {
-    NSArray *allow = nil, *deny = nil;
-    dh_wk_probe_ensure_lock();
-    [g_dh_wk_probe_lock lock];
-    allow = [g_dh_wk_probe_allow copy] ?: @[];
-    deny  = [g_dh_wk_probe_deny copy] ?: @[];
-    [g_dh_wk_probe_lock unlock];
-    NSData *allowData = [NSJSONSerialization dataWithJSONObject:allow options:0 error:nil];
-    NSData *denyData = [NSJSONSerialization dataWithJSONObject:deny options:0 error:nil];
     NSData *nameData = [NSJSONSerialization dataWithJSONObject:@[kDHWKProbeName] options:0 error:nil];
-    NSString *allowJSON = allowData ? [[NSString alloc] initWithData:allowData encoding:NSUTF8StringEncoding] : @"[]";
-    NSString *denyJSON = denyData ? [[NSString alloc] initWithData:denyData encoding:NSUTF8StringEncoding] : @"[]";
     NSString *nameJSON = nameData ? [[NSString alloc] initWithData:nameData encoding:NSUTF8StringEncoding] : @"[\"probe\"]";
     if (nameJSON.length >= 2) nameJSON = [nameJSON substringWithRange:NSMakeRange(1, nameJSON.length - 2)];
 
     static const char *body =
         "function clip(v,n){try{if(v==null)return null;if(typeof v==='string')return v.length>n?v.slice(0,n)+'...':v;if(typeof v==='object')return JSON.stringify(v).slice(0,n);return String(v).slice(0,n);}catch(e){return null;}}\n"
         "function hdrs(h){var o={};try{if(!h)return o;if(h.forEach)h.forEach(function(v,k){o[k]=String(v);});else for(var k in h)o[k]=String(h[k]);}catch(e){}return o;}\n"
-        "function shouldReport(u){try{var h=new URL(u,location.href).hostname.toLowerCase();var i;if(DENY.length)for(i=0;i<DENY.length;i++){var d=String(DENY[i]).toLowerCase();if(h===d||h.slice(-(d.length+1))==='.'+d)return false;}if(ALLOW.length){for(i=0;i<ALLOW.length;i++){var a=String(ALLOW[i]).toLowerCase();if(h===a||h.slice(-(a.length+1))==='.'+a)return true;}return false;}return true;}catch(e){return true;}}\n"
-        "function report(kind,data){try{data=Object.assign({kind:kind,ts:Date.now()},data||{});if(data.url)data.url=new URL(data.url,location.href).href;if(!shouldReport(data.url))return;window.webkit.messageHandlers[NAME].postMessage(data);}catch(e){}}\n"
+        "function report(kind,data){try{data=Object.assign({kind:kind,ts:Date.now()},data||{});data.url=new URL(data.url||location.href,location.href).href;window.webkit.messageHandlers[NAME].postMessage(data);}catch(e){}}\n"
         "var MAX=8192;\n"
         "var of=window.fetch;if(of)window.fetch=function(input,init){var url=(typeof input==='string')?input:(input&&input.url)||'';var method=(init&&init.method)||(input&&input.method)||'GET';var hs={};try{if(input&&input.headers)hs=hdrs(input.headers);if(init&&init.headers){var ih=hdrs(init.headers);for(var k in ih)hs[k]=ih[k];}}catch(e){}var body=(init&&init.body);if(body!=null&&typeof body!=='string')try{body=String(body);}catch(e){body=null;}report('fetch.request',{url:url,method:method,headers:hs,body:clip(body,MAX)});return of.apply(this,arguments).then(function(r){try{var rh=hdrs(r.headers);if(r.clone)r.clone().text().then(function(t){report('fetch.response',{url:r.url||url,status:r.status,headers:rh,body:clip(t,MAX)});});else report('fetch.response',{url:r.url||url,status:r.status,headers:rh});}catch(e){}return r;});};\n"
         "var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send,oh=XMLHttpRequest.prototype.setRequestHeader;\n"
@@ -323,8 +291,8 @@ static NSString *dh_wk_probe_js(void) {
         "['log','info','warn','error'].forEach(function(level){var oc=console[level];if(oc)console[level]=function(){try{var a=[];for(var i=0;i<arguments.length;i++)a.push(clip(arguments[i],MAX));report('console',{url:location.href,level:level,args:a});}catch(e){}return oc.apply(console,arguments);};});\n"
         "if(window.crypto&&crypto.subtle){var cs=crypto.subtle;['digest','encrypt','decrypt','sign','verify','deriveBits','importKey','exportKey'].forEach(function(m){var of=cs[m];if(!of)return;try{cs[m]=function(){var a=arguments;try{var al=a[0];var nm=(al&&(al.name||al))||'';report('crypto.'+m,{url:location.href,algorithm:String(nm),argc:a.length});}catch(e){}return of.apply(cs,a);};}catch(e){}});}\n"
         "if(navigator.sendBeacon){var ob=navigator.sendBeacon;navigator.sendBeacon=function(u,d){try{report('beacon',{url:String(u),body:clip(typeof d==='string'?d:null,MAX)});}catch(e){}return ob.apply(navigator,arguments);};}\n";
-    return [NSString stringWithFormat:@"(function(){var ALLOW=%@;var DENY=%@;var NAME=%@;%s})();",
-            allowJSON, denyJSON, nameJSON, body];
+    return [NSString stringWithFormat:@"(function(){var NAME=%@;%s})();",
+            nameJSON, body];
 }
 
 static void dh_wk_probe_install_configuration(id configuration) {
@@ -969,6 +937,9 @@ static void dh_wk_image_added(const struct mach_header *header, intptr_t slide) 
 }
 
 void dh_install_webkit_hooks(void) {
+    dh_capture_record_original("-[WKWebView loadRequest:]",(void **)&orig_wk_loadRequest);
+    dh_capture_record_original("-[WKWebView loadHTMLString:baseURL:]",(void **)&orig_wk_loadHTML);
+    dh_capture_record_original("-[WKWebView evaluateJavaScript:completionHandler:]",(void **)&orig_wk_evalJS);
     dh_wk_install_now();
     static dispatch_once_t once;
     dispatch_once(&once, ^{

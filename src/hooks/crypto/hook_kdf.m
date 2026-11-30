@@ -9,6 +9,7 @@
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonKeyDerivation.h>
 #import "fishhook.h"
+#include "dh_capture_bindings.h"
 #import "log_store.h"
 #define DH_BOARD DH_DIAG_CRYPTO
 #import "dh_health.h"
@@ -36,7 +37,7 @@ static int hooked_CCKeyDerivationPBKDF(CCPBKDFAlgorithm algorithm,
     uint8_t *derivedKey, size_t derivedKeyLen) {
     int r = orig_CCKeyDerivationPBKDF(algorithm, password, passwordLen,
                                       salt, saltLen, prf, rounds, derivedKey, derivedKeyLen);
-    if (!dh_capture_sub_enabled(DH_CAP_KDF)) return r;
+    if (!dh_capture_operation_enabled(DH_OP_KDF_PBKDF)) return r;
     @try {
         DHLogEntry *e = [DHLogEntry new];
         e.category  = DHCategoryOther;
@@ -61,7 +62,7 @@ void dh_install_kdf_hooks(void) {
     struct rebinding r[] = {
         {"CCKeyDerivationPBKDF", hooked_CCKeyDerivationPBKDF, (void **)&orig_CCKeyDerivationPBKDF},
     };
-    rebind_symbols(r, sizeof(r) / sizeof(r[0]));
+    DHRebindCaptureSymbols(r, sizeof(r) / sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));
     // 安装后自检(fail-loud): orig 仍为 NULL 即没挂上. CommonCrypto 注入时必已加载.
     for (size_t k = 0; k < sizeof(r)/sizeof(r[0]); k++)

@@ -1,7 +1,7 @@
 // dh_noise.h — 噪点特征串管理 (按板块独立: 加解密 / 系统)
 //
 // 各板块维护独立的启用开关与特征串列表; 与特征串完全相等时改投到该板块的噪声桶,
-// 不与其它板块混用。持久化到 Documents/.dh_noise.conf (v2 格式)。
+// 不与其它板块混用。进程内配置由idhjd下发，不读取旧偏好文件。
 
 #ifndef DH_NOISE_H
 #define DH_NOISE_H
@@ -17,7 +17,7 @@ typedef NS_ENUM(NSInteger, DHNoiseBoard) {
 };
 
 // 从沙箱加载持久化配置(应在安装 hook 之前调用)。
-void dh_noise_load(NSString *confPath);
+void dh_noise_init(void);
 
 BOOL dh_noise_enabled_for_board(DHNoiseBoard board);
 void dh_noise_set_enabled_for_board(DHNoiseBoard board, BOOL on);

@@ -1,3 +1,4 @@
+#include "dh_capture_bindings.h"
 // hook_spoof_objc.m
 // 改机的 ObjC 层: fishhook 改不了 ObjC 方法, 这里用 runtime method swizzle。
 //   -[UIDevice systemVersion] / name / identifierForVendor
@@ -18,6 +19,7 @@
 #import "dh_capture.h"
 
 static void spoof_log(NSString *what, NSString *val) {
+    if (!dh_capture_operation_enabled(DH_OP_ENV_SYSTEM)) return;
     DHLogEntry *e = [DHLogEntry new];
     e.category  = DHCategorySystem;
     e.algorithm = @"spoof-objc";
@@ -32,7 +34,10 @@ static BOOL dh_swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     if (!cls) return NO;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return NO;
-    *origOut = method_getImplementation(m);
+    IMP current=method_getImplementation(m);
+    if(current==newImp)return YES;
+    if(*origOut)return NO; // A later/foreign swizzle owns it; never stomp or recurse.
+    *origOut = current;
     method_setImplementation(m, newImp);
     return YES;
 }
@@ -104,6 +109,7 @@ static NSUUID *swz_idfa(id self, SEL _cmd) {
 
 // ---- UIApplication.canOpenURL: (越狱 URL scheme 隐藏 + 观测) ----
 static void scheme_log(NSString *scheme, NSString *op) {
+    if (!dh_capture_operation_enabled(DH_OP_ENV_SCHEME)) return;
     DHLogEntry *e = [DHLogEntry new];
     e.category  = DHCategorySystem;
     e.algorithm = @"canOpenURL";
@@ -127,6 +133,12 @@ static BOOL swz_canOpenURL(id self, SEL _cmd, id url) {
 }
 
 void dh_install_spoof_objc_hooks(void) {
+    dh_capture_record_original("-[UIDevice systemVersion]",(void **)&orig_systemVersion);
+    dh_capture_record_original("-[UIDevice name]",(void **)&orig_deviceName);
+    dh_capture_record_original("-[UIDevice identifierForVendor]",(void **)&orig_idfv);
+    dh_capture_record_original("-[NSProcessInfo operatingSystemVersion]",(void **)&orig_osv);
+    dh_capture_record_original("-[ASIdentifierManager advertisingIdentifier]",(void **)&orig_idfa);
+    dh_capture_record_original("-[UIApplication canOpenURL:]",(void **)&orig_canOpenURL);
     BOOL a = NO, b = NO, c = NO, d = NO;
     // 设备伪装默认关闭时「不装」这些 swizzle —— App 的反注入检测会按 IMP 归属判断方法是否被换过
     // (实测中国移动 BCE 的 doSwizzlingHookCheck / methodsForMainImage 就是这类检查), 装了就会被打标记。
@@ -156,5 +168,6 @@ void dh_install_spoof_objc_hooks(void) {
     snprintf(dbg, sizeof(dbg),
              "spoof-objc swizzle(device=%d jb=%d): UIDevice=%d NSProcessInfo=%d ASIdentifierManager=%d canOpenURL=%d",
              dh_spoof_device_on(), dh_spoof_jb_on(), a, b, c, d);
-    dh_diag_append(DH_DIAG_GENERAL, "INFO", dbg);
+    static int last=-1;int state=(a?1:0)|(b?2:0)|(c?4:0)|(d?8:0)|(dh_spoof_device_on()?16:0)|(dh_spoof_jb_on()?32:0);
+    if(last!=state){last=state;dh_diag_append(DH_DIAG_GENERAL,"INFO",dbg);}
 }
