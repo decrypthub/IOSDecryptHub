@@ -116,9 +116,17 @@ def _update_lock() -> Iterator[bool]:
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_backend = "fcntl"
         except ImportError:
-            yield True
-            return
+            try:
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                lock_backend = "msvcrt"
+            except (ImportError, OSError):
+                yield False
+                return
         except OSError:
             yield False
             return
@@ -126,9 +134,26 @@ def _update_lock() -> Iterator[bool]:
             yield True
         finally:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                if lock_backend == "fcntl":
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                elif lock_backend == "msvcrt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass
+
+
+def cached_update_status() -> dict[str, Any]:
+    """Return non-blocking update visibility from local settings without network I/O."""
+
+    settings = load_settings()
+    latest = str(settings.get("last_update_version") or "").strip() or None
+    return {
+        "current": __version__,
+        "latest": latest,
+        "updateAvailable": bool(latest and is_newer(latest, __version__)),
+        "autoUpdate": bool(settings.get("auto_update", True)),
+    }
 
 
 def check_for_update(timeout: float = 5.0) -> dict[str, Any]:

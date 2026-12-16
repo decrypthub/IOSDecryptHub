@@ -2,21 +2,27 @@
 
 [中文](README.md) | **English**
 
-IDH device client, shared application workflows and CLI-owned MCP server. Jailbreak devices expose **idh.device/1**, not MCP. The CLI adapts domain capabilities for desktop agents and AI agents while retaining scriptable command-line access; it no longer provides a desktop browser panel for direct human operation and reading.
+AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway for IOSDecryptHub. Jailbreak devices expose **idh.device/1** domain capabilities (crypto interception, hooking, tracing, disassembly, files, symbols, and dumping); the CLI hands all reverse-engineering and analysis capabilities directly to desktop agents and AI agents via standard MCP and scriptable CLI commands, without a human-operated desktop browser panel.
 
-## Product positioning milestone: 2026-12-08
+## Product positioning
 
-PR [#11](https://github.com/decrypthub/idh-cli/pull/11) is an important boundary for the IDH desktop component: the plugin is now designed specifically for desktop agents and AI agents, and the human-operated web panel has been removed. Here “agent” means a desktop automation or AI client, not the runtime Agent injected into an iOS app. Device capabilities, connections, export and MCP remain; the computer-side interaction surface is MCP plus the command line.
+IDH is built as a forensic and reverse-engineering powerhouse designed specifically for AI agents. Starting from PR [#11](https://github.com/decrypthub/idh-cli/pull/11), the desktop component removes the human-operated web panel and converges on MCP + CLI for desktop automation and AI clients (distinct from the runtime Agent injected into an iOS app).
 
-## Development candidate
+## Release 2.0.0
 
-CLI1.0.0 requires the complete jailbreak package2.0.0: product contract3, IPC3, device API1, settings schema2, minimum iOS15. The CLI 1.0.0 is published to PyPI (APT is not yet published). Old IDH protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support is a separate product path, not a jailbreak downgrade.
+CLI **2.0.0** matches jailbreak packages **2.0.x** (iOS 15+): product contract 3, IPC 3, device API 1, settings schema 2. Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support remains a separate product path.
 
-The device owns configuration, injection scope, process identities and raw records. Manager uses the same service locally without a PC. Future native UI/AI clients can reuse that capability boundary; they are not implemented in this task.
+The device owns configuration, injection scope, process identities and raw records. Manager uses the same service locally without a PC.
 
-## Use
+## Install & update
 
-Install the checkout in an isolated virtual environment. Use that environment's `idh`, not an older global installation.
+```bash
+uv tool install ios-decrypt-hub
+# or
+pip install --upgrade ios-decrypt-hub
+```
+
+Run `idh update` to check and upgrade manually, or rely on the built-in PyPI update check (`idh status --json` also reports cached update availability without extra network latency).
 
 ```text
 idh connect usb

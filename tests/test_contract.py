@@ -10,9 +10,15 @@ ENDPOINT=AppEndpoint.from_url("http://127.0.0.1:18001")
 
 def test_exact_contract_types_and_current_product_release_only():
     assert device_contract_matches(copy.deepcopy(DEVICE_PRODUCT_CONTRACT))
+    for compatible_version in ["2.0.1", "2.1.0", "2.12.34"]:
+        assert device_contract_matches({**DEVICE_PRODUCT_CONTRACT, "productVersion": compatible_version})
     for value in [None,{}, {**DEVICE_PRODUCT_CONTRACT,"extra":1}, {**DEVICE_PRODUCT_CONTRACT,"ipcProtocol":1},
                   {**DEVICE_PRODUCT_CONTRACT,"contractVersion":2.0}, {**DEVICE_PRODUCT_CONTRACT,"settingsSchemaVersion":True},
-                  {**DEVICE_PRODUCT_CONTRACT,"productVersion":"1.28.52"}]:
+                  {**DEVICE_PRODUCT_CONTRACT,"productVersion":"1.28.52"},
+                  {**DEVICE_PRODUCT_CONTRACT,"productVersion":"3.0.0"},
+                  {**DEVICE_PRODUCT_CONTRACT,"productVersion":"2.0"},
+                  {**DEVICE_PRODUCT_CONTRACT,"productVersion":"2.0.0-beta.1"},
+                  {**DEVICE_PRODUCT_CONTRACT,"productVersion":2}]:
         assert not device_contract_matches(value)
 
 @pytest.mark.parametrize("contract",[None,{}, {**DEVICE_PRODUCT_CONTRACT,"productVersion":"1.28.52"}, {**DEVICE_PRODUCT_CONTRACT,"ipcProtocol":1}])

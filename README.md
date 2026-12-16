@@ -2,17 +2,20 @@
 
 **中文** | [English](README.en.md)
 
-IDH 设备连接、应用编排与 MCP 入口。设备提供独立的 `idh.device/1` 能力接口，CLI 将这些能力组织为桌面 Agent/AI Agent 可复用的工作流，同时保留脚本化命令行；不是把手机 MCP 原样转发到电脑，也不再提供面向人类操作和阅读的电脑 Web 面板。
+IDH 是面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器。手机端通过独立的 `idh.device/1` 领域能力接口暴露加解密拦截、Hook、Trace、反汇编、文件、符号与砸壳能力，CLI 将全部逆向与分析能力收敛为标准 MCP 与脚本化命令行直接交给桌面 Agent / AI Agent，不再提供面向人类操作和阅读的电脑 Web 面板。
 
-## 2026-12-08 产品定位节点
+## 产品定位
 
-PR [#11](https://github.com/decrypthub/idh-cli/pull/11) 是 IDH 电脑端的重要时刻：电脑端插件从此定位为专供桌面 Agent/AI Agent 设计和调用，不再提供人类直接操作和阅读的 Web 面板。这里的 Agent 指电脑侧自动化/AI 客户端，不是注入在 iOS App 内的运行 Agent。设备能力、连接、导出和 MCP 保留；电脑侧交互面收敛为 MCP 与命令行。
+IDH 专供桌面 Agent / AI Agent 设计和调用：把全部 iOS 运行时取证、逆向与分析能力直接交给 AI Agent（这里的 Agent 指电脑侧自动化/AI 客户端，不是注入在 iOS App 内的运行 Agent）。设备能力、连接、导出与 MCP 全部保留，电脑侧交互面收敛为标准 MCP 与命令行。
 
-## 当前开发候选
+## 正式版本（2.0.0）
 
-CLI **1.0.0** 匹配越狱完整包 **2.0.0**（iOS15+），产品合同3、IPC3、设备API1、完整设置schema2。每次设备操作核对实际合同，不支持旧IDH协议/配置自动转换或降级。该候选已完成本轮限定范围双机验收与整包恢复，CLI 1.0.0 已发布到 PyPI（APT 尚未发布），不宣称所有80项进程操作均已逐个真机执行。范围和已知限制见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
+CLI **2.0.0** 匹配越狱完整包 **2.0.x**（iOS 15+），产品合同 3、IPC 3、设备 API 1、完整设置 schema 2。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
 
-设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager通过本机接口使用同一设备服务；不依赖电脑CLI。未来手机UI/AI可接入这些能力，本轮不提前实现它们。
+- **CLI 安装与更新**：PyPI（`ios-decrypt-hub` 2.0.0）与 GitHub Releases（桌面端组件包）
+- **手机端安装与更新**：签名 APT 源 `https://ios.decrypthub.com`（Sileo / Zebra）或 [IOSDecryptHub v2.0.0 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.0)
+
+设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager 通过本机接口使用同一设备服务，不依赖电脑 CLI。范围和验证边界见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
 
 ```text
 命令行 ────────┐
@@ -21,17 +24,17 @@ CLI **1.0.0** 匹配越狱完整包 **2.0.0**（iOS15+），产品合同3、IPC3
                                                 Manager本机调用
 ```
 
-## 安装开发候选
+## 安装与更新
 
-在当前源码checkout中使用独立虚拟环境，不覆盖系统已安装CLI。例如Windows：
+推荐直接通过 `uv` 或 `pip` 从 PyPI 安装：
 
-```powershell
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install .
-.venv\Scripts\python.exe -m idh --no-auto-update --help
+```bash
+uv tool install ios-decrypt-hub
+# 或
+pip install --upgrade ios-decrypt-hub
 ```
 
-以下示例的`idh`指该候选环境中的命令；当前公开 PyPI 版本 1.0.0 即该候选，匹配的手机完整包 2.0.0 仍需按同版合同交付。macOS/Linux可使用`.venv/bin/python -m idh`。
+后续可通过 `idh update` 手动检查并升级，或在默认策略下自动检测 PyPI 新版；`idh status --json` 也会输出本地缓存的更新状态（不阻塞请求）。开发调试时可在源码目录使用独立虚拟环境（`python -m venv .venv && .venv/bin/python -m pip install -e ".[dev]"`）。
 
 ## 连接设备
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ios-decrypt-hub"
-version = "1.0.0"
-description = "IOSDecryptHub device application services and MCP adapter"
+version = "2.0.0"
+description = "AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway for IOSDecryptHub"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

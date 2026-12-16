@@ -47,3 +47,16 @@ def test_maybe_auto_update_upgrades(monkeypatch, tmp_path, capsys) -> None:
     assert result["status"] == "upgraded"
     assert calls == ["uv"]
     assert "new version available" in capsys.readouterr().err
+
+
+def test_cached_update_status_reads_settings_without_network(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("IDH_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    from idh.settings import update_settings
+    update_settings(last_update_version="9.9.9", auto_update=True)
+    cached = selfupdate.cached_update_status()
+    assert cached == {
+        "current": __version__,
+        "latest": "9.9.9",
+        "updateAvailable": True,
+        "autoUpdate": True,
+    }

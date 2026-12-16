@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from . import __version__
 from .http_mcp import probe_endpoint
 from .models import AppEndpoint
+from .selfupdate import cached_update_status
 
 
 def status(endpoints: list[AppEndpoint], *, timeout: float = 3.0) -> dict:
@@ -29,4 +30,5 @@ def status(endpoints: list[AppEndpoint], *, timeout: float = 3.0) -> dict:
                         "bundle": endpoint.bundle_id, "pid": endpoint.properties.get("pid"),
                         "device": endpoint.device_key})
     return {"schemaVersion": 1, "component": "idh", "version": __version__,
-            "checkedAt": datetime.now(timezone.utc).isoformat(), "connections": connections, "targets": targets}
+            "checkedAt": datetime.now(timezone.utc).isoformat(), "update": cached_update_status(),
+            "connections": connections, "targets": targets}

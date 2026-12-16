@@ -11,7 +11,7 @@ def call(server, method, params=None, identity=1):
 def test_mcp_is_owned_by_cli_not_proxying_phone_initialization():
     app, native = service()
     result = call(DeviceMCPServer(app), "initialize", {"protocolVersion": "2025-03-26"})["result"]
-    assert result["serverInfo"] == {"name": "idh", "version": "1.0.0"}
+    assert result["serverInfo"] == {"name": "idh", "version": "2.0.0"}
     assert result["protocolVersion"] == "2025-03-26"
     assert not native.calls
 
