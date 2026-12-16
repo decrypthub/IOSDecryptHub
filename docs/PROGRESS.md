@@ -1,3 +1,9 @@
+# 2026-12-16 v2.0.0 正式发布收尾
+
+- 基于已双机验收的 2.0.0 冻结运行基线（Rootless `bd96b811...4a4a10e6`、RootHide `2517cb42...15e049`；本轮未修改任何原生运行时代码与已验收二进制字节），发布 `IOSDecryptHub v2.0.0` GitHub Release（保留 `releases/latest` 指向 `v1.27.5` 以兼容旧单引擎更新器）并同步签名 APT 源（`https://ios.decrypthub.com`）与官网。
+- 配套电脑端 `idh-cli` 升至 `2.0.0`（移除桌面 Web 面板、面向 AI Agent 的标准 MCP + CLI，松绑同协议 `2.x.y` 跨端小版本匹配）并同步发布至 PyPI 与 GitHub Component Release；两仓 `contracts/idh-device-v1.json` 保持逐字节一致。
+- 历史双机验收范围与限制继续以 2026-11-30 / 2026-11-28 记录为准，不将本次文档/合同元数据收尾表述为新的真机复测。
+
 # 2026-11-28 phase30 补验与限定交付
 
 ## 2026-11-30：监听架构门定向修正（隔离分支，不发布）
