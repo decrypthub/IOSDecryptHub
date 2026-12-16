@@ -361,3 +361,15 @@ BOOL DHOpenPackageManager(void) {
     }
     return NO;
 }
+
+BOOL DHOpenAddRepoSource(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    for (NSString *address in @[
+        @"sileo://source/https://ios.decrypthub.com/",
+        @"zbra://sources/add/https://ios.decrypthub.com/",
+    ]) {
+        NSURL *url = [NSURL URLWithString:address];
+        if ([app canOpenURL:url]) { [app openURL:url options:@{} completionHandler:nil]; return YES; }
+    }
+    return NO;
+}

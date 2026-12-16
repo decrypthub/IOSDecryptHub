@@ -12,9 +12,9 @@
 
 IOSDecryptHub 是一把面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器：手机端以常驻服务 `idhjd` + App 内采集引擎提供加解密审计、Hook、Trace、反汇编、文件、符号与砸壳能力，电脑端通过 `idh-cli` 将全部逆向与分析能力直接交给 AI Agent（标准 MCP + CLI）。
 
-[v2.0.0 完整包](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.0) 提供 Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）两种架构（iOS 15+）。添加 [签名 APT 源](https://ios.decrypthub.com/) 并在 Sileo 或 Zebra 安装或更新 `IOSDecryptHub`，Manager、Loader、daemon、Agent 与资源随整包同步更新。
+[v2.0.1 完整包](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.1) 提供 Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）两种架构（iOS 15+）。添加 [签名 APT 源](https://ios.decrypthub.com/) 并在 Sileo 或 Zebra 安装或更新 `IOSDecryptHub`，Manager、Loader、daemon、Agent 与资源随整包同步更新。
 
-在 Manager 为目标应用开启注入后启动或重启应用；电脑端安装 [ios-decrypt-hub 2.0.0](https://pypi.org/project/ios-decrypt-hub/2.0.0/)（`uv tool install ios-decrypt-hub` 或 `pip install ios-decrypt-hub`），通过 USB 或显式开启的 LAN 连接 `idhjd` 后启动 `idh mcp` 即可由 AI Agent 驱动全套分析能力。
+在 Manager 为目标应用开启注入后启动或重启应用；电脑端安装 [ios-decrypt-hub 2.0.1](https://pypi.org/project/ios-decrypt-hub/2.0.1/)（`uv tool install ios-decrypt-hub` 或 `pip install ios-decrypt-hub`），通过 USB 或显式开启的 LAN 连接 `idhjd` 后启动 `idh mcp` 即可由 AI Agent 驱动全套分析能力。
 
 源码和问题反馈：[本仓 Issues](https://github.com/decrypthub/IOSDecryptHub/issues)。巨魔设备请使用 [巨魔版下载与说明](https://github.com/decrypthub/IOSDecryptHubTrollStore)。
 

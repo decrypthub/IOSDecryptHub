@@ -44,4 +44,7 @@ NSComparisonResult DHCompareVersions(NSString *left, NSString *right);
 /// 打开系统包管理器，由它完成完整 deb 的安装/更新。
 BOOL DHOpenPackageManager(void);
 
+/// 一键唤起 Sileo 或 Zebra 添加官方越狱源（https://ios.decrypthub.com/）。
+BOOL DHOpenAddRepoSource(void);
+
 NS_ASSUME_NONNULL_END

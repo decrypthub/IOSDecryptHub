@@ -1,3 +1,9 @@
+# 2026-12-16 v2.0.1 卸载清理、更新红点与一键加源优化
+
+- **干净卸载与生命周期收口（`build_deb.sh`）**：新增 `DEBIAN/prerm`（删文件前按服务名 `bootout` 停用 `com.iosdecrypthub.updated` 与 `com.iosdecrypthub.sessions` 并清理 `/private/var/run/idhjd-v1.sock`）；`DEBIAN/postrm` 在 `remove`/`purge` 时补齐 `uicache -u`（失败回退 `uicache -a`）即时移除桌面图标并清理缓存 `/var/mobile/Library/Caches/com.iosdecrypthub` 与 `/var/log/iosdecrypthub-updated.log`；`remove`/`upgrade` 继续保留 `/private/var/db/idhjd-v1` 与用户 scope，`purge` 彻底清净。新增 `tests/package_lifecycle_test.py` 覆盖 `upgrade`/`remove`/`purge` 三场景。
+- **Manager 更新感知与一键加源**：`DHRootViewController` 设置图标增加新版本红点提示（监听 `DH_NOTIFY_STATE`）；`DHConfigStore` / `DHSettingsViewController` 新增一键唤起 Sileo（`sileo://source/...`）或 Zebra（`zbra://sources/add/...`）添加官方越狱源入口（无包管理器时自动复制源地址）。
+- **验证边界说明**：已通过 Mac Xcode iOS SDK 双架构（Rootless `arm64` + RootHide `arm64/arm64e`）完整 `make deb` 编译、签名、Mach-O/控制脚本/架构门禁及 macOS 原生回归测试；本轮测试手机离线未接入，真机实装卸载回执待设备在线后补验，不将主机/SDK 编译冒充为真机复测。
+
 # 2026-12-16 v2.0.0 正式发布收尾
 
 - 基于已双机验收的 2.0.0 冻结运行基线（Rootless `bd96b811...4a4a10e6`、RootHide `2517cb42...15e049`；本轮未修改任何原生运行时代码与已验收二进制字节），发布 `IOSDecryptHub v2.0.0` GitHub Release（保留 `releases/latest` 指向 `v1.27.5` 以兼容旧单引擎更新器）并同步签名 APT 源（`https://ios.decrypthub.com`）与官网。

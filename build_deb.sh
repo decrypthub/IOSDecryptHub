@@ -408,18 +408,39 @@ exit 0
 POSTINST
     chmod 0755 "$STAGE/DEBIAN/postinst"
 
+    cat > "$STAGE/DEBIAN/prerm" << PRERM
+#!/bin/sh
+set -e
+if [ "\$1" = "remove" ] || [ "\$1" = "deconfigure" ]; then
+    LAUNCHD_PLIST="${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.updated.plist"
+    if command -v launchctl >/dev/null 2>&1; then
+        launchctl bootout system/com.iosdecrypthub.updated 2>/dev/null || launchctl bootout system "\$LAUNCHD_PLIST" 2>/dev/null || true
+        launchctl bootout system/com.iosdecrypthub.sessions 2>/dev/null || true
+    fi
+    rm -f /private/var/run/idhjd-v1.sock 2>/dev/null || true
+fi
+exit 0
+PRERM
+    chmod 0755 "$STAGE/DEBIAN/prerm"
+
     cat > "$STAGE/DEBIAN/postrm" << POSTRM
 #!/bin/sh
 set -e
-if [ "\$1" = "remove" ]; then
-    LAUNCHD_PLIST="${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.updated.plist"
+if [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then
     if command -v launchctl >/dev/null 2>&1; then
-        launchctl bootout system "\$LAUNCHD_PLIST" 2>/dev/null || true
+        launchctl bootout system/com.iosdecrypthub.updated 2>/dev/null || true
         launchctl bootout system/com.iosdecrypthub.sessions 2>/dev/null || true
+    fi
+    rm -f /private/var/run/idhjd-v1.sock 2>/dev/null || true
+    rm -rf /var/mobile/Library/Caches/com.iosdecrypthub 2>/dev/null || true
+    rm -f /var/log/iosdecrypthub-updated.log 2>/dev/null || true
+    if command -v uicache >/dev/null 2>&1; then
+        uicache -u "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || uicache -a 2>/dev/null || true
     fi
 fi
 if [ "\$1" = "purge" ]; then
     rm -rf "${PREFIX}/usr/lib/IOSDecryptHub"
+    rm -rf /private/var/db/idhjd-v1
     rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
     rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist"
 fi
@@ -457,7 +478,7 @@ POSTRM
     find "$PKG_STAGE" -type d -exec chmod 0755 {} +
     find "$PKG_STAGE" -type f -exec chmod 0644 {} +
     chmod 0755 "$PKG_STAGE/DEBIAN"
-    chmod 0755 "$PKG_STAGE/DEBIAN"/postinst "$PKG_STAGE/DEBIAN"/postrm
+    chmod 0755 "$PKG_STAGE/DEBIAN"/prerm "$PKG_STAGE/DEBIAN"/postinst "$PKG_STAGE/DEBIAN"/postrm
     chmod 0755 "$PKG_STAGE/${PREFIX}/Applications/$APP_NAME.app/$APP_NAME"
     chmod 0755 "$PKG_STAGE/${PREFIX}/usr/lib/IOSDecryptHub/$DAEMON_BIN"
     chmod 0755 "$PKG_STAGE/${PREFIX}/usr/lib/IOSDecryptHub/updated.sh"

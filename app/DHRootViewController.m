@@ -5,6 +5,8 @@
 #import "DHManagerState.h"
 #import "../src/session/idh_session_ipc.h"
 #import "DHSettingsViewController.h"
+#import "DHConfigStore.h"
+#import "dh_shared.h"
 #import "DHAppEnumerator.h"
 #import <math.h>
 
@@ -78,7 +80,14 @@
 @end
 
 @interface DHRootViewController () <UISearchResultsUpdating>
+- (void)refreshUpdateBadge;
 @end
+static void dh_root_updater_state_changed(__unused CFNotificationCenterRef center,
+    __unused void *observer, __unused CFStringRef name,
+    __unused const void *object, __unused CFDictionaryRef info) {
+    DHRootViewController *vc=(__bridge DHRootViewController *)observer;
+    dispatch_async(dispatch_get_main_queue(), ^{ [vc refreshUpdateBadge]; });
+}
 @implementation DHRootViewController {
     NSArray<NSDictionary *> *_apps;
     NSArray<NSDictionary *> *_visible;
@@ -87,6 +96,7 @@
     UISearchController *_search;
     DHManagerAppFilterControl *_filter;
     UIView *_filterHeader;
+    UIView *_settingsBadge;
     dispatch_queue_t _requests;
     NSTimer *_timer;
     NSMutableSet<NSString *> *_saving;
@@ -108,7 +118,23 @@
     _filter.selectedSegmentIndex=0;
     [_filter addTarget:self action:@selector(filterChanged) forControlEvents:UIControlEventValueChanged];
     [self updateFilterLayout];
-    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"gearshape"] style:UIBarButtonItemStylePlain target:self action:@selector(openSettings)];
+    UIButton *settingsBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+    [settingsBtn setImage:[UIImage systemImageNamed:@"gearshape"] forState:UIControlStateNormal];
+    settingsBtn.frame=CGRectMake(0, 0, 34, 34);
+    settingsBtn.accessibilityLabel=@"设置";
+    [settingsBtn addTarget:self action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
+    _settingsBadge=[[UIView alloc] initWithFrame:CGRectMake(23, 5, 8, 8)];
+    _settingsBadge.backgroundColor=UIColor.systemRedColor;
+    _settingsBadge.layer.cornerRadius=4;
+    _settingsBadge.userInteractionEnabled=NO;
+    _settingsBadge.hidden=YES;
+    [settingsBtn addSubview:_settingsBadge];
+    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithCustomView:settingsBtn];
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge const void *)self, dh_root_updater_state_changed,
+        (__bridge CFStringRef)DH_NOTIFY_STATE, NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
+    [self refreshUpdateBadge];
     _search=[[UISearchController alloc] initWithSearchResultsController:nil];
     _search.searchResultsUpdater=self; _search.obscuresBackgroundDuringPresentation=NO;
     _search.searchBar.placeholder=@"搜索应用名称或 Bundle ID";
@@ -143,9 +169,21 @@
     if (![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) [self updateFilterLayout];
 }
 - (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated]; [self refresh];
+    [super viewWillAppear:animated]; [self refreshUpdateBadge]; [self refresh];
     __weak typeof(self) weakSelf=self;
     _timer=[NSTimer scheduledTimerWithTimeInterval:4 repeats:YES block:^(__unused NSTimer *t){[weakSelf refresh];}];
+}
+- (void)dealloc {
+    CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge const void *)self, (__bridge CFStringRef)DH_NOTIFY_STATE, NULL);
+}
+- (void)refreshUpdateBadge {
+    NSString *pending=DHPendingUpdateVersion();
+    BOOL hasUpdate=pending.length>0;
+    _settingsBadge.hidden=!hasUpdate;
+    self.navigationItem.rightBarButtonItem.customView.accessibilityLabel=hasUpdate
+        ? [NSString stringWithFormat:@"设置（发现新版本 %@）", pending]
+        : @"设置";
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated]; [_timer invalidate]; _timer=nil;

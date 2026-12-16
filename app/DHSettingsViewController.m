@@ -91,7 +91,7 @@ static void dh_settings_state_changed(__unused CFNotificationCenterRef center,
 
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case DHSectionUpdate: return self.hasUpdateRow ? 3 : 2;   // 检查更新 /[安装新版本]/ 历史版本
+        case DHSectionUpdate: return self.hasUpdateRow ? 4 : 3;   // 检查更新 /[安装新版本]/ 历史版本 / 添加越狱源
         case DHSectionAbout:  return 2 + (NSInteger)dh_social_rows().count;   // 公众号 + 社群 + 版本
         default: return 0;
     }
@@ -143,7 +143,9 @@ static void dh_settings_state_changed(__unused CFNotificationCenterRef center,
         if (self.hasUpdateRow && indexPath.row == 1) {
             return [self actionCell:@"在包管理器中更新" image:nil enabled:!self.working];
         }
-        return [self actionCell:@"历史版本" image:nil enabled:!self.working];
+        NSInteger versionsRow = self.hasUpdateRow ? 2 : 1;
+        if (indexPath.row == versionsRow) return [self actionCell:@"历史版本" image:nil enabled:!self.working];
+        return [self actionCell:@"添加官方越狱源（Sileo / Zebra）" image:nil enabled:!self.working];
     }
     if (indexPath.row == 0) {   // 公众号：整行图，点一下复制账号名
         UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:@"follow"];
@@ -225,7 +227,12 @@ static void dh_settings_state_changed(__unused CFNotificationCenterRef center,
     if (indexPath.section == DHSectionUpdate) {
         if (indexPath.row == 0) { [self checkUpdate]; return; }
         if (self.hasUpdateRow && indexPath.row == 1) { [self installUpdate]; return; }
-        [self.navigationController pushViewController:[[DHVersionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+        NSInteger versionsRow = self.hasUpdateRow ? 2 : 1;
+        if (indexPath.row == versionsRow) {
+            [self.navigationController pushViewController:[[DHVersionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+            return;
+        }
+        [self addRepoSource];
     }
 }
 
@@ -263,6 +270,16 @@ static void dh_settings_state_changed(__unused CFNotificationCenterRef center,
     if (DHOpenPackageManager()) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"通过包管理器更新"
         message:@"请在 Sileo 或 Zebra 添加 https://ios.decrypthub.com，搜索 IOSDecryptHub 安装完整更新。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)addRepoSource {
+    if (DHOpenAddRepoSource()) return;
+    [UIPasteboard generalPasteboard].string = @"https://ios.decrypthub.com/";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已复制官方越狱源地址"
+        message:@"未检测到 Sileo 或 Zebra。已复制 https://ios.decrypthub.com/，请在你的包管理器中手动添加源。"
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
