@@ -424,7 +424,15 @@ if [ "\$1" = "remove" ] || [ "\$1" = "deconfigure" ]; then
     if command -v uicache >/dev/null 2>&1; then
         uicache -u "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || true
     fi
-    rm -f /private/var/run/idhjd-v1.sock 2>/dev/null || true
+    # RootHide 下 dpkg 脚本跑在 jbroot 内，真实 iOS 根文件系统挂载在 /rootfs
+    ROOT_BASES="/"
+    if [ -d "/rootfs/private/var" ]; then
+        ROOT_BASES="/ /rootfs"
+    fi
+    for _BASE in \$ROOT_BASES; do
+        _B="\${_BASE%/}"
+        rm -f "\${_B}/private/var/run/idhjd-v1.sock" 2>/dev/null || true
+    done
 fi
 exit 0
 PRERM
@@ -433,16 +441,25 @@ PRERM
     cat > "$STAGE/DEBIAN/postrm" << POSTRM
 #!/bin/sh
 set -e
+ROOT_BASES="/"
+if [ -d "/rootfs/private/var" ]; then
+    ROOT_BASES="/ /rootfs"
+fi
 if [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then
     if command -v launchctl >/dev/null 2>&1; then
         launchctl bootout system/com.iosdecrypthub.updated 2>/dev/null || true
         launchctl bootout system/com.iosdecrypthub.sessions 2>/dev/null || true
     fi
-    rm -f /private/var/run/idhjd-v1.sock 2>/dev/null || true
-    rm -rf /var/mobile/Library/Caches/com.iosdecrypthub 2>/dev/null || true
-    rm -f /var/log/iosdecrypthub-updated.log 2>/dev/null || true
-    rm -f /var/log/iosdecrypthub-sessions.log 2>/dev/null || true
-    rm -f /var/mobile/Library/Preferences/com.iosdecrypthub.updated.lock 2>/dev/null || true
+    for _BASE in \$ROOT_BASES; do
+        _B="\${_BASE%/}"
+        rm -f "\${_B}/private/var/run/idhjd-v1.sock" 2>/dev/null || true
+        rm -rf "\${_B}/var/mobile/Library/Caches/com.iosdecrypthub" 2>/dev/null || true
+        rm -rf "\${_B}/var/mobile/Library/Caches/com.iosdecrypthub.manager" 2>/dev/null || true
+        rm -f "\${_B}/var/log/iosdecrypthub-updated.log" 2>/dev/null || true
+        rm -f "\${_B}/var/log/iosdecrypthub-sessions.log" 2>/dev/null || true
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.updated.lock" 2>/dev/null || true
+        rm -f "\${_B}/var/log/com.iosdecrypthub.updated.lock" 2>/dev/null || true
+    done
     rm -f "${PREFIX}/var/log/com.iosdecrypthub.updated.lock" 2>/dev/null || true
     if command -v uicache >/dev/null 2>&1; then
         uicache -u "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || uicache -a 2>/dev/null || true
@@ -450,11 +467,20 @@ if [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then
 fi
 if [ "\$1" = "purge" ]; then
     rm -rf "${PREFIX}/usr/lib/IOSDecryptHub"
-    rm -rf /private/var/db/idhjd-v1
-    rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
-    rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist"
-    rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.updater.state.plist"
     rm -f "${PREFIX}/var/log/com.iosdecrypthub.updater.state.plist"
+    rm -f "${PREFIX}/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
+    rm -f "${PREFIX}/var/mobile/Library/Preferences/com.iosdecrypthub.manager.plist"
+    for _BASE in \$ROOT_BASES; do
+        _B="\${_BASE%/}"
+        rm -rf "\${_B}/private/var/db/idhjd-v1"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.manager.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.updater.state.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.enabledBundles.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences"/.idh-scope-* 2>/dev/null || true
+        rm -f "\${_B}/var/log/com.iosdecrypthub.updater.state.plist"
+    done
 fi
 exit 0
 POSTRM
