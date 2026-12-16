@@ -16,6 +16,7 @@ from .device_api import DeviceClient, DeviceError
 from .application import ApplicationService
 from .archive_export import export_archive_file
 from .device_mcp import DeviceMCPServer
+from .doctor import format_doctor_report, run_doctor
 from .config import (
     clear_endpoints,
     config_path,
@@ -36,7 +37,7 @@ from .gateway import (
 from .http_mcp import MCPHTTPClient, MCPTransportError
 
 from .models import AppEndpoint
-from .prompts import maybe_update_prompts
+from .prompts import PromptStore, maybe_update_prompts
 from .selfupdate import (
     check_for_update,
     detect_install_method,
@@ -180,6 +181,16 @@ def build_parser() -> argparse.ArgumentParser:
     settings.add_argument("--update-interval", type=float, metavar="SECONDS", help="seconds between auto-update checks")
     settings.add_argument("--prompt-interval", type=float, metavar="SECONDS", help="seconds between prompt/skill refreshes")
     settings.add_argument("--prompt-registry", metavar="URL", help="prompt/skill registry index URL")
+
+    doctor = subparsers.add_parser("doctor", help="diagnose local runtime, USB, device contract, and MCP readiness")
+    doctor.add_argument("--json", action="store_true", help="output diagnostics as JSON")
+    doctor.add_argument("--check-update", action="store_true", help="query PyPI live for the latest idh version")
+    doctor.add_argument("--timeout", type=float, default=PROBE_TIMEOUT, help="HTTP/USB probe timeout in seconds")
+    _add_endpoint_options(doctor)
+
+    skills = subparsers.add_parser("skills", help="list or read bundled/hot-updated reverse-engineering skills")
+    skills.add_argument("name", nargs="?", help="skill name to print; omit to list all skills")
+    skills.add_argument("--json", action="store_true", help="output skills as JSON")
     return parser
 
 
@@ -766,6 +777,43 @@ def _run_settings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_doctor(args: argparse.Namespace) -> int:
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    report = run_doctor(
+        endpoints,
+        timeout=args.timeout,
+        check_update=bool(args.check_update),
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_doctor_report(report))
+    return 0 if report["status"] != "error" else 1
+
+
+def _run_skills(args: argparse.Namespace) -> int:
+    store = PromptStore()
+    if args.name:
+        body = store.get_skill(args.name)
+        if body is None:
+            print(f"idh: unknown skill: {args.name}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"name": args.name, "content": body}, ensure_ascii=False, indent=2))
+        else:
+            print(body)
+        return 0
+    items = store.list_skills()
+    if args.json:
+        print(json.dumps({"skills": items, "count": len(items), "updatedAt": store.index().get("updated_at", "")}, ensure_ascii=False, indent=2))
+        return 0
+    for item in items:
+        print(f"{item['name']}  —  {item['title']}")
+        if item.get("description"):
+            print(f"    {item['description']}")
+    return 0
+
+
 def _run_auto_update(args: argparse.Namespace) -> None:
     if getattr(args, "no_auto_update", False):
         return
@@ -793,7 +841,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(_normalize_argv(sys.argv[1:] if argv is None else argv))
     try:
-        if args.command not in {"update", "settings", "status", "tools"} and not getattr(args, "json", False):
+        if args.command not in {"update", "settings", "status", "tools", "doctor", "skills"} and not getattr(args, "json", False):
             _run_auto_update(args)
         if args.command == "connect":
             return _run_connect(args)
@@ -817,6 +865,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_update(args)
         if args.command == "settings":
             return _run_settings(args)
+        if args.command == "doctor":
+            return _run_doctor(args)
+        if args.command == "skills":
+            return _run_skills(args)
     except ValueError as exc:
         print(f"idh: {exc}", file=sys.stderr)
         return 2

@@ -87,7 +87,7 @@ def test_real_cli_and_stdio_mcp_use_same_domain_service_and_never_phone_mcp(phon
     assert mcp.returncode == 0, mcp.stderr
     replies = [json.loads(line) for line in mcp.stdout.splitlines()]
     assert replies[0]["result"]["serverInfo"]["name"] == "idh"
-    assert len(replies[1]["result"]["tools"]) == 5
+    assert len(replies[1]["result"]["tools"]) == 7
     assert replies[2]["result"]["structuredContent"] == json.loads(invocation.stdout)
     assert all(path == "/api/device" and "Authorization" not in headers for path, headers in requests)
     assert not (tmp_path / "connections.json").exists()
@@ -140,4 +140,4 @@ def test_known_offline_device_keeps_cli_mcp_identity_instead_of_app_proxy(monkey
     initialize = captured[0]({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     assert initialize["result"]["serverInfo"]["name"] == "idh"
     listing = captured[0]({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len(listing["result"]["tools"]) == 5
+    assert len(listing["result"]["tools"]) == 7

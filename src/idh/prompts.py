@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .settings import load_settings, update_settings
+from .settings import DEFAULT_PROMPT_REGISTRY, load_settings, update_settings
 
 PROMPT_CACHE_ENV = "IDH_PROMPT_CACHE"
 INDEX_VERSION = 1
@@ -103,8 +103,22 @@ class PromptStore:
             return None
         return data if isinstance(data, dict) else None
 
+    def _prefer_cache(self) -> bool:
+        cached = self._cached_index()
+        if not cached:
+            return False
+        bundled = self._bundled_index()
+        if not bundled:
+            return True
+        source_registry = cached.get("source_registry")
+        if isinstance(source_registry, str) and source_registry and source_registry != DEFAULT_PROMPT_REGISTRY:
+            return True
+        cached_at = str(cached.get("updated_at") or "")
+        bundled_at = str(bundled.get("updated_at") or "")
+        return cached_at >= bundled_at
+
     def index(self) -> dict[str, Any]:
-        data = self._cached_index() or self._bundled_index() or {}
+        data = (self._cached_index() if self._prefer_cache() else self._bundled_index()) or self._bundled_index() or {}
         skills = data.get("skills")
         return {
             "version": data.get("version", INDEX_VERSION),
@@ -114,13 +128,15 @@ class PromptStore:
         }
 
     def instructions(self) -> str:
-        cached = _read_text(self.cache / "instructions.md")
-        if cached and cached.strip():
-            return cached.strip()
+        if self._prefer_cache():
+            cached = _read_text(self.cache / "instructions.md")
+            if cached and cached.strip():
+                return cached.strip()
         try:
             bundled = _bundled_path("instructions.md").read_text(encoding="utf-8")
         except (OSError, UnicodeError, FileNotFoundError):
-            return BUNDLED_INSTRUCTIONS
+            cached = _read_text(self.cache / "instructions.md")
+            return (cached.strip() if cached else "") or BUNDLED_INSTRUCTIONS
         return bundled.strip() or BUNDLED_INSTRUCTIONS
 
     def list_skills(self) -> list[dict[str, Any]]:
@@ -143,14 +159,22 @@ class PromptStore:
     def get_skill(self, name: str) -> str | None:
         if not name or "/" in name or "\\" in name or name.startswith("."):
             return None
-        cached = _read_text(self.cache / "skills" / f"{name}.md")
-        if cached and cached.strip():
-            return cached.strip()
+        prefer_cache = self._prefer_cache()
+        if prefer_cache:
+            cached = _read_text(self.cache / "skills" / f"{name}.md")
+            if cached and cached.strip():
+                return cached.strip()
         try:
             bundled = _bundled_path("skills").joinpath(f"{name}.md").read_text(encoding="utf-8")
+            if bundled.strip():
+                return bundled.strip()
         except (OSError, UnicodeError, FileNotFoundError):
-            return None
-        return bundled.strip() or None
+            pass
+        if not prefer_cache:
+            cached = _read_text(self.cache / "skills" / f"{name}.md")
+            if cached and cached.strip():
+                return cached.strip()
+        return None
 
     def update(self, *, timeout: float = 5.0) -> dict[str, Any]:
         settings = load_settings()
@@ -201,7 +225,9 @@ class PromptStore:
                 _atomic_write(self.cache / "skills" / f"{name}.md", content)
                 updated.append(f"skills/{name}")
 
-        _atomic_write(self.cache / "index.json", json.dumps(index, ensure_ascii=False, indent=2))
+        index_to_save = dict(index)
+        index_to_save["source_registry"] = registry
+        _atomic_write(self.cache / "index.json", json.dumps(index_to_save, ensure_ascii=False, indent=2))
         update_settings(last_prompt_check=time.time())
         return {"status": "updated", "updated": updated, "updated_at": index.get("updated_at", "")}
 

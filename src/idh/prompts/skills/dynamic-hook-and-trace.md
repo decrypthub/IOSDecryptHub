@@ -1,0 +1,25 @@
+# 动态 Hook 与 QBDI 原调用现场 Trace
+
+适用场景：被动捕获不足以看清私有 C/C++/ObjC 函数入参、返回值、内存缓冲或内部执行指令流时，按最小侵入原则逐级升级观测手段。
+
+## 1. 严格按侵入度从低到高选择手段
+
+1. **导入符号优先（`hook_import`）**：目标符号在 `list_imports` 中时优先使用（fishhook，开销低、无代码页改写），支持 `capture_memory` 在返回前拷贝缓冲区。
+2. **ObjC 方法次之（`hook_method`）**：先用 `find_objc_methods` / `objc_resolve_imp` 确认类与选择器，再挂方法 Hook 查看 `self`、`arg` 与返回值。
+3. **Inline Hook（`hook_inline`）**：仅在静态链接函数或无导入表入口时使用；必须绑定当前 `bundleId` + `processGeneration`，先用 `disassemble_function` 核对真实函数入口与指令长度。
+4. **QBDI 原调用现场 Trace（`trace_live_arm` / `trace_live_read` / `trace_live_cancel`）**：用于需要观察白盒/混淆/自研算法内部寄存器与指令流的极少数核心函数。
+
+> 所有装 Hook、启 Trace 均为状态修改操作，必须在用户明确意图下传 `allow_mutation=true`，且先用 `idh_list_capabilities(detail:"full")` 核对当前设备的真实参数 schema。
+
+## 2. 安装前核对与防误伤
+
+- 先调用 `get_capabilities` / `get_capture_coverage` 与 `list_hooks` 确认当前进程支持该后端且未重复挂钩。
+- 避免对极高频底层基础函数（如全局 `malloc` / `objc_msgSend`）无过滤挂重型 Hook 或全量 Trace，否则会迅速打满事件预算或拖慢宿主进程。
+- 使用 `trace_live_arm` 时明确设置合理的指令/记录预算，命中读取后及时确认是否需要 `trace_live_cancel`。
+- 对原生栈展开有特殊需求时，可先查 `get_unwind_state`，不要把异常展开/longjmp 视为 QBDI 透明支持路径。
+
+## 3. 读取结果与善后清理
+
+1. 用 `wait_events` / `query_events` / `get_call` 读取结构化命中记录，确认入参、返回与 `caller`。
+2. `trace_live_read` 拉取原线程 Trace 记录时，同时检查预算截断标志与错误字段，不能把截断样本写成“完整执行路径”。
+3. 分析完成后，主动提示用户是否执行 `unhook` / `trace_live_cancel` 清理临时钩子，保持目标进程干净。

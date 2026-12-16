@@ -8,11 +8,13 @@ IDH 是面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器。
 
 IDH 专供桌面 Agent / AI Agent 设计和调用：把全部 iOS 运行时取证、逆向与分析能力直接交给 AI Agent（这里的 Agent 指电脑侧自动化/AI 客户端，不是注入在 iOS App 内的运行 Agent）。设备能力、连接、导出与 MCP 全部保留，电脑侧交互面收敛为标准 MCP 与命令行。
 
-## 正式版本（2.0.0）
+## 正式版本（2.0.1）
 
-CLI **2.0.0** 匹配越狱完整包 **2.0.x**（iOS 15+），产品合同 3、IPC 3、设备 API 1、完整设置 schema 2。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
+CLI **2.0.1** 匹配越狱完整包 **2.0.x**（iOS 15+），产品合同 3、IPC 3、设备 API 1、完整设置 schema 2。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
 
-- **CLI 安装与更新**：PyPI（`ios-decrypt-hub` 2.0.0）与 GitHub Releases（桌面端组件包）
+- **5 分钟实战上手**：见 [QUICKSTART.md](QUICKSTART.md)（含一键自检 `idh doctor`、Claude Code / Codex MCP 配置与 AI 逆向 Prompt 示例）
+- **内置 7 套 AI 逆向与取证 Skill**：`idh skills` 或 MCP `idh_list_skills` / `idh_get_skill`（自动 6 小时热更新）
+- **CLI 安装与更新**：PyPI（`ios-decrypt-hub` 2.0.1）与 GitHub Releases（桌面端组件包）
 - **手机端安装与更新**：签名 APT 源 `https://ios.decrypthub.com`（Sileo / Zebra）或 [IOSDecryptHub v2.0.0 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.0)
 
 设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager 通过本机接口使用同一设备服务，不依赖电脑 CLI。范围和验证边界见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
@@ -34,7 +36,7 @@ uv tool install ios-decrypt-hub
 pip install --upgrade ios-decrypt-hub
 ```
 
-后续可通过 `idh update` 手动检查并升级，或在默认策略下自动检测 PyPI 新版；`idh status --json` 也会输出本地缓存的更新状态（不阻塞请求）。开发调试时可在源码目录使用独立虚拟环境（`python -m venv .venv && .venv/bin/python -m pip install -e ".[dev]"`）。
+后续可通过 `idh doctor --check-update` 一键自检连接与版本、`idh skills` 查看内置逆向技能、`idh update` 手动检查并升级，或在默认策略下自动检测 PyPI 新版；`idh status --json` 也会输出本地缓存的更新状态（不阻塞请求）。开发调试时可在源码目录使用独立虚拟环境（`python -m venv .venv && .venv/bin/python -m pip install -e ".[dev]"`）。
 
 ## 连接设备
 

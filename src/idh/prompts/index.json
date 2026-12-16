@@ -1,13 +1,56 @@
 {
   "version": 1,
-  "updated_at": "2026-09-19T12:00:00Z",
+  "updated_at": "2026-12-16T09:45:00Z",
   "instructions": "instructions.md",
   "skills": [
     {
       "name": "static-linked-crypto",
       "title": "静态链接加密库逆向",
       "description": "标准 crypto hook 全空时，用 capture_memory 在「指针 + 长度」导入处抓 key 的通用方法。",
-      "file": "skills/static-linked-crypto.md"
+      "file": "skills/static-linked-crypto.md",
+      "sha256": "55f418ada5d133fd94a823fde77ec1deed912f19b269736d84a7b59906a56993"
+    },
+    {
+      "name": "signature-and-token-recovery",
+      "title": "接口签名与 Token 算法定位闭环",
+      "description": "从网络请求锚点出发，同窗关联密码学原语、核验调用栈因果并完成多样本离线复算闭环。",
+      "file": "skills/signature-and-token-recovery.md",
+      "sha256": "a7a79a87fecd7ca871582e9e1325cee60823e1b1df37f3feb96859768102e1b6"
+    },
+    {
+      "name": "dynamic-hook-and-trace",
+      "title": "动态 Hook 与 QBDI 原调用现场 Trace",
+      "description": "按导入符号 → ObjC 方法 → Inline Hook → QBDI 现场 Trace 由浅入深安全挂载观测与清理。",
+      "file": "skills/dynamic-hook-and-trace.md",
+      "sha256": "49506e302fcc0f9bc04800dea2c00345d5d81360e840d3d71c4576fcfa7c64e8"
+    },
+    {
+      "name": "async-causal-chain",
+      "title": "异步调用链追踪（GCD / NSOperation / Swift Task）",
+      "description": "追踪跨队列与异步任务的提交/执行关联，严守预算与 unresolved 证据边界。",
+      "file": "skills/async-causal-chain.md",
+      "sha256": "902f1e3e06719d2ba3da54b997f3caed7800666607a6a91ce4186983d8fa5b7d"
+    },
+    {
+      "name": "decrypt-dump-and-xref",
+      "title": "应用砸壳（Mach-O Dump）与静态 Xref 定位",
+      "description": "盘点镜像加密状态、触发按需脱壳，并遵循分页完整扫描规则做字符串/Selector/函数交叉引用。",
+      "file": "skills/decrypt-dump-and-xref.md",
+      "sha256": "f8f4d5ae6c9cfa6a8ef42387212f71b439cae66539e674170856a8e2e9789518"
+    },
+    {
+      "name": "keychain-and-sandbox-forensics",
+      "title": "Keychain 与沙盒文件取证",
+      "description": "结合时点枚举与动态 Hook 审计 Keychain 与沙盒读写，安全导出最小必要取证证据。",
+      "file": "skills/keychain-and-sandbox-forensics.md",
+      "sha256": "e2737bb9b55ac6a318ee97a11655f754694bc67994425191218c126fd7b8633e"
+    },
+    {
+      "name": "webkit-and-network-capture",
+      "title": "WebKit 与网络层取证排查",
+      "description": "排查自定义网络栈盲区，按域名 allowlist 安全启用当前进程 WebKit 主动探针并串联 H5 与原生层。",
+      "file": "skills/webkit-and-network-capture.md",
+      "sha256": "89a45a35c68c3965e28d93c199a97b95bb2922352d411a5e0490e200a9d14988"
     }
   ]
 }

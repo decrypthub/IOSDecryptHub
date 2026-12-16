@@ -12,10 +12,21 @@ def test_bundled_prompt_store(tmp_path) -> None:
     assert "idh_list_skills" in instructions
 
     skills = store.list_skills()
-    assert any(item["name"] == "static-linked-crypto" for item in skills)
-    body = store.get_skill("static-linked-crypto")
-    assert body is not None
-    assert "capture_memory" in body
+    names = {item["name"] for item in skills}
+    expected = {
+        "static-linked-crypto",
+        "signature-and-token-recovery",
+        "dynamic-hook-and-trace",
+        "async-causal-chain",
+        "decrypt-dump-and-xref",
+        "keychain-and-sandbox-forensics",
+        "webkit-and-network-capture",
+    }
+    assert expected <= names
+    for name in expected:
+        body = store.get_skill(name)
+        assert body is not None and len(body) > 100
+    assert "capture_memory" in (store.get_skill("static-linked-crypto") or "")
 
 
 def test_prompt_store_update_from_registry(monkeypatch, tmp_path) -> None:
@@ -50,3 +61,23 @@ def test_prompt_store_rejects_path_traversal(tmp_path) -> None:
     store = PromptStore(cache=tmp_path)
     assert store.get_skill("../secret") is None
     assert store.get_skill("..") is None
+
+
+def test_newer_bundled_skills_override_stale_default_cache(tmp_path) -> None:
+    cache = tmp_path / "stale-cache"
+    cache.mkdir(parents=True)
+    (cache / "index.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "updated_at": "2026-09-19T12:00:00Z",
+                "instructions": "instructions.md",
+                "skills": [{"name": "static-linked-crypto", "file": "skills/static-linked-crypto.md"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = PromptStore(cache=cache)
+    names = {item["name"] for item in store.list_skills()}
+    assert "signature-and-token-recovery" in names
+    assert len(names) >= 7

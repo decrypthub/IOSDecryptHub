@@ -9,6 +9,7 @@ from . import __version__
 from .application import ApplicationService
 from .device_api import DeviceError
 from .mcp_protocol import protocol_version
+from .prompts import PromptStore
 
 _CONFIRMATION = {"type": "boolean", "description": "CLI-local confirmation of the user's explicit state-changing request. Not sent to the phone."}
 
@@ -71,8 +72,9 @@ def operation_tool(operation: dict[str, Any], *, confirmation: bool = True) -> d
 
 
 class DeviceMCPServer:
-    def __init__(self, application: ApplicationService):
+    def __init__(self, application: ApplicationService, prompts: PromptStore | None = None):
         self.application = application
+        self.prompts = prompts or PromptStore()
 
     def handle(self, message: Any) -> dict[str, Any] | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
@@ -93,17 +95,17 @@ class DeviceMCPServer:
                 result = {"protocolVersion": protocol_version(requested),
                           "serverInfo": {"name": "idh", "version": __version__},
                           "capabilities": {"tools": {"listChanged": False}},
-                          "instructions": "Use idh_list_capabilities for the current device/process capability catalogue and idh_list_processes for actual bundleId/processGeneration. These discovery tools remain available when no Agent is online; call discovery again after an App starts. Execute device operations through idh_call_operation. State-changing operations require explicit allow_mutation=true; this confirmation is local to the CLI. No MCP is sent to the phone."}
+                          "instructions": "Use idh_list_capabilities for the current device/process capability catalogue and idh_list_processes for actual bundleId/processGeneration. Before non-trivial reverse-engineering or forensic tasks, call idh_list_skills and read the matching playbook via idh_get_skill. Discovery and skill tools remain available when no Agent is online; call discovery again after an App starts. Execute device operations through idh_call_operation. State-changing operations require explicit allow_mutation=true; this confirmation is local to the CLI. No MCP is sent to the phone."}
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
                 # This list is deliberately stable even when Apps start/stop. Clients may cache it.
-                result = {"tools": [self._process_tool(), *self._discovery_tools(), *self._workflow_tools()]}
+                result = {"tools": [self._process_tool(), *self._discovery_tools(), *self._workflow_tools(), *self._skill_tools()]}
             elif method == "tools/call":
                 name, args = params.get("name"), params.get("arguments", {})
                 if not isinstance(name, str) or not isinstance(args, dict):
                     return self._error(identity, -32602, "Invalid tool arguments")
-                tool = next((t for t in [self._process_tool(), *self._discovery_tools(), *self._workflow_tools()]
+                tool = next((t for t in [self._process_tool(), *self._discovery_tools(), *self._workflow_tools(), *self._skill_tools()]
                              if t["name"] == name), None)
                 if tool is None:
                     return self._error(identity, -32602, "Unknown CLI tool; use idh_list_capabilities and idh_call_operation")
@@ -142,6 +144,18 @@ class DeviceMCPServer:
                         forwarded = dict(args)
                         allow_mutation = forwarded.pop("allow_mutation", False)
                         result = mcp_result(self.application.execute(name, forwarded, allow_mutation=allow_mutation))
+                    elif name == "idh_list_skills":
+                        if args:
+                            raise DeviceError("invalid_arguments", status=400)
+                        skills = self.prompts.list_skills()
+                        result = mcp_result({"skills": skills, "count": len(skills),
+                                             "updatedAt": self.prompts.index().get("updated_at", "")})
+                    elif name == "idh_get_skill":
+                        skill_name = args["name"]
+                        body = self.prompts.get_skill(skill_name)
+                        if body is None:
+                            raise DeviceError("skill_not_found", f"Unknown skill: {skill_name}", status=404)
+                        result = mcp_result({"name": skill_name, "content": body})
                     else:
                         raise DeviceError("unknown_cli_tool", "Discover domain operations using idh_list_capabilities and call idh_call_operation", status=404)
                 except DeviceError as error:
@@ -193,6 +207,18 @@ class DeviceMCPServer:
                     "sinceTsMs": {"type": "integer", "minimum": 0}, "untilTsMs": {"type": "integer", "minimum": 0},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+        ]
+
+    @staticmethod
+    def _skill_tools() -> list[dict[str, Any]]:
+        return [
+            {"name": "idh_list_skills", "description": "List bundled and hot-updated iOS reverse-engineering and forensic playbooks (CLI-local, read-only, never contacts the phone).",
+             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}},
+            {"name": "idh_get_skill", "description": "Read a specific iOS reverse-engineering or forensic skill playbook by name before non-trivial analysis (CLI-local, read-only).",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                 "required": ["name"], "properties": {"name": {"type": "string", "description": "Skill name from idh_list_skills"}}},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}},
         ]
 
     @staticmethod

@@ -8,9 +8,12 @@ AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway f
 
 IDH is built as a forensic and reverse-engineering powerhouse designed specifically for AI agents. Starting from PR [#11](https://github.com/decrypthub/idh-cli/pull/11), the desktop component removes the human-operated web panel and converges on MCP + CLI for desktop automation and AI clients (distinct from the runtime Agent injected into an iOS app).
 
-## Release 2.0.0
+## Release 2.0.1
 
-CLI **2.0.0** matches jailbreak packages **2.0.x** (iOS 15+): product contract 3, IPC 3, device API 1, settings schema 2. Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support remains a separate product path.
+CLI **2.0.1** matches jailbreak packages **2.0.x** (iOS 15+): product contract 3, IPC 3, device API 1, settings schema 2. Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support remains a separate product path.
+
+- **5-minute quickstart**: see [QUICKSTART.md](QUICKSTART.md) (`idh doctor`, Claude Code / Codex MCP setup, and real AI Agent prompt examples)
+- **7 built-in AI reverse-engineering & forensic skills**: inspect via `idh skills` or MCP `idh_list_skills` / `idh_get_skill` (auto-refreshed every 6h)
 
 The device owns configuration, injection scope, process identities and raw records. Manager uses the same service locally without a PC.
 
@@ -20,9 +23,11 @@ The device owns configuration, injection scope, process identities and raw recor
 uv tool install ios-decrypt-hub
 # or
 pip install --upgrade ios-decrypt-hub
+idh connect usb
+idh doctor
 ```
 
-Run `idh update` to check and upgrade manually, or rely on the built-in PyPI update check (`idh status --json` also reports cached update availability without extra network latency).
+Run `idh doctor --check-update` for one-shot diagnostics, `idh update` to upgrade manually, or rely on the built-in PyPI update check (`idh status --json` also reports cached update availability without extra network latency).
 
 ```text
 idh connect usb
@@ -39,7 +44,7 @@ USB is preferred. LAN requires an explicit Manager setting and trusts the local 
 
 ## MCP workflows
 
-The stable CLI tool directory contains `idh_list_processes`, `idh_list_capabilities`, `idh_call_operation`, `idh_process_snapshot`, and `idh_export_events`. Discover actual current operation schemas with `detail=full`; bind process operations to the observed bundle and generation. Mutations require explicit confirmation. There is no hidden direct-tool fallback to the old jailbreak MCP service.
+The stable CLI tool directory contains `idh_list_processes`, `idh_list_capabilities`, `idh_call_operation`, `idh_process_snapshot`, `idh_export_events`, `idh_list_skills`, and `idh_get_skill`. Discover actual current operation schemas with `detail=full`; bind process operations to the observed bundle and generation. Mutations require explicit confirmation. There is no hidden direct-tool fallback to the old jailbreak MCP service.
 
 CLI and MCP share bounded fixed-sequence archive traversal, cancellation, errors and atomic local-file publication. A retention-limited archive is not complete historical data outside that window. List pause, presentation filters, clearing the view, capture policy and actual archive deletion have distinct meanings. File/symbol/Dump capabilities are not replaced with event export.
 

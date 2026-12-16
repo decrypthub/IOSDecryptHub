@@ -11,7 +11,7 @@ def call(server, method, params=None, identity=1):
 def test_mcp_is_owned_by_cli_not_proxying_phone_initialization():
     app, native = service()
     result = call(DeviceMCPServer(app), "initialize", {"protocolVersion": "2025-03-26"})["result"]
-    assert result["serverInfo"] == {"name": "idh", "version": "2.0.0"}
+    assert result["serverInfo"] == {"name": "idh", "version": "2.0.1"}
     assert result["protocolVersion"] == "2025-03-26"
     assert not native.calls
 
@@ -20,7 +20,15 @@ def test_stable_tools_discover_real_directory_with_explicit_context():
     app, native = service()
     server = DeviceMCPServer(app)
     tools = call(server, "tools/list")["result"]["tools"]
-    assert {t["name"] for t in tools} == {"idh_list_processes", "idh_list_capabilities", "idh_call_operation", "idh_process_snapshot", "idh_export_events"}
+    assert {t["name"] for t in tools} == {
+        "idh_list_processes",
+        "idh_list_capabilities",
+        "idh_call_operation",
+        "idh_process_snapshot",
+        "idh_export_events",
+        "idh_list_skills",
+        "idh_get_skill",
+    }
     directory = call(server, "tools/call", {"name": "idh_list_capabilities", "arguments": {"detail": "full"}})["result"]["structuredContent"]
     hook = next(t for t in directory["operations"] if t["name"] == "hook_native")
     assert {"bundleId", "processGeneration"} <= set(hook["inputSchema"]["required"])
@@ -122,4 +130,22 @@ def test_zero_request_id_remains_valid():
     app, native = service()
     reply = call(DeviceMCPServer(app), "ping", identity=0)
     assert reply == {"jsonrpc": "2.0", "id": 0, "result": {}}
+    assert native.calls == []
+
+
+def test_device_mcp_exposes_cli_local_skills_without_touching_phone(tmp_path):
+    from idh.prompts import PromptStore
+
+    app, native = service()
+    server = DeviceMCPServer(app, prompts=PromptStore(cache=tmp_path / "empty-cache"))
+    listed = call(server, "tools/call", {"name": "idh_list_skills", "arguments": {}})["result"]
+    assert listed["isError"] is False
+    names = {item["name"] for item in listed["structuredContent"]["skills"]}
+    assert {"static-linked-crypto", "signature-and-token-recovery", "dynamic-hook-and-trace"} <= names
+    fetched = call(server, "tools/call", {"name": "idh_get_skill", "arguments": {"name": "signature-and-token-recovery"}})["result"]
+    assert fetched["isError"] is False
+    assert "correlate_request" in fetched["structuredContent"]["content"]
+    missing = call(server, "tools/call", {"name": "idh_get_skill", "arguments": {"name": "does-not-exist"}})["result"]
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["error"]["code"] == "skill_not_found"
     assert native.calls == []
