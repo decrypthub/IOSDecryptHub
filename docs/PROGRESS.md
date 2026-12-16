@@ -1,3 +1,8 @@
+# 2026-12-16 v2.0.2 安装/卸载/更新生命周期二次加固
+
+- **安装与升级加固（`postinst`）**：按服务名 `bootout` 双 daemon 并对 `launchctl bootstrap` 增加异步退出的 1 秒重试，防止升级瞬间偶发 `EIO`；仅重启 Manager 自身进程（绝不触碰用户目标 App），避免升级后继续复用旧 Manager 内存映射；构建时正确透传 `IDH_SOURCE_COMMIT` 写入 `DEBIAN/control` 与 `source-commit.txt`。
+- **卸载彻底清净（`prerm` / `postrm`）**：在 `prerm`（`dpkg` 删除 `.app` 前）执行 `uicache -u` + 停双 daemon + 结束 Manager 自身，配合 `postrm` 双保险彻底杜绝幽灵图标；`remove` 同步清理 `iosdecrypthub-sessions.log`、锁文件与缓存并保留 `/private/var/db/idhjd-v1` 及用户 scope；`purge` 连同 `updater.state.plist`（`/var/mobile` 与 jbroot）在内全部清零。`tests/package_lifecycle_test.py` 扩展为 `install` / `upgrade` / `remove` / `purge` 4 场景全覆盖（含 `bootstrap` 首次 EIO 重试桩测试）。
+
 # 2026-12-16 v2.0.1 卸载清理、更新红点与一键加源优化
 
 - **干净卸载与生命周期收口（`build_deb.sh`）**：新增 `DEBIAN/prerm`（删文件前按服务名 `bootout` 停用 `com.iosdecrypthub.updated` 与 `com.iosdecrypthub.sessions` 并清理 `/private/var/run/idhjd-v1.sock`）；`DEBIAN/postrm` 在 `remove`/`purge` 时补齐 `uicache -u`（失败回退 `uicache -a`）即时移除桌面图标并清理缓存 `/var/mobile/Library/Caches/com.iosdecrypthub` 与 `/var/log/iosdecrypthub-updated.log`；`remove`/`upgrade` 继续保留 `/private/var/db/idhjd-v1` 与用户 scope，`purge` 彻底清净。新增 `tests/package_lifecycle_test.py` 覆盖 `upgrade`/`remove`/`purge` 三场景。
