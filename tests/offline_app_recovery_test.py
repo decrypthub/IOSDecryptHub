@@ -35,7 +35,7 @@ fixture = prefix + r'''
 #import "ROOT/daemon/idh_device_api.h"
 #import "ROOT/src/session/idh_session_ipc.h"
 NSString *const IDHSessionStateDirectory=@"STATE";
-NSString *const IDHSessionModePath=@"STATE/enabled";
+NSString *const IDHSessionModeDisabledPath=@"STATE/disabled";
 NSString *const IDHSessionRemotePath=@"STATE/remote";
 NSString *const IDHSessionSocketPath=@"STATE/socket";
 BOOL IDHSessionModeEnabled(void){return YES;}

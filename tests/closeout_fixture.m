@@ -218,10 +218,10 @@ static NSString *record(NSDictionary *event) {
 + (NSString *)runSystem:(NSString *)input {
     struct utsname info={0};int status=uname(&info);
     NSMutableArray *probes=[NSMutableArray new];
-    NSMutableArray *paths=[NSMutableArray arrayWithObjects:@"/private/var/db/idhjd-v1/enabled",@"/private/var/run/idhjd-v1.sock",nil];
+    NSMutableArray *paths=[NSMutableArray arrayWithObjects:@"/private/var/db/idhjd-v1/disabled",@"/private/var/run/idhjd-v1.sock",nil];
     NSString *parent=NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
     for(int i=0;i<8 && parent.length>1;i++){
-        [paths addObject:[parent stringByAppendingPathComponent:@"rootfs/private/var/db/idhjd-v1/enabled"]];
+        [paths addObject:[parent stringByAppendingPathComponent:@"rootfs/private/var/db/idhjd-v1/disabled"]];
         parent=parent.stringByDeletingLastPathComponent;
     }
     for(NSString *path in paths){struct stat st={0};errno=0;int result=lstat(path.fileSystemRepresentation,&st);int error=errno;

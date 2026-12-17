@@ -1,3 +1,8 @@
+# 2026-12-17 设备记录通道默认开启
+
+- 会话模式（Manager「连接 → 高级 → 设备记录通道」）改为默认开启：`IDHSessionModeEnabled()` 仅在存在 root 拥有、非组/其他可写的 `/private/var/db/idhjd-v1/disabled` 普通标记文件时返回关闭；`set_mode` 开启删除该标记，关闭原子写入该标记并清空在线 Agent 集合。注入范围仍默认空、按 App 显式授权，安装后不再需要先手动打开通道才能注入。
+- 验证：Mac 原生夹具 `tests/session_mode_default_test.py`、`tests/device_service_test.py`、`tests/offline_app_recovery_test.py`、`tests/dump_source_fence_test.py`、`tests/http_listener_boundary_test.py`、`tests/verify_architecture.sh`、`make test-session-contract` 通过；未构建完整整包、未进行真机复测。
+
 # 2026-12-16 v2.0.2 安装/卸载/更新生命周期二次加固
 
 - **安装与升级加固（`postinst`）**：按服务名 `bootout` 双 daemon 并对 `launchctl bootstrap` 增加异步退出的 1 秒重试，防止升级瞬间偶发 `EIO`；仅重启 Manager 自身进程（绝不触碰用户目标 App），避免升级后继续复用旧 Manager 内存映射；构建时正确透传 `IDH_SOURCE_COMMIT` 写入 `DEBIAN/control` 与 `source-commit.txt`。
