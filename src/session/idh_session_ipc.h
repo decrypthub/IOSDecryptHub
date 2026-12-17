@@ -21,7 +21,7 @@
 
 extern NSString *const IDHSessionSocketPath;
 extern NSString *const IDHSessionStateDirectory;
-extern NSString *const IDHSessionModePath;
+extern NSString *const IDHSessionModeDisabledPath;
 extern NSString *const IDHSessionRemotePath;
 
 // Prefer a verified root-owned container alias when available; otherwise try the

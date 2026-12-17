@@ -19,7 +19,7 @@
 
 NSString *const IDHSessionSocketPath = @"/private/var/run/idhjd-v1.sock";
 NSString *const IDHSessionStateDirectory = @"/private/var/db/idhjd-v1";
-NSString *const IDHSessionModePath = @"/private/var/db/idhjd-v1/enabled";
+NSString *const IDHSessionModeDisabledPath = @"/private/var/db/idhjd-v1/disabled";
 NSString *const IDHSessionRemotePath = @"/private/var/db/idhjd-v1/listen-remote";
 
 typedef struct { const char *selection; int error; } LoaderSelectionDiagnostic;
@@ -38,8 +38,9 @@ NSString *IDHSessionClientSocketPath(void) {
 
 BOOL IDHSessionModeEnabled(void) {
     struct stat info;
-    return lstat(IDHSessionModePath.fileSystemRepresentation, &info) == 0 &&
+    BOOL disabled = lstat(IDHSessionModeDisabledPath.fileSystemRepresentation, &info) == 0 &&
         info.st_uid == 0 && S_ISREG(info.st_mode) && !(info.st_mode & 022);
+    return !disabled; // Recording is enabled unless the explicit root-owned opt-out marker exists.
 }
 
 NSString *IDHSessionExecutablePath(pid_t pid) {

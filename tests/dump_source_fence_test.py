@@ -199,7 +199,7 @@ with tempfile.TemporaryDirectory(prefix="idh-dump-source-") as temp:
     temp = Path(temp)
     ipc = (root / "src/session/idh_session_ipc.m").read_text()
     ipc = ipc.replace('#include "../hooks/behavior/hook_network.h"', '#include "'+str(root / 'src/hooks/behavior/hook_network.h')+'"')
-    for old, new in [("/private/var/run/idhjd-v1.sock", temp / "socket"), ("/private/var/db/idhjd-v1", temp / "state"), ("/private/var/db/idhjd-v1/enabled", temp / "state/enabled"), ("/private/var/db/idhjd-v1/listen-remote", temp / "state/listen-remote")]:
+    for old, new in [("/private/var/run/idhjd-v1.sock", temp / "socket"), ("/private/var/db/idhjd-v1", temp / "state"), ("/private/var/db/idhjd-v1/disabled", temp / "state/disabled"), ("/private/var/db/idhjd-v1/listen-remote", temp / "state/listen-remote")]:
         ipc = ipc.replace('@"'+old+'"', '@'+json.dumps(str(new)))
     ipc = ipc.replace(function(ipc, "BOOL IDHSessionModeEnabled(void)"), "extern BOOL IDHFixtureMode(void);\nBOOL IDHSessionModeEnabled(void){return IDHFixtureMode();}")
     (temp / "fixture.m").write_text(fixture)

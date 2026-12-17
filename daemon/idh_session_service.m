@@ -710,10 +710,11 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSNumber *enabled = integerValue(message[@"enabled"], 1);
         if (!enabled) return failure(@"invalid_mode");
         if (enabled.boolValue) {
-            if (![[NSData data] writeToFile:IDHSessionModePath options:NSDataWritingAtomic error:NULL])
+            if (unlink(IDHSessionModeDisabledPath.fileSystemRepresentation) && errno != ENOENT)
                 return failure(@"storage_error");
         } else {
-            if (unlink(IDHSessionModePath.fileSystemRepresentation) && errno != ENOENT) return failure(@"storage_error");
+            if (![[NSData data] writeToFile:IDHSessionModeDisabledPath options:NSDataWritingAtomic error:NULL])
+                return failure(@"storage_error");
             [_agents removeAllObjects];
         }
         return @{@"ok": @YES};

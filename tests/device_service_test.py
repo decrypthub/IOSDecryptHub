@@ -109,6 +109,8 @@ int main(void){@autoreleasepool{
  NSDictionary *stopStale=http(service,queue,@"POST",@"/api/device",request(@"stop_app",@{@"bundleId":@"owned.demo",@"processGenerations":@[]}))[@"body"];CHECK([stopStale[@"error"][@"code"] isEqual:@"stale_generation"] && controlCalls==0);
  NSDictionary *stop=[service localDeviceRequest:request(@"stop_app",@{@"bundleId":@"owned.demo",@"processGenerations":@[generation]}) executable:manager queue:queue];CHECK([stop[@"ok"] boolValue] && controlCalls==1 && [stop[@"data"][@"expectedPids"] isEqual:@[@(getpid())]]);
  fixtureMode=NO;[@{@"enabledBundles":@[]} writeToFile:scopeFile atomically:YES];__block NSDictionary *registrations;dispatch_sync(queue,^{registrations=[service handleLocalMessage:@{@"protocol":@(IDH_SESSION_PROTOCOL),@"action":@"registrations"} executable:manager pid:getpid() audit:[NSData data]];});CHECK(registrations[@"agents"][@"owned.demo"] && ![registrations[@"modeEnabled"] boolValue]);
+ __block NSDictionary *disabledReply;dispatch_sync(queue,^{disabledReply=[service handleLocalMessage:@{@"protocol":@(IDH_SESSION_PROTOCOL),@"action":@"set_mode",@"enabled":@NO} executable:manager pid:getpid() audit:[NSData data]];});CHECK([disabledReply[@"ok"] boolValue] && [[NSFileManager defaultManager] fileExistsAtPath:IDHSessionModeDisabledPath]);
+ __block NSDictionary *enabledReply;dispatch_sync(queue,^{enabledReply=[service handleLocalMessage:@{@"protocol":@(IDH_SESSION_PROTOCOL),@"action":@"set_mode",@"enabled":@YES} executable:manager pid:getpid() audit:[NSData data]];});CHECK([enabledReply[@"ok"] boolValue] && ![[NSFileManager defaultManager] fileExistsAtPath:IDHSessionModeDisabledPath]);
  atomic_store(&stopPump,1);CHECK(dispatch_semaphore_wait(pumped,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC))==0);
  puts("PASS real service+HTTP: local/remote same domain path, persisted CAS, full conflict details, strict request/no MCP, actual13+80 catalogue, stale/result rejection, control-set fence, resident presence separate from policy");
 }return 0;}
@@ -120,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix="idh-device-suite-") as temp:
     # fixture paths and mode permission probe are the explicitly controlled seams.
     ipc=(root/"src/session/idh_session_ipc.m").read_text()
     ipc=ipc.replace('@"/private/var/run/idhjd-v1.sock"','@'+json.dumps(str(temp/'socket')))
-    ipc=ipc.replace('@"/private/var/db/idhjd-v1"','@'+json.dumps(str(state))).replace('@"/private/var/db/idhjd-v1/enabled"','@'+json.dumps(str(state/'enabled'))).replace('@"/private/var/db/idhjd-v1/listen-remote"','@'+json.dumps(str(state/'listen-remote')))
+    ipc=ipc.replace('@"/private/var/db/idhjd-v1"','@'+json.dumps(str(state))).replace('@"/private/var/db/idhjd-v1/disabled"','@'+json.dumps(str(state/'disabled'))).replace('@"/private/var/db/idhjd-v1/listen-remote"','@'+json.dumps(str(state/'listen-remote')))
     mode=function(ipc,"BOOL IDHSessionModeEnabled(void)")
     ipc=ipc.replace(mode,'extern BOOL IDHFixtureMode(void);\nBOOL IDHSessionModeEnabled(void){return IDHFixtureMode();}')
     (temp/'fixture.m').write_text(fixture);(temp/'ipc.m').write_text(ipc)

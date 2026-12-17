@@ -109,7 +109,8 @@ test-session-contract:
 		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation tests/capability_result_contract_test.m -o build/capability_result_contract_test && \
 		./build/capability_result_contract_test && \
 		xcrun clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework CoreFoundation src/session/idh_session_ipc.m src/session/idh_mach_transport.c tests/session_frame_contract_test.m -o build/session_frame_contract_test && \
-		./build/session_frame_contract_test; \
+		./build/session_frame_contract_test && \
+		python3 -B tests/session_mode_default_test.py; \
 	fi
 
 

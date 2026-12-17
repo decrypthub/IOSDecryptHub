@@ -281,7 +281,7 @@ with tempfile.TemporaryDirectory(prefix="idh-agent-timing-") as work:
     (work / "src/session/idh_mach_transport.h").write_bytes((root / "src/session/idh_mach_transport.h").read_bytes())
     ipc = (root / "src/session/idh_session_ipc.m").read_text()
     ipc = ipc.replace('#include "../hooks/behavior/hook_network.h"', '#include "'+str(root / 'src/hooks/behavior/hook_network.h')+'"')
-    for old, new in [("/private/var/run/idhjd-v1.sock", work / "socket"), ("/private/var/db/idhjd-v1", work / "state"), ("/private/var/db/idhjd-v1/enabled", work / "state/enabled"), ("/private/var/db/idhjd-v1/listen-remote", work / "state/listen-remote")]:
+    for old, new in [("/private/var/run/idhjd-v1.sock", work / "socket"), ("/private/var/db/idhjd-v1", work / "state"), ("/private/var/db/idhjd-v1/disabled", work / "state/disabled"), ("/private/var/db/idhjd-v1/listen-remote", work / "state/listen-remote")]:
         ipc = ipc.replace('@"'+old+'"', '@'+json.dumps(str(new)))
     ipc = ipc.replace(function(ipc, "BOOL IDHSessionModeEnabled(void)"), "extern BOOL IDHFixtureMode(void);\nBOOL IDHSessionModeEnabled(void){return IDHFixtureMode();}")
     # No client auth rewrite: ordinary-App calls the real Mach transport.
