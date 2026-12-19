@@ -1,3 +1,9 @@
+# 2026-12-19 describe_args 不再在命中线程枚举全类表
+
+- `hook_method` 的 `describe_args` / `capture_return` 在命中线程调用 `dh_describe_arg`，后者经 `dh_is_runtime_class` → `objc_copyClassList` 校验 isa。`objc_copyClassList` 会 realize 所有类，在 Swift 应用中可能触发单例元数据初始化，在任意后台线程崩溃或死锁（Instagram 459.1 已复现，见 issue [#23](https://github.com/decrypthub/IOSDecryptHub/issues/23)）。
+- 修复：方法钩子的参数/返回值已由 ObjC 类型编码（`@`/`#`）证明是对象，走 trusted 路径，跳过全类表校验；非 trusted 路径的可读性/isa 校验保持不变。inline/import 的 opaque 参数行为未改。
+- 验证：`make test-hook-runtime` 通过（packed-stack、describe、并发、输出捕获、ABI 拒绝、journal 恢复）；未重新构建整包、未真机复测。
+
 # 2026-12-17 设备记录通道默认开启
 
 - 会话模式（Manager「连接 → 高级 → 设备记录通道」）改为默认开启：`IDHSessionModeEnabled()` 仅在存在 root 拥有、非组/其他可写的 `/private/var/db/idhjd-v1/disabled` 普通标记文件时返回关闭；`set_mode` 开启删除该标记，关闭原子写入该标记并清空在线 Agent 集合。注入范围仍默认空、按 App 显式授权，安装后不再需要先手动打开通道才能注入。
