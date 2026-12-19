@@ -1,4 +1,5 @@
 """Bounded, read-only inventory for the desktop and command-line Agents."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -15,9 +16,29 @@ def status(endpoints: list[AppEndpoint], *, timeout: float = 3.0) -> dict:
     targets = []
     for endpoint in checked:
         online = endpoint.properties.get("status") == "online"
-        connections.append({"endpoint": endpoint.connection_id, "online": online, "kind": endpoint.kind,
-                            "version": endpoint.properties.get("idh_version"),
-                            "error": None if online else endpoint.properties.get("error", "unreachable")})
+        error = None if online else endpoint.properties.get("error", "unreachable")
+        conn_row: dict[str, object] = {
+            "endpoint": endpoint.connection_id,
+            "online": online,
+            "kind": endpoint.kind,
+            "version": endpoint.properties.get("idh_version"),
+            "error": error,
+        }
+        if error == "contract_mismatch":
+            def _parse_json_prop(key: str) -> dict | None:
+                raw = endpoint.properties.get(key)
+                if not isinstance(raw, str) or not raw:
+                    return None
+                try:
+                    val = json.loads(raw)
+                    return val if isinstance(val, dict) else None
+                except json.JSONDecodeError:
+                    return None
+            conn_row["errorCode"] = "CONTRACT_MISMATCH"
+            conn_row["requiredContract"] = _parse_json_prop("required_contract_json")
+            conn_row["observedContract"] = _parse_json_prop("observed_contract_json")
+            conn_row["hint"] = "Protocol mismatch: update IOSDecryptHub on iPhone and run `idh update` on desktop."
+        connections.append(conn_row)
         if not online:
             continue
         if endpoint.kind == "device":

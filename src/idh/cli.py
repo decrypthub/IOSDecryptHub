@@ -126,6 +126,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     tools = subparsers.add_parser("tools", help="discover actual device capabilities or independent TrollStore tools")
     tools.add_argument("--target", help="current target_id returned by status or devices")
+    tools.add_argument("--bundle-id", "--process", dest="bundle_id", help="explicitly inspect capabilities of an online App bundle")
+    tools.add_argument("--process-generation", help="exact observed process generation")
     tools.add_argument("--json", action="store_true")
     tools.add_argument("--full", action="store_true", help="print the complete capability schemas as JSON")
     _add_endpoint_options(tools)
@@ -138,11 +140,14 @@ def build_parser() -> argparse.ArgumentParser:
     call = subparsers.add_parser("call", help="execute a domain operation on the selected device")
     call.add_argument("target", nargs="?", help="address, connection id, or app bundle; omit with one online connection")
     call.add_argument("tool_name", nargs="?", help="domain operation name (TrollStore: its MCP tool name)")
+    call.add_argument("--target", dest="target_flag", help="explicit device target_id / address (same syntax as `idh tools --target`)")
     call.add_argument("--arguments", default="{}", metavar="JSON", help="operation arguments as a JSON object")
     call.add_argument("--allow-mutation", action="store_true", help="allow tools that mutate remote state")
     call.add_argument("--json", action="store_true", help="output the domain result (or independent TrollStore MCP result)")
     call.add_argument("--bundle-id", help="select an application on the device")
     call.add_argument("--process-generation", help="exact observed process generation")
+    call.add_argument("--wait", action="store_true", help="after relaunch_app, wait for the new process generation to register")
+    call.add_argument("--wait-timeout", type=float, default=15.0, help="seconds to wait when --wait is set (default: 15)")
     _add_endpoint_options(call)
 
     export = subparsers.add_parser("export", help="export retained events to a local JSON file")
@@ -248,6 +253,24 @@ def _run_connect(args: argparse.Namespace) -> int:
     probed = connections.probe_endpoint(resolve_endpoint(endpoint), timeout=max(0.1, args.timeout))
     online = probed.properties.get("status") == "online"
     if not online and not args.force:
+        if probed.properties.get("error") == "contract_mismatch":
+            req_raw = probed.properties.get("required_contract_json") or "{}"
+            obs_raw = probed.properties.get("observed_contract_json") or "{}"
+            try:
+                req = json.loads(req_raw)
+            except json.JSONDecodeError:
+                req = {}
+            try:
+                obs = json.loads(obs_raw)
+            except json.JSONDecodeError:
+                obs = {}
+            print(
+                f"idh: CONTRACT_MISMATCH on {endpoint.base_url} "
+                f"(required contract={req.get('contractVersion')}, observed={obs.get('contractVersion')}); "
+                "update IOSDecryptHub on iPhone and run `idh update` on desktop together",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"idh: cannot reach {endpoint.base_url}; make sure the target app is running, or use --force to save",
             file=sys.stderr,
@@ -333,7 +356,13 @@ def _run_reconnect(args: argparse.Namespace) -> int:
             print(f"  MCP: {probed.connection_id}")
     else:
         reason = result["error"] or "unreachable"
-        print(f"idh: device still unreachable: {entry.base_url} ({reason})", file=sys.stderr)
+        if reason == "contract_mismatch":
+            print(
+                f"idh: CONTRACT_MISMATCH on {entry.base_url}: update IOSDecryptHub on iPhone and run `idh update` on desktop together",
+                file=sys.stderr,
+            )
+        else:
+            print(f"idh: device still unreachable: {entry.base_url} ({reason})", file=sys.stderr)
     return 0 if online else 1
 
 
@@ -363,7 +392,10 @@ def _run_tools(args: argparse.Namespace) -> int:
     try:
         endpoint = connections.resolve_device(endpoints, args.target, command="tools")
         if endpoint.kind == "device":
-            result = ApplicationService(_device_client(endpoint)).discover()
+            result = ApplicationService(_device_client(endpoint)).discover(
+                bundle_id=getattr(args, "bundle_id", None),
+                process_generation=getattr(args, "process_generation", None),
+            )
         else:
             # Independent TrollStore product transport, not a jailbreak fallback.
             client = MCPHTTPClient(endpoint, timeout=10.0)
@@ -376,7 +408,18 @@ def _run_tools(args: argparse.Namespace) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             operations = result.get("operations", result.get("tools", []))
-            print(f"{len(operations)} capabilities · MCP provider: CLI")
+            processes = result.get("processes", [])
+            proc_ops = sum(1 for op in operations if op.get("requiresProcess"))
+            dev_ops = len(operations) - proc_ops
+            if endpoint.kind == "device":
+                print(
+                    f"{len(operations)} capabilities ({dev_ops} device + {proc_ops} process · "
+                    f"{len(processes)} online app(s)) · MCP provider: CLI"
+                )
+                if not processes:
+                    print("  note: no online App Agent detected; open an enabled app or pass --bundle-id to inspect process tools")
+            else:
+                print(f"{len(operations)} capabilities · MCP provider: CLI")
             for operation in operations:
                 access = "read" if operation.get("readOnly", operation.get("annotations", {}).get("readOnlyHint")) else "write"
                 description = " ".join(str(operation.get("description", "")).split())
@@ -458,7 +501,16 @@ def _run_call(args: argparse.Namespace) -> int:
     if not isinstance(tool_arguments, dict):
         print("idh: --arguments must be a JSON object", file=sys.stderr)
         return 2
-    if args.tool_name is None and args.target:
+    if getattr(args, "target_flag", None):
+        if args.tool_name is None and args.target:
+            args.tool_name = args.target
+            args.target = args.target_flag
+        elif args.target is None:
+            args.target = args.target_flag
+        else:
+            print("idh: specify target either positionally or with --target, not both", file=sys.stderr)
+            return 2
+    elif args.tool_name is None and args.target:
         args.tool_name = args.target
         args.target = None
     if not args.tool_name:
@@ -483,9 +535,27 @@ def _run_call(args: argparse.Namespace) -> int:
                 tool_arguments["bundleId"] = args.bundle_id
             if args.process_generation:
                 tool_arguments["processGeneration"] = args.process_generation
-            result = ApplicationService(_device_client(endpoint)).execute(
+            service = ApplicationService(_device_client(endpoint))
+            prior_generations: set[str] = set()
+            if getattr(args, "wait", False) and args.tool_name == "relaunch_app":
+                bundle_for_wait = tool_arguments.get("bundleId")
+                if isinstance(bundle_for_wait, str) and bundle_for_wait:
+                    with contextlib.suppress(DeviceError):
+                        prior_generations = {
+                            t.generation for t in service.targets() if t.bundle_id == bundle_for_wait
+                        }
+            result = service.execute(
                 args.tool_name, tool_arguments, allow_mutation=args.allow_mutation,
                 resolve_unique_process=True)
+            if getattr(args, "wait", False) and args.tool_name == "relaunch_app":
+                bundle_for_wait = tool_arguments.get("bundleId")
+                if isinstance(bundle_for_wait, str) and bundle_for_wait and isinstance(result, dict):
+                    result = dict(result)
+                    result["waited"] = service.wait_for_process(
+                        bundle_for_wait,
+                        previous_generations=prior_generations,
+                        timeout=getattr(args, "wait_timeout", 15.0),
+                    )
         except DeviceError as error:
             value = {"ok": False, "error": {"code": error.code, "message": error.message,
                      **({"details": error.details} if error.details is not None else {})}}

@@ -148,6 +148,8 @@ def cached_update_status() -> dict[str, Any]:
 
     settings = load_settings()
     latest = str(settings.get("last_update_version") or "").strip() or None
+    if latest and is_newer(__version__, latest):
+        latest = __version__
     return {
         "current": __version__,
         "latest": latest,
@@ -158,6 +160,9 @@ def cached_update_status() -> dict[str, Any]:
 
 def check_for_update(timeout: float = 5.0) -> dict[str, Any]:
     latest = latest_pypi_version(timeout=timeout)
+    if latest:
+        with contextlib.suppress(OSError):
+            update_settings(last_update_check=time.time(), last_update_version=latest)
     return {
         "current": __version__,
         "latest": latest,

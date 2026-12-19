@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from idh import __version__
 from idh.device_mcp import DeviceMCPServer
 from test_device_application import BUNDLE, GENERATION, service
 
@@ -11,7 +12,7 @@ def call(server, method, params=None, identity=1):
 def test_mcp_is_owned_by_cli_not_proxying_phone_initialization():
     app, native = service()
     result = call(DeviceMCPServer(app), "initialize", {"protocolVersion": "2025-03-26"})["result"]
-    assert result["serverInfo"] == {"name": "idh", "version": "2.0.1"}
+    assert result["serverInfo"] == {"name": "idh", "version": __version__}
     assert result["protocolVersion"] == "2025-03-26"
     assert not native.calls
 

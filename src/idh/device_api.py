@@ -42,6 +42,7 @@ _ERROR_HTTP_STATUS = {
     'process_changed': 409,
     'process_generation_required': 409,
     'stale_generation': 409,
+    'target_terminated': 410,
     'unknown_operation': 501,
     'unknown_process_surface': 404,
 }
@@ -104,7 +105,7 @@ def decode_result(value: Any, request_id: str) -> dict[str, Any]:
         "not_online": 404, "invalid_arguments": 400, "too_large": 413,
         "unknown_tool": 501, "unknown_operation": 501,
         "settings_storage_error": 500, "app_settings_storage_error": 500,
-        "agent_timeout": 504,
+        "agent_timeout": 504, "target_terminated": 410,
     }.get(error["code"], 502))
 
 

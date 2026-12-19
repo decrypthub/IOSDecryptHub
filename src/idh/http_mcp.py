@@ -124,8 +124,18 @@ def probe_endpoint(endpoint: AppEndpoint, *, timeout: float = 1.0) -> AppEndpoin
     health = _get_json(f"{endpoint.base_url}/health", timeout)
     apps = health.get("apps") if isinstance(health, dict) else None
     if isinstance(health, dict) and health.get("service") == "idhjd" and not device_contract_matches(health.get("productContract")):
-        return endpoint.with_kind("device").with_properties({"status": "unreachable", "error": "contract_mismatch",
-            "required_version": DEVICE_PRODUCT_CONTRACT["productVersion"]})
+        observed = health.get("productContract")
+        props: dict[str, str] = {
+            "status": "unreachable",
+            "error": "contract_mismatch",
+            "required_version": str(DEVICE_PRODUCT_CONTRACT["productVersion"]),
+            "required_contract_json": json.dumps(DEVICE_PRODUCT_CONTRACT, ensure_ascii=False),
+        }
+        if isinstance(observed, dict):
+            props["observed_contract_json"] = json.dumps(observed, ensure_ascii=False)
+        if isinstance(health.get("version"), str):
+            props["idh_version"] = health["version"]
+        return endpoint.with_kind("device").with_properties(props)
     if (
         isinstance(health, dict)
         and health.get("ok") is True

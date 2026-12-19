@@ -109,12 +109,17 @@ class ApplicationService:
                 raise DeviceError("process_changed")
         return result
 
-    def discover(self) -> dict[str, Any]:
+    def discover(self, *, bundle_id: str | None = None,
+                 process_generation: str | None = None) -> dict[str, Any]:
         """Aggregate only actual catalogues; never invent process availability offline."""
         device = self.catalogue()
         operations = {item["name"]: copy.deepcopy(item) for item in device["operations"]}
         available, unavailable = [], []
-        for target in self.targets():
+        if bundle_id is not None or process_generation is not None:
+            selected = [self.select_process(bundle_id, process_generation)]
+        else:
+            selected = self.targets()
+        for target in selected:
             try:
                 current = self.catalogue(target)
             except DeviceError as error:
@@ -129,8 +134,40 @@ class ApplicationService:
                                            ("inputSchema", "readOnly", "requiresProcess")):
                     raise DeviceError("capability_catalogue_conflict", details={"operation": item["name"]})
                 operations[item["name"]] = copy.deepcopy(item)
-        return {"operations": list(operations.values()), "source": device["source"],
+        source = dict(device["source"])
+        source["processAvailable"] = bool(available)
+        if available:
+            source["scope"] = "device+process"
+        return {"operations": list(operations.values()), "source": source,
                 "processes": available, "unavailableProcesses": unavailable}
+
+    def wait_for_process(self, bundle_id: str, *, previous_generations: set[str] | None = None,
+                         timeout: float = 15.0, interval: float = 0.4) -> dict[str, Any]:
+        """Poll registered processes until bundle_id is online (optionally with a new generation)."""
+        deadline = time.monotonic() + max(0.1, timeout)
+        started = time.monotonic()
+        prior = set(previous_generations or ())
+        last_error: str | None = None
+        while True:
+            try:
+                matches = [t for t in self.targets() if t.bundle_id == bundle_id]
+                fresh = [t for t in matches if not prior or t.generation not in prior]
+                if fresh:
+                    chosen = fresh[0]
+                    return {
+                        "online": True,
+                        "elapsedSeconds": round(time.monotonic() - started, 2),
+                        "process": {**chosen.arguments(), "pid": chosen.pid},
+                    }
+            except DeviceError as error:
+                last_error = error.code
+            if time.monotonic() >= deadline:
+                return {
+                    "online": False,
+                    "elapsedSeconds": round(time.monotonic() - started, 2),
+                    "error": last_error or "timeout",
+                }
+            time.sleep(max(0.05, interval))
 
     def invoke(self, operation: str, arguments: dict[str, Any] | None = None, *,
                allow_mutation: bool = False, resolve_unique_process: bool = False) -> dict[str, Any]:
