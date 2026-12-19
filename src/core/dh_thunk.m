@@ -670,31 +670,38 @@ static BOOL dh_is_runtime_class(Class c) {
     return bsearch(&c, gDHKnownClasses, gDHKnownClassCount, sizeof(Class), dh_class_cmp) != NULL;
 }
 
-static NSString *dh_describe_arg(uint64_t v, NSDictionary **snapshot) {
+static NSString *dh_describe_arg(uint64_t v, NSDictionary **snapshot, BOOL trusted_object) {
     if (snapshot) *snapshot = nil;
-    if (v < 0x100000000ULL || (v & 0x7)) return nil;    // 判定分两层, 顺序很重要:
-    //   1) vm_read_overwrite 确认地址可读(挡野指针);
-    //   2) 读出对象头 isa → 剥离 PAC(arm64e/Apple Silicon 上 isa 是签名指针) → 必须命中运行时类表。
-    // 只有第 2 步通过后才当对象访问。绝不能直接 object_getClass(): 参数里常见的 NSError**
-    // 等「可读但非对象」的指针会让它段错误, @try 也拦不住(SIGSEGV)。
-    uint64_t isaRaw = 0;
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), (vm_address_t)v, sizeof(isaRaw),
-                          (vm_address_t)&isaRaw, &got) != KERN_SUCCESS || got != sizeof(isaRaw)) return nil;
-    // isa 的编码随平台而变(实测 arm64e/Apple Silicon: PAC 签名在高位 + 低位若干标志位,
-    // 例如真实类 0x1f4c106e8 会以 0x1000001f4c106e9 出现)。逐个候选剥离后比对运行时类表,
-    // 命中任意一个才认为「这是个对象」; 全部不中直接放弃(裸缓冲/出参指针都是这种)。
-    uint64_t masked = isaRaw & 0x0000FFFFFFFFFFFFULL;
-    uint64_t lower  = isaRaw & 0x0000000FFFFFFFFFULL;
-    uint64_t cands[5] = {
-        (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isaRaw, ptrauth_key_asia),
-        masked, masked & ~0x7ULL, lower, lower & ~0x7ULL,
-    };
-    BOOL isObj = NO;
-    for (int ci = 0; ci < 5; ci++) {
-        if (dh_is_runtime_class((__bridge Class)(void *)(uintptr_t)cands[ci])) { isObj = YES; break; }
+    if (v < 0x100000000ULL || (v & 0x7)) return nil;
+    // trusted_object: 调用方已用 ObjC 类型编码(@/#)证明这是对象参数/返回值。
+    // 此时绝不能再调用 objc_copyClassList 做全类表校验: 它会在命中线程上
+    // realize 所有类, 在 Swift 应用里可能触发单例元数据初始化并崩溃/死锁
+    // (见 issue #23, dh_describe_arg → __dh_is_runtime_class_block_invoke)。
+    if (!trusted_object) {
+        // 判定分两层, 顺序很重要:
+        //   1) vm_read_overwrite 确认地址可读(挡野指针);
+        //   2) 读出对象头 isa → 剥离 PAC(arm64e/Apple Silicon 上 isa 是签名指针) → 必须命中运行时类表。
+        // 只有第 2 步通过后才当对象访问。绝不能直接 object_getClass(): 参数里常见的 NSError**
+        // 等「可读但非对象」的指针会让它段错误, @try 也拦不住(SIGSEGV)。
+        uint64_t isaRaw = 0;
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)v, sizeof(isaRaw),
+                              (vm_address_t)&isaRaw, &got) != KERN_SUCCESS || got != sizeof(isaRaw)) return nil;
+        // isa 的编码随平台而变(实测 arm64e/Apple Silicon: PAC 签名在高位 + 低位若干标志位,
+        // 例如真实类 0x1f4c106e8 会以 0x1000001f4c106e9 出现)。逐个候选剥离后比对运行时类表,
+        // 命中任意一个才认为「这是个对象」; 全部不中直接放弃(裸缓冲/出参指针都是这种)。
+        uint64_t masked = isaRaw & 0x0000FFFFFFFFFFFFULL;
+        uint64_t lower  = isaRaw & 0x0000000FFFFFFFFFULL;
+        uint64_t cands[5] = {
+            (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isaRaw, ptrauth_key_asia),
+            masked, masked & ~0x7ULL, lower, lower & ~0x7ULL,
+        };
+        BOOL isObj = NO;
+        for (int ci = 0; ci < 5; ci++) {
+            if (dh_is_runtime_class((__bridge Class)(void *)(uintptr_t)cands[ci])) { isObj = YES; break; }
+        }
+        if (!isObj) return nil;
     }
-    if (!isObj) return nil;
     id obj = (__bridge id)(void *)v;
     @try {
         if ([obj isKindOfClass:[NSData class]]) {
@@ -863,7 +870,8 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                     [detail appendFormat:@"arg%u=%@\n", i, arg[@"value"]];
                     if (o->describe_args && dh_method_arg_type(type) == 2) {
                         NSDictionary *object = nil;
-                        NSString *description = dh_describe_arg(value, &object);
+                        // 类型编码已确认是对象(@/#), 走 trusted 路径, 避免在命中线程 realize 全类表。
+                        NSString *description = dh_describe_arg(value, &object, YES);
                         if (object) arg[@"object"] = object;
                         if (description.length) [detail appendFormat:@"  arg%u = %@\n", i, description];
                     }
@@ -919,7 +927,8 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
             value[@"value"] = dh_hex_u64(regs[0]);
             if (dh_method_arg_type(s->return_type) == 2) {
                 NSDictionary *object = nil;
-                NSString *description = dh_describe_arg(regs[0], &object);
+                // 返回类型编码已确认是对象, 同样跳过全类表校验。
+                NSString *description = dh_describe_arg(regs[0], &object, YES);
                 if (object) value[@"object"] = object;
                 if (description.length) {
                     e.input = [description dataUsingEncoding:NSUTF8StringEncoding];
