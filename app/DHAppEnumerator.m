@@ -134,6 +134,38 @@ NSArray<DHAppInfo *> *DHInstalledApps(void) {
     return out;
 }
 
+static UIImage *_Nullable dh_uikit_system_icon(NSString *bundleID, int format, CGFloat scale) {
+    SEL sel = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
+    Class cls = [UIImage class];
+    NSMethodSignature *sig = [cls methodSignatureForSelector:sel];
+    if (!sig) return nil;
+    @try {
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        [inv setTarget:cls];
+        [inv setSelector:sel];
+        [inv setArgument:&bundleID atIndex:2];
+        [inv setArgument:&format atIndex:3];
+        [inv setArgument:&scale atIndex:4];
+        [inv invoke];
+        __unsafe_unretained UIImage *result = nil;
+        [inv getReturnValue:&result];
+        return result;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static NSString *_Nullable dh_resolve_bundle_path(NSString *bundleID) {
+    if (!bundleID.length) return nil;
+    static NSDictionary<NSString *, NSDictionary *> *cachedMap = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cachedMap = dh_collect();
+    });
+    NSString *path = cachedMap[bundleID][@"path"];
+    return (path.length > 0) ? path : nil;
+}
+
 UIImage *DHAppIcon(NSString *bundleID, NSString *_Nullable bundlePath) {
     static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
     static dispatch_once_t once;
@@ -142,39 +174,52 @@ UIImage *DHAppIcon(NSString *bundleID, NSString *_Nullable bundlePath) {
     if (cache[bundleID]) return cache[bundleID];
 
     UIImage *icon = nil;
-    // 系统图标缓存（越狱环境下可用，尺寸/圆角都由系统给）
-    SEL sel = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:scale:");
-    if ([UIImage respondsToSelector:sel]) {
-        @try {
-            CGFloat scale = [UIScreen mainScreen].scale;
-            id (*msg)(id, SEL, id, CGFloat) = (id (*)(id, SEL, id, CGFloat))objc_msgSend;
-            icon = msg([UIImage class], sel, bundleID, scale);
-        } @catch (__unused NSException *e) {
-            icon = nil;
-        }
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale <= 0) scale = 2.0;
+
+    // 1) 系统图标缓存（MobileIcons 私有类目，支持 App Store Assets.car 与越狱 App）
+    //    format 2 = 60pt 主屏标准图标，10 = 高清列表图标，0 = 29pt 设置图标
+    for (NSNumber *fmt in @[ @2, @10, @0 ]) {
+        icon = dh_uikit_system_icon(bundleID, fmt.intValue, scale);
+        if (icon && icon.size.width > 0 && icon.size.height > 0) break;
+        icon = nil;
     }
-    // 兜底：读 bundle 内声明的图标文件
-    if (!icon && bundlePath.length) {
+
+    // 2) 兜底：解析 bundle 路径，先尝试 NSBundle（可读取 Assets.car），再退回直读 PNG
+    NSString *resolvedPath = bundlePath.length ? bundlePath : dh_resolve_bundle_path(bundleID);
+    if (!icon && resolvedPath.length) {
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
-            [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+            [resolvedPath stringByAppendingPathComponent:@"Info.plist"]];
         NSMutableArray<NSString *> *names = [NSMutableArray array];
         id icons = info[@"CFBundleIcons"];
         id primary = [icons isKindOfClass:[NSDictionary class]] ? icons[@"CFBundlePrimaryIcon"] : nil;
+        NSString *iconName = [primary isKindOfClass:[NSDictionary class]] ? primary[@"CFBundleIconName"] : nil;
+        if ([iconName isKindOfClass:[NSString class]] && iconName.length) [names addObject:iconName];
         id files = [primary isKindOfClass:[NSDictionary class]] ? primary[@"CFBundleIconFiles"] : nil;
         if ([files isKindOfClass:[NSArray class]]) [names addObjectsFromArray:files];
         id legacy = info[@"CFBundleIconFiles"];
         if ([legacy isKindOfClass:[NSArray class]]) [names addObjectsFromArray:legacy];
         NSString *single = info[@"CFBundleIconFile"];
         if ([single isKindOfClass:[NSString class]]) [names addObject:single];
-        for (NSString *name in names) {
-            NSString *base = [name stringByDeletingPathExtension];
-            for (NSString *suffix in @[ @"@3x", @"@2x", @"" ]) {
-                NSString *file = [bundlePath stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"%@%@.png", base, suffix]];
-                UIImage *candidate = [UIImage imageWithContentsOfFile:file];
+
+        NSBundle *appBundle = [NSBundle bundleWithPath:resolvedPath];
+        if (appBundle) {
+            for (NSString *name in names) {
+                UIImage *candidate = [UIImage imageNamed:name inBundle:appBundle compatibleWithTraitCollection:nil];
                 if (candidate) { icon = candidate; break; }
             }
-            if (icon) break;
+        }
+        if (!icon) {
+            for (NSString *name in names) {
+                NSString *base = [name stringByDeletingPathExtension];
+                for (NSString *suffix in @[ @"@3x", @"@2x", @"" ]) {
+                    NSString *file = [resolvedPath stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"%@%@.png", base, suffix]];
+                    UIImage *candidate = [UIImage imageWithContentsOfFile:file];
+                    if (candidate) { icon = candidate; break; }
+                }
+                if (icon) break;
+            }
         }
     }
     if (icon) cache[bundleID] = icon;
@@ -195,9 +240,11 @@ static UIImage *dh_letter_icon(NSString *displayName, CGFloat size) {
             break;
         }
     }
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = [UIScreen mainScreen].scale;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
-        initWithSize:CGSizeMake(size, size)];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        initWithSize:CGSizeMake(size, size) format:fmt];
+    return [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
         const CGFloat radius = dh_corner_radius(size);
         [[UIColor tertiarySystemFillColor] setFill];
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size, size) cornerRadius:radius] fill];
@@ -216,16 +263,18 @@ UIImage *DHAppListIcon(NSString *bundleID, NSString *_Nullable bundlePath, NSStr
     static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
 
-    const CGFloat size = 40;
+    const CGFloat size = 44;
     NSString *key = [NSString stringWithFormat:@"%.0f|%@|%@", size, bundleID, displayName];
     if (cache[key]) return cache[key];
 
     UIImage *raw = DHAppIcon(bundleID, bundlePath);
     UIImage *out = nil;
     if (raw) {
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = [UIScreen mainScreen].scale;
         UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
-            initWithSize:CGSizeMake(size, size)];
-        out = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            initWithSize:CGSizeMake(size, size) format:fmt];
+        out = [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
             [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size, size)
                                        cornerRadius:dh_corner_radius(size)] addClip];
             [raw drawInRect:CGRectMake(0, 0, size, size)];

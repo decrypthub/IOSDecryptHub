@@ -47,3 +47,35 @@
 #define DH_REQ_RESTART    @"restart"
 #define DH_REQ_STOP       @"stop"
 #define DH_REQ_NONE       @"none"
+
+// 仅拦截真正高危的系统核心进程与本管理器自身，允许用户主动对普通系统 App（如 Safari / AppStore / 设置等）按需开启注入。
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+static inline BOOL DHIsProtectedCoreBundle(NSString *bundle) {
+    if (![bundle isKindOfClass:NSString.class] || !bundle.length) return YES;
+    NSString *lower = bundle.lowercaseString;
+    if ([lower isEqualToString:@"com.iosdecrypthub.manager"]) return YES;
+    static NSSet<NSString *> *core = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        core = [NSSet setWithArray:@[
+            @"com.apple.springboard",
+            @"com.apple.backboardd",
+            @"com.apple.loginwindow",
+            @"com.apple.preboard",
+            @"com.apple.purplebuddy",
+            @"com.apple.setup",
+            @"com.apple.runningboardd",
+            @"com.apple.assertiond",
+            @"com.apple.mediaserverd",
+            @"com.apple.coreauthui",
+            @"com.apple.mobileactivationd",
+            @"com.apple.uikit.printstatus",
+        ]];
+    });
+    if ([core containsObject:lower]) return YES;
+    if ([lower hasPrefix:@"com.apple.springboard."]) return YES;
+    if ([lower hasPrefix:@"com.apple.security."]) return YES;
+    return NO;
+}
+#endif

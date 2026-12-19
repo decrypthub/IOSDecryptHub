@@ -47,8 +47,11 @@ int main(int argc,const char *argv[]){@autoreleasepool{
  [@{@"enabledBundles":@[@"org.owned.current"],@"ownedOtherKey":@"KEEP"} writeToFile:currentPath atomically:YES];
  NSData *before=[NSData dataWithContentsOfFile:currentPath];
  check([idh_scope_read() isEqual:@[@"org.owned.current"]]&&[before isEqual:[NSData dataWithContentsOfFile:currentPath]],"read_current_has_no_file_side_effect");
- NSDictionary *bad=idh_scope_apply(@[@"com.apple.no"],@[]);
+ NSDictionary *bad=idh_scope_apply(@[@"com.apple.springboard"],@[]);
  check(![bad[@"ok"] boolValue]&&[before isEqual:[NSData dataWithContentsOfFile:currentPath]]&&[mirror isEqual:[NSData dataWithContentsOfFile:mirrorPath]],"invalid_change_preserves_both_exact_files");
+ NSDictionary *sysOk=idh_scope_apply(@[@"com.apple.mobilesafari"],@[]);
+ check([sysOk[@"ok"] boolValue]&&[sysOk[@"scope"] containsObject:@"com.apple.mobilesafari"],"normal_system_app_allowed_explicitly");
+ (void)idh_scope_apply(@[],@[@"com.apple.mobilesafari"]);
  NSDictionary *good=idh_scope_apply(@[@"org.owned.add"],@[]);NSDictionary *result=[NSDictionary dictionaryWithContentsOfFile:currentPath];
  check([good[@"ok"] boolValue]&&[result[@"enabledBundles"] isEqual:@[@"org.owned.current",@"org.owned.add"]]&&[result[@"ownedOtherKey"] isEqual:@"KEEP"],"explicit_mutation_updates_only_current_scope_preserves_other_keys");
  check([mirror isEqual:[NSData dataWithContentsOfFile:mirrorPath]],"explicit_mutation_never_rewrites_old_mirror");

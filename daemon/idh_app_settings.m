@@ -1,4 +1,5 @@
 #import "idh_app_settings.h"
+#import "../src/dh_shared.h"
 #import "../src/core/dh_app_settings_schema.h"
 #import "../src/core/dh_capture_schema.h"
 
@@ -73,7 +74,7 @@ static NSArray *generations(NSArray *processes) {
         @"processGenerations":generations(processes),@"catalogue":DHCaptureCatalogue(),@"maxDocumentBytes":@DH_APP_SETTINGS_MAX_BYTES};
 }
 - (NSDictionary *)updateForBundle:(NSString *)bundle request:(NSDictionary *)request processes:(NSArray<NSDictionary *> *)processes {
-    if (!validBundle(bundle) || [bundle hasPrefix:@"com.apple."] || [bundle isEqual:@"com.iosdecrypthub.manager"]) return failed(@"invalid_bundle_id");
+    if (!validBundle(bundle) || DHIsProtectedCoreBundle(bundle)) return failed(@"invalid_bundle_id");
     if (!_readable) return failed(@"app_settings_storage_error");
     if (!exact(request,@[@"revision",@"settings",@"processGenerations"]) ||
         (![request[@"revision"] isEqual:@"0"] && !revision(request[@"revision"])) ||

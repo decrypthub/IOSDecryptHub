@@ -497,7 +497,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     if (![value isKindOfClass:NSArray.class]) return @[];
     NSMutableArray *bundles = [NSMutableArray new];
     for (id item in value)
-        if (stringValue(item,255) && ![item hasPrefix:@"com.apple."] && ![bundles containsObject:item]) [bundles addObject:item];
+        if (stringValue(item,255) && !DHIsProtectedCoreBundle(item) && ![bundles containsObject:item]) [bundles addObject:item];
     return bundles;
 }
 
@@ -613,7 +613,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     if ([action isEqualToString:@"loader_bootstrap"]) {
         if(![message[@"loaderBuild"] isEqual:@DH_VERSION_STR])return failure(@"component_mismatch");
         NSString *bundle=bundleForExecutable(executable);
-        if(!bundle || [bundle hasPrefix:@"com.apple."])return failure(@"invalid_agent");
+        if(!bundle || DHIsProtectedCoreBundle(bundle))return failure(@"invalid_agent");
         return @{@"ok":@YES,@"scopeEnabled":@(IDHSessionModeEnabled() && scopeContains(_scopePath,bundle))};
     }
     if ([action isEqualToString:@"agent_sync"]) {

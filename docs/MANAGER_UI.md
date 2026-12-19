@@ -22,6 +22,16 @@ DHDeviceClient构造idh.device/1领域请求，通过已认证本机device_reque
 
 更新/关于继续放齿轮设置。连接页高级区保留设备记录通道（默认开启；显式关闭由 root 状态目录的 `disabled` 标记持久化）与状态诊断导出；明确关闭通道不是卸载/终止任务。诊断仅状态/身份，不包含采集原始内容。RootHide落盘错误不得隐藏。
 
+## 2026-12-19 视觉与交互重构（Paper Bento 大卡片 + 极简图形 + 三 Tab 拆分）
+
+在保持上述全部产品边界、状态真值与本机 IPC 合同不变的前提下，新增 `app/DHDesignSystem.h/.m` 统一视觉系统（参考 `decrypthub.cn` 「续页 · Paper」材质与配色，完整支持 Light/Dark 动态模式与 Dynamic Type），全面升级为 **Bento 大卡片 + 图形化极简文案** 架构，并将首页、应用开关、连接拆分为独立三 Tab：
+- **首页（`DHHomeViewController`，3 张逻辑递进大卡、零重复导航卡）**：状态全景主卡（渡鸦标识 + 在线灯 + 已登记引擎 / 已启用应用 2 大核心数字）→ 活跃目标横向大图标墙 → 版本与一键检查更新大卡。
+- **应用页（`DHRootViewController`，个人 / 系统 / 已启用三档独立筛选）**：顶部搜索栏 + `个人 / 系统 / 已启用` 三档 Paper 分段筛选；个人与普通系统 App 均展示真实 44pt 图标与注入开关，高危核心系统进程（如 SpringBoard 等，经 `DHIsProtectedCoreBundle()` 统一判定）锁定为 `核心保护` 不可开启。
+- **图标加载修复（`DHAppEnumerator.m`）**：修正私有系统图标调用签名由缺失参数的 `_applicationIconImageForBundleIdentifier:scale:` 为实际有效的 `_applicationIconImageForBundleIdentifier:format:scale:`（经 `NSInvocation` 顺序尝试 format `2/10/0`，arm64/arm64e PAC 安全），并补齐 `bundlePath` 自动解析与 `NSBundle`（`Assets.car`）兜底，44pt Retina 渲染。
+- **应用状态页（`DHAppStatusViewController`，3 段式大卡片）**：应用身份与注入开关/回执一体主卡（点击复制 Bundle ID，核心进程锁定保护）→ 运行进程卡（点击复制代际）→ 重启/停止双列着色彩卡（保留二次确认与 `processGenerations` 围栏）。
+- **连接页（`DHStatusViewController`，专注电脑连接单主卡）**：USB / 局域网状态 + 局域网开关 + 开启后自动浮现的可复制等宽地址槽；移除易造成误解的「记录通道」开关（底层默认开启能力保留，无需在 UI 暴露）。
+- **设置页（`DHSettingsViewController`，专注维护与社区）**：历史版本 / 添加越狱源 / 导出状态诊断三联卡 → 纯白可扫底板公众号大卡 → Telegram / X 双列卡 → 底部极简等宽版本尾注。
+
 ## 验证
 
 当前真实Foundation生产客户端/模型12项通过，5个Manager实现文件iOS15 arm64语法通过。测试替换旧专业历史UI夹具，设备历史API必须独立验证。首次语法命令因-fsyntax-only携带无用linker参数被-Werror拒绝，去掉框架链接参数后通过；原错误和退出码保留于外部证据。

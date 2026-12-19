@@ -70,7 +70,7 @@ CC=$(xcrun --find clang)
 LOADER_SRC="$SCRIPT_DIR/src/loader.m"
 APP_ICON="$SCRIPT_DIR/app/Icon.png"
 APP_WECHAT="$SCRIPT_DIR/app/wechat-follow.png"
-APP_SRCS="$SCRIPT_DIR/app/DHManagerAppDelegate.m $SCRIPT_DIR/app/DHRootViewController.m $SCRIPT_DIR/app/DHStatusViewController.m $SCRIPT_DIR/app/DHSettingsViewController.m $SCRIPT_DIR/app/DHVersionsViewController.m $SCRIPT_DIR/app/DHConfigStore.m $SCRIPT_DIR/app/DHAppEnumerator.m $SCRIPT_DIR/app/DHDeviceClient.m $SCRIPT_DIR/app/DHAppStatusViewController.m $SCRIPT_DIR/src/core/dh_capture_schema.m $SCRIPT_DIR/src/core/dh_app_settings_schema.m $SCRIPT_DIR/src/session/idh_session_ipc.m $SCRIPT_DIR/src/session/idh_mach_transport.c"
+APP_SRCS="$SCRIPT_DIR/app/DHDesignSystem.m $SCRIPT_DIR/app/DHHomeViewController.m $SCRIPT_DIR/app/DHManagerAppDelegate.m $SCRIPT_DIR/app/DHRootViewController.m $SCRIPT_DIR/app/DHStatusViewController.m $SCRIPT_DIR/app/DHSettingsViewController.m $SCRIPT_DIR/app/DHVersionsViewController.m $SCRIPT_DIR/app/DHConfigStore.m $SCRIPT_DIR/app/DHAppEnumerator.m $SCRIPT_DIR/app/DHDeviceClient.m $SCRIPT_DIR/app/DHAppStatusViewController.m $SCRIPT_DIR/src/core/dh_capture_schema.m $SCRIPT_DIR/src/core/dh_app_settings_schema.m $SCRIPT_DIR/src/session/idh_session_ipc.m $SCRIPT_DIR/src/session/idh_mach_transport.c"
 APP_INFO="$SCRIPT_DIR/app/Info.plist"
 APP_ENTITLEMENTS="$SCRIPT_DIR/app/entitlements.plist"
 DAEMON_SRC="$SCRIPT_DIR/daemon/main.m"
@@ -113,7 +113,7 @@ compile_app() {
     $CC "${ARCH_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min="$MIN_IOS" \
         -ObjC -fobjc-arc -Wall -O2 \
         -I"$SCRIPT_DIR/src" -DDH_PACKAGE_ARCH=\"${3}\" \
-        -framework Foundation -framework UIKit -framework UniformTypeIdentifiers -framework CoreGraphics \
+        -framework Foundation -framework UIKit -framework QuartzCore -framework UniformTypeIdentifiers -framework CoreGraphics \
         $APP_SRCS -o "$OUT"
 }
 

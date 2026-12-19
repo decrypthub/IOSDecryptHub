@@ -130,7 +130,8 @@ NSArray *idh_scope_read(void) {
 
 static BOOL idh_valid_bundle(NSString *bid) {
     if (![bid isKindOfClass:NSString.class] || bid.length == 0 || bid.length > 255) return NO;
-    if ([bid hasPrefix:@"com.apple."]) return NO;
+    // 拒绝高危系统核心进程（如 com.apple.springboard 等）与本管理器自身，允许普通系统 App 按需启用。
+    if (DHIsProtectedCoreBundle(bid)) return NO;
     NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
         @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"] invertedSet];
     return [bid rangeOfCharacterFromSet:bad].location == NSNotFound;
