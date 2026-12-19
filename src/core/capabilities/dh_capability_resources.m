@@ -52,7 +52,20 @@ static NSDictionary *tool_start_dump(NSDictionary *args) {
     NSString *mode = [args[@"mode"] isKindOfClass:NSString.class] ? args[@"mode"] : @"bin";
     if (![[DHDumpManager shared] startDump:mode])
         return tool_err(@"dump already running or invalid mode (use 'bin' or 'ipa')");
-    return tool_ok(@{@"started": @YES, @"mode": mode, @"note": @"poll dump_status for progress"});
+    NSString *bp = [[NSBundle mainBundle] bundlePath];
+    NSString *base = [[bp lastPathComponent] stringByDeletingPathExtension];
+    if (!base.length) base = @"app";
+    NSString *outDir = NSTemporaryDirectory() ?: @"";
+    NSString *expectedName = [mode isEqualToString:@"ipa"]
+        ? [NSString stringWithFormat:@"%@.ipa", base]
+        : [NSString stringWithFormat:@"%@-decrypted.zip", base];
+    return tool_ok(@{
+        @"started": @YES,
+        @"mode": mode,
+        @"output_dir": outDir,
+        @"expected_file": [outDir stringByAppendingPathComponent:expectedName],
+        @"note": @"poll dump_status for progress",
+    });
 }
 
 

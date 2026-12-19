@@ -57,6 +57,7 @@ typedef enum {
 // 完整配置在发布 patch 之前应用；发布后的槽位配置不可变。
 typedef struct dh_hook_options {
     int describe_args, capture_return, capture_after;
+    int describe_max_bytes, describe_depth; // describe_args: NSData/NSString 预览上限(默认 1024, 最大 16384) 与容器递归深度(默认 1, 最大 3)
     int fixed_abi; // ObjC 元数据不能识别 ...；post 需要调用者确认固定非变参原型。
     int ptr_arg, len_arg, max_bytes;
     char capture_multi[96], capture_ret_multi[96];

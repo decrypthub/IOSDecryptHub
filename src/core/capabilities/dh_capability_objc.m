@@ -419,15 +419,43 @@ static NSDictionary *tool_objc_call(NSDictionary *args) {
 
     SEL sel = NSSelectorFromString(selName);
     id receiver = nil;
+    Class targetCls = NULL;
     if (objStr) {
         uint64_t a = strtoull(objStr.UTF8String, NULL, 0);
         if (a < 0x100000000ULL) return tool_err(@"object address looks invalid");
+        // 先安全探测 8 字节 isa 并比对已注册类表，避免过期/悬空指针直接崩宿主 App。
+        uint8_t isaBuf[8] = {0};
+        if (analysis_read_memory(a, 8, isaBuf, sizeof(isaBuf)) != 8) {
+            return tool_err([NSString stringWithFormat:@"object address 0x%llx is not readable (expired or freed pointer)", a]);
+        }
+        uint64_t isa = 0;
+        memcpy(&isa, isaBuf, sizeof(isa));
+        targetCls = dh_class_from_isa(isa);
+        if (!targetCls) {
+            return tool_err([NSString stringWithFormat:
+                @"object 0x%llx isa=0x%llx is not a valid live ObjC object (expired/freed pointer or tagged pointer)", a, isa]);
+        }
         receiver = (__bridge id)(void *)(uintptr_t)a;
     } else {
         Class cls = objc_getClass(className.UTF8String);
         if (!cls) return tool_err([NSString stringWithFormat:@"class not found: %@", className]);
-        receiver = isClassMethod ? (id)cls : (id)cls;
+        targetCls = cls;
+        receiver = (id)cls;
         if (!isClassMethod) return tool_err(@"instance call needs 'object' (address); set class_method:true for +method");
+    }
+
+    // GPBMessage 子类直接调 +alloc/+allocWithZone:/+new 或不完整 init 易触发 protobuf descriptor 崩溃；
+    // 明确拦截并提示使用 +message 或已有实例。
+    Class gpbBase = objc_getClass("GPBMessage");
+    if (gpbBase && targetCls && [targetCls isSubclassOfClass:gpbBase]) {
+        if ([selName isEqualToString:@"alloc"] ||
+            [selName isEqualToString:@"allocWithZone:"] ||
+            [selName isEqualToString:@"new"] ||
+            [selName isEqualToString:@"init"]) {
+            return tool_err([NSString stringWithFormat:
+                @"refusing unsafe '%@' on GPBMessage subclass '%s' (protobuf message alloc/init without descriptor crashes host app); use +message or an existing live instance",
+                selName, class_getName(targetCls)]);
+        }
     }
 
     // instance 调用: receiver 是实例, object_getClass(实例) == 它的类 → 查实例方法正确。
@@ -439,132 +467,129 @@ static NSDictionary *tool_objc_call(NSDictionary *args) {
     IMP imp = method_getImplementation(m);
     if (!imp) return tool_err(@"no IMP");
 
-    // 参数编组。默认按 NSString; 特殊形态用字典表示, 解决「签名方法要 int* 出参」这类签名:
-    //   {"$intptr": N}  -> 分配一个 int32 初值 N, 传它的地址 (方法里写回的 errCode 能拿到)
-    //   null            -> nil
-    // 不认识的形态一律退回 description, 保持向后兼容。
+    // 参数编组 (uintptr_t 槽位避免 ARC 触碰标量/指针): null / {$intptr:N} / {type:..., value/hex/base64} / 标量 NSNumber / NSString
     NSMutableArray *keep = [NSMutableArray array];
     int32_t intSlots[8] = {0};
     BOOL intSlotUsed[8] = {NO};
-    // 必须是 __unsafe_unretained: int* 出参要传栈上 intSlots[i] 的地址, 那根本不是对象。
-    // 用默认的 __strong 时 ARC 在赋值点就会对栈地址调 objc_storeStrong → retain 读 isa → SIGSEGV
-    // (实测 rc=139, 崩在赋值语句本身, 走不到方法调用)。
-    __unsafe_unretained id argv[8] = {0};
+    uintptr_t rawArgs[8] = {0};
+    unsigned int methodArgCount = method_getNumberOfArguments(m);
     for (NSUInteger i = 0; i < argList.count; i++) {
         id v = argList[i];
-        if ([v isKindOfClass:[NSNull class]]) { argv[i] = nil; continue; }
-        if ([v isKindOfClass:[NSDictionary class]] && v[@"$intptr"]) {
-            intSlots[i] = (int32_t)[v[@"$intptr"] intValue];
-            intSlotUsed[i] = YES;
-            argv[i] = (__bridge id)(void *)&intSlots[i];
-            continue;
+        if ([v isKindOfClass:[NSNull class]]) { rawArgs[i] = 0; continue; }
+        if ([v isKindOfClass:[NSDictionary class]]) {
+            if (v[@"$intptr"]) {
+                intSlots[i] = (int32_t)[v[@"$intptr"] intValue]; intSlotUsed[i] = YES;
+                rawArgs[i] = (uintptr_t)(void *)&intSlots[i]; continue;
+            }
+            NSString *argType = [v[@"type"] isKindOfClass:[NSString class]] ? [v[@"type"] lowercaseString] : nil;
+            if (argType.length > 0) {
+                id val = v[@"value"];
+                if ([argType isEqualToString:@"null"] || [argType isEqualToString:@"nil"]) { rawArgs[i] = 0; continue; }
+                if ([argType isEqualToString:@"int"] || [argType isEqualToString:@"i32"] || [argType isEqualToString:@"i64"]) {
+                    int64_t n = [val isKindOfClass:[NSNumber class]] ? [val longLongValue] : ([val isKindOfClass:[NSString class]] ? strtoll([val UTF8String], NULL, 0) : 0);
+                    rawArgs[i] = (uintptr_t)(intptr_t)n; continue;
+                }
+                if ([argType isEqualToString:@"uint"] || [argType isEqualToString:@"u32"] || [argType isEqualToString:@"u64"]) {
+                    uint64_t n = [val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : ([val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : 0);
+                    rawArgs[i] = (uintptr_t)n; continue;
+                }
+                if ([argType isEqualToString:@"bool"]) {
+                    BOOL b = [val isKindOfClass:[NSNumber class]] ? [val boolValue] : ([val isKindOfClass:[NSString class]] ? [[val lowercaseString] isEqualToString:@"true"] || [val isEqualToString:@"1"] : NO);
+                    rawArgs[i] = (uintptr_t)(b ? 1 : 0); continue;
+                }
+                if ([argType isEqualToString:@"pointer"]) {
+                    uint64_t p = [val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : ([val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : 0);
+                    rawArgs[i] = (uintptr_t)p; continue;
+                }
+                if ([argType isEqualToString:@"object"]) {
+                    uint64_t p = [val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : ([val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : 0);
+                    uint8_t argIsaBuf[8] = {0}; uint64_t argIsa = 0;
+                    if (p < 0x100000000ULL || analysis_read_memory(p, 8, argIsaBuf, sizeof(argIsaBuf)) != 8)
+                        return tool_err([NSString stringWithFormat:@"arg[%lu] object 0x%llx is not readable", (unsigned long)i, p]);
+                    memcpy(&argIsa, argIsaBuf, sizeof(argIsa));
+                    if (!dh_class_from_isa(argIsa))
+                        return tool_err([NSString stringWithFormat:@"arg[%lu] object 0x%llx isa=0x%llx is not a valid live ObjC object", (unsigned long)i, p, argIsa]);
+                    rawArgs[i] = (uintptr_t)p; continue;
+                }
+                if ([argType isEqualToString:@"data"]) {
+                    NSData *d = [v[@"hex"] isKindOfClass:[NSString class]] ? DHDataFromHex(v[@"hex"])
+                              : ([v[@"base64"] isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:v[@"base64"] options:NSDataBase64DecodingIgnoreUnknownCharacters]
+                              : ([val isKindOfClass:[NSString class]] ? [val dataUsingEncoding:NSUTF8StringEncoding] : nil));
+                    if (!d) return tool_err([NSString stringWithFormat:@"arg[%lu] invalid data encoding (provide hex, base64, or value)", (unsigned long)i]);
+                    [keep addObject:d]; rawArgs[i] = (uintptr_t)(__bridge void *)d; continue;
+                }
+                if ([argType isEqualToString:@"string"]) {
+                    NSString *s = [val isKindOfClass:[NSString class]] ? val : ([val description] ?: @"");
+                    [keep addObject:s]; rawArgs[i] = (uintptr_t)(__bridge void *)s; continue;
+                }
+                return tool_err([NSString stringWithFormat:@"arg[%lu] unsupported type '%@'", (unsigned long)i, argType]);
+            }
+        }
+        if ([v isKindOfClass:[NSNumber class]] && (unsigned int)(i + 2) < methodArgCount) {
+            char argEnc[32] = {0};
+            method_getArgumentType(m, (unsigned int)(i + 2), argEnc, sizeof(argEnc));
+            char ac = argEnc[0];
+            if (ac == 'c' || ac == 'B' || ac == 's' || ac == 'i' || ac == 'l' || ac == 'q') { rawArgs[i] = (uintptr_t)(intptr_t)[v longLongValue]; continue; }
+            if (ac == 'C' || ac == 'S' || ac == 'I' || ac == 'L' || ac == 'Q') { rawArgs[i] = (uintptr_t)[v unsignedLongLongValue]; continue; }
         }
         NSString *s = [v isKindOfClass:[NSString class]] ? v : [v description];
         [keep addObject:s];
-        argv[i] = s;
+        rawArgs[i] = (uintptr_t)(__bridge void *)s;
     }
 
-    // 返回类型编组: 把 IMP 的返回值一律当 id 接, ARC 会对非对象位型(BOOL/int 的 0x1)
-    // 调 objc_retain → 直接崩宿主(实测 triggerByKey: 返 YES 时 SIGBUS far=0x1)。
-    // 先看签名再决定调用形态; 结构体/指针等复杂返回明确拒绝, 不猜。
     char retEnc[32] = {0};
     method_getReturnType(m, retEnc, sizeof(retEnc));
     char rc = retEnc[0];
 
     id result = nil;
     NSMutableDictionary *out = [@{
-        @"class": className ?: @"(object)",
+        @"class": className ?: @(class_getName(targetCls)),
         @"selector": selName,
         @"class_method": isClassMethod ? @YES : @NO,
         @"arg_count": @(argList.count),
     } mutableCopy];
 
+#define DH_CALL_RAW_IMP(RET_T, ASSIGN) do { \
+    switch (argList.count) { \
+        case 0: ASSIGN ((RET_T (*)(id, SEL))imp)(receiver, sel); break; \
+        case 1: ASSIGN ((RET_T (*)(id, SEL, uintptr_t))imp)(receiver, sel, rawArgs[0]); break; \
+        case 2: ASSIGN ((RET_T (*)(id, SEL, uintptr_t, uintptr_t))imp)(receiver, sel, rawArgs[0], rawArgs[1]); break; \
+        case 3: ASSIGN ((RET_T (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t))imp)(receiver, sel, rawArgs[0], rawArgs[1], rawArgs[2]); break; \
+        case 4: ASSIGN ((RET_T (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t))imp)(receiver, sel, rawArgs[0], rawArgs[1], rawArgs[2], rawArgs[3]); break; \
+        case 5: ASSIGN ((RET_T (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))imp)(receiver, sel, rawArgs[0], rawArgs[1], rawArgs[2], rawArgs[3], rawArgs[4]); break; \
+        case 6: ASSIGN ((RET_T (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))imp)(receiver, sel, rawArgs[0], rawArgs[1], rawArgs[2], rawArgs[3], rawArgs[4], rawArgs[5]); break; \
+        default: return tool_err(@"argument count not supported"); \
+    } \
+} while (0)
+
     if (rc != '@' && rc != '#') {
-        // 标量/void 路径: 统一按 intptr_t/double 接, 不进 ARC。
         if (rc == 'f' || rc == 'd') {
             double rv = 0;
-            @try {
-                switch (argList.count) {
-                    case 0: rv = ((double (*)(id, SEL))imp)(receiver, sel); break;
-                    case 1: rv = ((double (*)(id, SEL, id))imp)(receiver, sel, argv[0]); break;
-                    case 2: rv = ((double (*)(id, SEL, id, id))imp)(receiver, sel, argv[0], argv[1]); break;
-                    case 3: rv = ((double (*)(id, SEL, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2]); break;
-                    case 4: rv = ((double (*)(id, SEL, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3]); break;
-                    case 5: rv = ((double (*)(id, SEL, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4]); break;
-                    case 6: rv = ((double (*)(id, SEL, id, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]); break;
-                    default: return tool_err(@"argument count not supported");
-                }
-            } @catch (NSException *ex) {
-                return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]);
-            }
-            out[@"returned_nil"] = @NO;
-            out[@"return_type"] = @(retEnc);
-            out[@"result"] = @(rv);
-            return tool_ok(out);
+            @try { DH_CALL_RAW_IMP(double, rv =); } @catch (NSException *ex) { return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]); }
+            out[@"returned_nil"] = @NO; out[@"return_type"] = @(retEnc); out[@"result"] = @(rv); return tool_ok(out);
         }
         if (rc == 'c' || rc == 'B' || rc == 's' || rc == 'i' || rc == 'l' || rc == 'q' ||
             rc == 'C' || rc == 'S' || rc == 'I' || rc == 'L' || rc == 'Q') {
             intptr_t rv = 0;
-            @try {
-                switch (argList.count) {
-                    case 0: rv = ((intptr_t (*)(id, SEL))imp)(receiver, sel); break;
-                    case 1: rv = ((intptr_t (*)(id, SEL, id))imp)(receiver, sel, argv[0]); break;
-                    case 2: rv = ((intptr_t (*)(id, SEL, id, id))imp)(receiver, sel, argv[0], argv[1]); break;
-                    case 3: rv = ((intptr_t (*)(id, SEL, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2]); break;
-                    case 4: rv = ((intptr_t (*)(id, SEL, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3]); break;
-                    case 5: rv = ((intptr_t (*)(id, SEL, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4]); break;
-                    case 6: rv = ((intptr_t (*)(id, SEL, id, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]); break;
-                    default: return tool_err(@"argument count not supported");
-                }
-            } @catch (NSException *ex) {
-                return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]);
-            }
-            out[@"returned_nil"] = @NO;
-            out[@"return_type"] = @(retEnc);
-            out[@"result"] = @(rv);
-            return tool_ok(out);
+            @try { DH_CALL_RAW_IMP(intptr_t, rv =); } @catch (NSException *ex) { return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]); }
+            out[@"returned_nil"] = @NO; out[@"return_type"] = @(retEnc); out[@"result"] = @(rv); return tool_ok(out);
         }
         if (rc == 'v') {
-            @try {
-                switch (argList.count) {
-                    case 0: ((void (*)(id, SEL))imp)(receiver, sel); break;
-                    case 1: ((void (*)(id, SEL, id))imp)(receiver, sel, argv[0]); break;
-                    case 2: ((void (*)(id, SEL, id, id))imp)(receiver, sel, argv[0], argv[1]); break;
-                    case 3: ((void (*)(id, SEL, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2]); break;
-                    case 4: ((void (*)(id, SEL, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3]); break;
-                    case 5: ((void (*)(id, SEL, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4]); break;
-                    case 6: ((void (*)(id, SEL, id, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]); break;
-                    default: return tool_err(@"argument count not supported");
-                }
-            } @catch (NSException *ex) {
-                return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]);
-            }
-            out[@"returned_nil"] = @YES;
-            out[@"return_type"] = @(retEnc);
-            out[@"result"] = @"(void)";
-            return tool_ok(out);
+            @try { DH_CALL_RAW_IMP(void, ); } @catch (NSException *ex) { return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]); }
+            out[@"returned_nil"] = @YES; out[@"return_type"] = @(retEnc); out[@"result"] = @"(void)"; return tool_ok(out);
         }
         return tool_err([NSString stringWithFormat:@"unsupported return type '%s' (only object/void/scalar returns are marshalled)", retEnc]);
     }
 
-    @try {
-        switch (argList.count) {
-            case 0: result = ((id (*)(id, SEL))imp)(receiver, sel); break;
-            case 1: result = ((id (*)(id, SEL, id))imp)(receiver, sel, argv[0]); break;
-            case 2: result = ((id (*)(id, SEL, id, id))imp)(receiver, sel, argv[0], argv[1]); break;
-            case 3: result = ((id (*)(id, SEL, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2]); break;
-            case 4: result = ((id (*)(id, SEL, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3]); break;
-            case 5: result = ((id (*)(id, SEL, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4]); break;
-            case 6: result = ((id (*)(id, SEL, id, id, id, id, id, id))imp)(receiver, sel, argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]); break;
-            default: return tool_err(@"argument count not supported");
-        }
-    } @catch (NSException *ex) {
+    @try { DH_CALL_RAW_IMP(id, result =); } @catch (NSException *ex) {
         return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]);
     }
+#undef DH_CALL_RAW_IMP
 
     out[@"returned_nil"] = result ? @NO : @YES;
     if (result) {
         out[@"return_class"] = NSStringFromClass([result class]);
+        out[@"return_address"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)(__bridge void *)result];
         NSString *desc = nil;
         if ([result isKindOfClass:[NSString class]]) desc = result;
         else if ([result isKindOfClass:[NSData class]]) {
@@ -572,6 +597,8 @@ static NSDictionary *tool_objc_call(NSDictionary *args) {
             NSUInteger take = MIN(d.length, (NSUInteger)4096);
             desc = [NSString stringWithFormat:@"NSData(%lu) %@", (unsigned long)d.length,
                     DHHexFromData([d subdataWithRange:NSMakeRange(0, take)])];
+            out[@"data_length"] = @(d.length);
+            out[@"bytes_address"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)d.bytes];
         } else desc = [result description];
         if (desc.length > 4096) desc = [[desc substringToIndex:4096] stringByAppendingString:@"…"];
         out[@"result"] = desc ?: @"";

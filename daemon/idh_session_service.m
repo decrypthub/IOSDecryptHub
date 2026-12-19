@@ -399,16 +399,42 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 - (NSDictionary *)forwardTool:(NSString *)name arguments:(NSDictionary *)arguments queue:(dispatch_queue_t)queue {
     __block NSDictionary *begun;
     __block IDHForward *call;
+    __block pid_t targetPid = 0;
+    __block NSString *targetBundle = nil;
     dispatch_sync(queue, ^{
         begun = [self beginForwardLocked:name arguments:arguments];
-        if ([begun[@"ok"] boolValue]) call = _forwards[begun[@"callID"]];
+        if ([begun[@"ok"] boolValue]) {
+            call = _forwards[begun[@"callID"]];
+            NSDictionary *entry = call.generation ? _presence[call.generation] : nil;
+            targetPid = [entry[@"pid"] isKindOfClass:NSNumber.class] ? (pid_t)[entry[@"pid"] intValue] : 0;
+            targetBundle = [entry[@"bundleId"] isKindOfClass:NSString.class] ? entry[@"bundleId"] : nil;
+        }
     });
     if (![begun[@"ok"] boolValue]) return IDHCapabilityError(begun[@"error"], begun);
     long wait = dispatch_semaphore_wait(call.semaphore, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
     __block NSDictionary *result;
     dispatch_sync(queue, ^{
         if (_forwards[call.callID] == call) [_forwards removeObjectForKey:call.callID];
-        result = wait == 0 && call.result ? call.result : IDHCapabilityError(@"agent_timeout", nil);
+        if (wait == 0 && call.result) {
+            result = call.result;
+        } else {
+            NSDictionary *entry = call.generation ? _presence[call.generation] : nil;
+            pid_t pid = [entry[@"pid"] isKindOfClass:NSNumber.class] ? (pid_t)[entry[@"pid"] intValue] : targetPid;
+            NSString *bundle = [entry[@"bundleId"] isKindOfClass:NSString.class] ? entry[@"bundleId"] : targetBundle;
+            BOOL dead = (pid > 1 && kill(pid, 0) != 0 && errno == ESRCH);
+            if (dead) {
+                if (call.generation) [_presence removeObjectForKey:call.generation];
+                result = IDHCapabilityError(@"target_terminated", @{
+                    @"code": @"TARGET_TERMINATED",
+                    @"bundleId": bundle ?: @"",
+                    @"pid": @(pid),
+                    @"processGeneration": call.generation ?: @"",
+                    @"message": @"Target process exited or crashed during call; relaunch the app and reinstall dynamic hooks",
+                });
+            } else {
+                result = IDHCapabilityError(@"agent_timeout", nil);
+            }
+        }
     });
     return result;
 }
@@ -732,6 +758,21 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return failure(@"invalid_arguments");
     if ([tool isEqualToString:@"list_installed_apps"]) {
         NSMutableDictionary *base = [idh_apps_list() mutableCopy];
+        BOOL userOnly = [arguments[@"user_only"] isKindOfClass:NSNumber.class] && [arguments[@"user_only"] boolValue];
+        NSString *bundleQuery = [arguments[@"bundle"] isKindOfClass:NSString.class] ? [arguments[@"bundle"] lowercaseString] : nil;
+        if (userOnly || bundleQuery.length > 0) {
+            NSMutableArray *filtered = [NSMutableArray array];
+            for (NSDictionary *app in base[@"apps"]) {
+                if (userOnly && ![app[@"kind"] isEqualToString:@"user"]) continue;
+                if (bundleQuery.length > 0) {
+                    NSString *bid = [app[@"bundleId"] isKindOfClass:NSString.class] ? [app[@"bundleId"] lowercaseString] : @"";
+                    NSString *nm = [app[@"name"] isKindOfClass:NSString.class] ? [app[@"name"] lowercaseString] : @"";
+                    if (![bid containsString:bundleQuery] && ![nm containsString:bundleQuery]) continue;
+                }
+                [filtered addObject:app];
+            }
+            base[@"apps"] = filtered;
+        }
         NSArray *recorded = [self enrichedAppSummaries];
         if (recorded) base[@"recorded"] = recorded;
         return base;

@@ -142,7 +142,11 @@ int dh_thunk_has_method(const char *class_name,const char *selector,int class_me
 }
 
 void dh_thunk_options_default(dh_hook_options *o) {
-    memset(o, 0, sizeof(*o)); o->ptr_arg = -1; o->len_arg = -1;
+    memset(o, 0, sizeof(*o));
+    o->ptr_arg = -1;
+    o->len_arg = -1;
+    o->describe_max_bytes = 1024;
+    o->describe_depth = 1;
 }
 
 int dh_thunk_validate_options(const dh_hook_options *o, char *err, size_t errsz) {
@@ -151,6 +155,10 @@ int dh_thunk_validate_options(const dh_hook_options *o, char *err, size_t errsz)
     else if (o->ptr_arg < -1 || o->ptr_arg > 8 || o->len_arg < -1 || o->len_arg > 8 ||
              (o->ptr_arg >= 0 && (o->max_bytes < 1 || o->max_bytes > DH_THUNK_CAPTURE_MAX)))
         failure = "capture_memory register/length/budget invalid";
+    else if (o->describe_max_bytes < 0 || o->describe_max_bytes > 16384)
+        failure = "describe_max_bytes must be within 1..16384";
+    else if (o->describe_depth < 0 || o->describe_depth > 3)
+        failure = "describe_depth must be within 0..3";
     else if (o->capture_after && o->ptr_arg < 0) failure = "capture_after requires capture_memory";
     else if (dh_thunk_validate_capture_multi(o->capture_multi)) failure = "capture_multi invalid or outside budget";
     else if (dh_thunk_validate_capture_ret_multi(o->capture_ret_multi)) failure = "capture_ret_multi accepts only x0/x1 within budget";
@@ -670,7 +678,160 @@ static BOOL dh_is_runtime_class(Class c) {
     return bsearch(&c, gDHKnownClasses, gDHKnownClassCount, sizeof(Class), dh_class_cmp) != NULL;
 }
 
-static NSString *dh_describe_arg(uint64_t v, NSDictionary **snapshot, BOOL trusted_object) {
+static NSString *dh_describe_object_depth(id obj, uint64_t addr, NSDictionary **snapshot, int max_bytes, int depth) {
+    if (snapshot) *snapshot = nil;
+    if (!obj) {
+        if (snapshot) *snapshot = @{@"kind": @"nil"};
+        return @"nil";
+    }
+    NSUInteger cap = (NSUInteger)(max_bytes > 0 ? MIN(max_bytes, 16384) : 1024);
+    @try {
+        if ([obj isKindOfClass:[NSData class]]) {
+            NSData *data = (NSData *)obj;
+            NSUInteger take = MIN(data.length, cap);
+            const void *rawBytes = data.length > 0 ? data.bytes : NULL;
+            NSString *bytesAddr = rawBytes
+                ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)rawBytes]
+                : @"0x0";
+            if (snapshot) *snapshot = @{
+                @"kind": @"NSData",
+                @"length": [NSString stringWithFormat:@"%lu", (unsigned long)data.length],
+                @"byteLength": @(data.length),
+                @"bytes_address": bytesAddr,
+                @"capturedLength": @(take),
+                @"hex": DHHexFromData([data subdataWithRange:NSMakeRange(0, take)]),
+                @"truncated": @(take < data.length),
+            };
+            NSUInteger previewBytes = MIN(take, (NSUInteger)512);
+            NSData *head = previewBytes ? [data subdataWithRange:NSMakeRange(0, previewBytes)] : [NSData data];
+            return [NSString stringWithFormat:@"NSData(%lu @%@) %@%@", (unsigned long)data.length,
+                    bytesAddr, DHHexFromData(head), data.length > previewBytes ? @"…" : @""];
+        }
+        if ([obj isKindOfClass:[NSString class]]) {
+            NSString *s = (NSString *)obj;
+            NSUInteger snapCap = MAX((NSUInteger)1024, cap);
+            NSString *bounded = s.length > snapCap ? [s substringToIndex:snapCap] : s;
+            NSData *utf8 = [bounded dataUsingEncoding:NSUTF8StringEncoding];
+            if (snapshot) *snapshot = @{
+                @"kind": @"NSString",
+                @"length": [NSString stringWithFormat:@"%lu", (unsigned long)s.length],
+                @"text": bounded,
+                @"hex": DHHexFromData(utf8),
+                @"capturedLength": @(utf8.length),
+                @"truncated": @(bounded.length < s.length),
+            };
+            NSString *t = s.length > 4000 ? [[s substringToIndex:4000] stringByAppendingString:@"…"] : s;
+            return [NSString stringWithFormat:@"NSString(%lu) %@", (unsigned long)s.length, t];
+        }
+        if ([obj isKindOfClass:[NSNumber class]]) {
+            NSNumber *num = (NSNumber *)obj;
+            if (snapshot) *snapshot = @{@"kind": @"NSNumber", @"value": num};
+            return [NSString stringWithFormat:@"NSNumber(%@)", [num stringValue]];
+        }
+        if ([obj isKindOfClass:[NSURL class]]) {
+            NSString *u = [(NSURL *)obj absoluteString] ?: @"";
+            if (snapshot) *snapshot = @{@"kind": @"NSURL", @"url": u};
+            return [NSString stringWithFormat:@"NSURL(%@)", u];
+        }
+        if ([obj isKindOfClass:[NSArray class]]) {
+            NSArray *arr = (NSArray *)obj;
+            NSUInteger count = arr.count;
+            if (depth <= 0) {
+                if (snapshot) *snapshot = @{
+                    @"kind": @"NSArray",
+                    @"count": @(count),
+                    @"address": [NSString stringWithFormat:@"0x%llx", addr],
+                    @"truncated": @(count > 0),
+                };
+                return [NSString stringWithFormat:@"NSArray(%lu @0x%llx)", (unsigned long)count, addr];
+            }
+            NSUInteger shown = MIN(count, (NSUInteger)16);
+            NSMutableArray *itemSnaps = [NSMutableArray arrayWithCapacity:shown];
+            NSMutableArray *itemDescs = [NSMutableArray arrayWithCapacity:shown];
+            int childCap = MIN((int)cap, 256);
+            for (NSUInteger i = 0; i < shown; i++) {
+                id item = arr[i];
+                uint64_t itemAddr = (uint64_t)(uintptr_t)(__bridge void *)item;
+                NSDictionary *childSnap = nil;
+                NSString *childDesc = dh_describe_object_depth(item, itemAddr, &childSnap, childCap, depth - 1);
+                [itemSnaps addObject:childSnap ?: @{@"kind": @"unknown"}];
+                [itemDescs addObject:childDesc ?: @"?"];
+            }
+            if (snapshot) *snapshot = @{
+                @"kind": @"NSArray",
+                @"count": @(count),
+                @"shown": @(shown),
+                @"truncated": @(shown < count),
+                @"items": itemSnaps,
+            };
+            NSMutableString *joined = [NSMutableString stringWithFormat:@"NSArray(%lu) [", (unsigned long)count];
+            for (NSUInteger i = 0; i < itemDescs.count; i++) {
+                if (i > 0) [joined appendString:@", "];
+                [joined appendString:itemDescs[i]];
+                if (joined.length > 2000) { [joined appendString:@", …"]; break; }
+            }
+            if (shown < count && ![joined hasSuffix:@"…"]) [joined appendFormat:@", …(+%lu)", (unsigned long)(count - shown)];
+            [joined appendString:@"]"];
+            return joined;
+        }
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)obj;
+            NSUInteger count = dict.count;
+            if (depth <= 0) {
+                if (snapshot) *snapshot = @{
+                    @"kind": @"NSDictionary",
+                    @"count": @(count),
+                    @"address": [NSString stringWithFormat:@"0x%llx", addr],
+                    @"truncated": @(count > 0),
+                };
+                return [NSString stringWithFormat:@"NSDictionary(%lu @0x%llx)", (unsigned long)count, addr];
+            }
+            NSUInteger shown = 0;
+            NSMutableArray *entrySnaps = [NSMutableArray arrayWithCapacity:MIN(count, (NSUInteger)16)];
+            NSMutableArray *entryDescs = [NSMutableArray arrayWithCapacity:MIN(count, (NSUInteger)16)];
+            int childCap = MIN((int)cap, 256);
+            for (id key in dict) {
+                if (shown >= 16) break;
+                shown++;
+                NSString *keyText = [key isKindOfClass:[NSString class]] ? key
+                                  : [key isKindOfClass:[NSNumber class]] ? [key stringValue]
+                                  : [NSString stringWithFormat:@"<%@: 0x%llx>",
+                                     NSStringFromClass(object_getClass(key)) ?: @"?",
+                                     (unsigned long long)(uintptr_t)(__bridge void *)key];
+                id val = dict[key];
+                uint64_t valAddr = (uint64_t)(uintptr_t)(__bridge void *)val;
+                NSDictionary *valSnap = nil;
+                NSString *valDesc = dh_describe_object_depth(val, valAddr, &valSnap, childCap, depth - 1);
+                [entrySnaps addObject:@{@"key": keyText ?: @"?", @"value": valSnap ?: @{@"kind": @"unknown"}}];
+                [entryDescs addObject:[NSString stringWithFormat:@"%@=%@", keyText ?: @"?", valDesc ?: @"?"]];
+            }
+            if (snapshot) *snapshot = @{
+                @"kind": @"NSDictionary",
+                @"count": @(count),
+                @"shown": @(shown),
+                @"truncated": @(shown < count),
+                @"entries": entrySnaps,
+            };
+            NSMutableString *joined = [NSMutableString stringWithFormat:@"NSDictionary(%lu) {", (unsigned long)count];
+            for (NSUInteger i = 0; i < entryDescs.count; i++) {
+                if (i > 0) [joined appendString:@", "];
+                [joined appendString:entryDescs[i]];
+                if (joined.length > 2000) { [joined appendString:@", …"]; break; }
+            }
+            if (shown < count && ![joined hasSuffix:@"…"]) [joined appendFormat:@", …(+%lu)", (unsigned long)(count - shown)];
+            [joined appendString:@"}"];
+            return joined;
+        }
+        // 不执行任意目标对象的 description：它可能有副作用/递归/高开销。
+        NSString *name = NSStringFromClass(object_getClass(obj));
+        if (snapshot) *snapshot = @{@"kind": @"object", @"class": name ?: @"?", @"address": [NSString stringWithFormat:@"0x%llx", addr]};
+        return [NSString stringWithFormat:@"<%@: 0x%llx>", name ?: @"?", addr];
+    } @catch (__unused NSException *ex) {
+        return @"<describe-exception>";
+    }
+}
+
+static NSString *dh_describe_arg(uint64_t v, NSDictionary **snapshot, BOOL trusted_object, int max_bytes, int depth) {
     if (snapshot) *snapshot = nil;
     if (v < 0x100000000ULL || (v & 0x7)) return nil;
     // trusted_object: 调用方已用 ObjC 类型编码(@/#)证明这是对象参数/返回值。
@@ -687,9 +848,6 @@ static NSString *dh_describe_arg(uint64_t v, NSDictionary **snapshot, BOOL trust
         vm_size_t got = 0;
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)v, sizeof(isaRaw),
                               (vm_address_t)&isaRaw, &got) != KERN_SUCCESS || got != sizeof(isaRaw)) return nil;
-        // isa 的编码随平台而变(实测 arm64e/Apple Silicon: PAC 签名在高位 + 低位若干标志位,
-        // 例如真实类 0x1f4c106e8 会以 0x1000001f4c106e9 出现)。逐个候选剥离后比对运行时类表,
-        // 命中任意一个才认为「这是个对象」; 全部不中直接放弃(裸缓冲/出参指针都是这种)。
         uint64_t masked = isaRaw & 0x0000FFFFFFFFFFFFULL;
         uint64_t lower  = isaRaw & 0x0000000FFFFFFFFFULL;
         uint64_t cands[5] = {
@@ -703,35 +861,7 @@ static NSString *dh_describe_arg(uint64_t v, NSDictionary **snapshot, BOOL trust
         if (!isObj) return nil;
     }
     id obj = (__bridge id)(void *)v;
-    @try {
-        if ([obj isKindOfClass:[NSData class]]) {
-            NSData *data = (NSData *)obj;
-            NSUInteger take = MIN(data.length, (NSUInteger)256);
-            if (snapshot) *snapshot = @{@"kind": @"NSData", @"length": [NSString stringWithFormat:@"%lu", (unsigned long)data.length],
-                @"capturedLength": @(take), @"hex": DHHexFromData([data subdataWithRange:NSMakeRange(0, take)]), @"truncated": @(take < data.length)};
-            NSUInteger n = MIN(data.length, (NSUInteger)64);
-            NSData *head = n ? [data subdataWithRange:NSMakeRange(0, n)] : [NSData data];
-            return [NSString stringWithFormat:@"NSData(%lu) %@%@", (unsigned long)data.length,
-                    DHHexFromData(head), data.length > n ? @"…" : @""];
-        }
-        if ([obj isKindOfClass:[NSString class]]) {
-            NSString *s = (NSString *)obj;
-            NSString *bounded = s.length > 1024 ? [s substringToIndex:1024] : s;
-            NSData *utf8 = [bounded dataUsingEncoding:NSUTF8StringEncoding];
-            if (snapshot) *snapshot = @{@"kind": @"NSString", @"length": [NSString stringWithFormat:@"%lu", (unsigned long)s.length],
-                @"text": bounded, @"hex": DHHexFromData(utf8), @"capturedLength": @(utf8.length), @"truncated": @(bounded.length < s.length)};
-            // 返回值常常就是整条签名/header (几百到几千字符), 截到 200 会把要看的字段切掉。
-            // 这里放宽到 4000 字符, 与事件 detail 的展示上限一致; 再长的才截断。
-            NSString *t = s.length > 4000 ? [[s substringToIndex:4000] stringByAppendingString:@"…"] : s;
-            return [NSString stringWithFormat:@"NSString(%lu) %@", (unsigned long)s.length, t];
-        }
-        // 不执行任意目标对象的 description：它可能有副作用/递归/高开销。
-        NSString *name = NSStringFromClass(object_getClass(obj));
-        if (snapshot) *snapshot = @{@"kind": @"object", @"class": name ?: @"?", @"address": [NSString stringWithFormat:@"0x%llx", v]};
-        return [NSString stringWithFormat:@"<%@: 0x%llx>", name ?: @"?", v];
-    } @catch (__unused NSException *ex) {
-        return @"<describe-exception>";
-    }
+    return dh_describe_object_depth(obj, v, snapshot, max_bytes, depth);
 }
 
 // C 符号参数: 把指针当「可打印 C 字符串」尝试(只读 256B, 必须 NUL 结尾且全是可见字符)。
@@ -871,7 +1001,7 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                     if (o->describe_args && dh_method_arg_type(type) == 2) {
                         NSDictionary *object = nil;
                         // 类型编码已确认是对象(@/#), 走 trusted 路径, 避免在命中线程 realize 全类表。
-                        NSString *description = dh_describe_arg(value, &object, YES);
+                        NSString *description = dh_describe_arg(value, &object, YES, o->describe_max_bytes, o->describe_depth);
                         if (object) arg[@"object"] = object;
                         if (description.length) [detail appendFormat:@"  arg%u = %@\n", i, description];
                     }
@@ -928,7 +1058,7 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
             if (dh_method_arg_type(s->return_type) == 2) {
                 NSDictionary *object = nil;
                 // 返回类型编码已确认是对象, 同样跳过全类表校验。
-                NSString *description = dh_describe_arg(regs[0], &object, YES);
+                NSString *description = dh_describe_arg(regs[0], &object, YES, o->describe_max_bytes, o->describe_depth);
                 if (object) value[@"object"] = object;
                 if (description.length) {
                     e.input = [description dataUsingEncoding:NSUTF8StringEncoding];

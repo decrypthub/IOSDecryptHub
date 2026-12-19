@@ -81,6 +81,22 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
     o->describe_args = [args[@"describe_args"] boolValue];
     o->capture_return = [args[@"capture_return"] boolValue];
     o->capture_after = [args[@"capture_after"] boolValue];
+    id maxDescVal = args[@"describe_max_bytes"] ?: args[@"preview_bytes"];
+    if (maxDescVal) {
+        double num = [maxDescVal isKindOfClass:NSNumber.class] ? [maxDescVal doubleValue] : NAN;
+        if (!isfinite(num) || floor(num) != num || num < 1 || num > 16384) {
+            *error = @"describe_max_bytes / preview_bytes must be an integer in 1..16384"; return NO;
+        }
+        o->describe_max_bytes = (int)num;
+    }
+    id depthVal = args[@"describe_depth"];
+    if (depthVal) {
+        double num = [depthVal isKindOfClass:NSNumber.class] ? [depthVal doubleValue] : NAN;
+        if (!isfinite(num) || floor(num) != num || num < 0 || num > 3) {
+            *error = @"describe_depth must be an integer in 0..3"; return NO;
+        }
+        o->describe_depth = (int)num;
+    }
     if (args[@"post_abi"] && ![args[@"post_abi"] isEqual:@"fixed-nonvariadic"]) {
         *error = @"post_abi supports only fixed-nonvariadic"; return NO;
     }

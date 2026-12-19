@@ -10,8 +10,11 @@ static NSArray *device_definitions(void) {
             @"properties":@{@"bundleId":@{@"type":@"string"},@"revision":@{@"type":@"string"},@"settings":@{@"type":@"object"},
                 @"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}}}}},
 
-        @{@"name": @"list_installed_apps", @"description": @"List installed apps, current injection scope, and per-app stored event summaries.",
-          @"inputSchema": @{@"type": @"object", @"properties": @{}}},
+        @{@"name": @"list_installed_apps", @"description": @"List installed apps (with version/build), current injection scope, and per-app stored event summaries. Optional user_only or bundle filter.",
+          @"inputSchema": @{@"type": @"object", @"properties": @{
+              @"user_only": @{@"type": @"boolean", @"description": @"When true, return only user-installed apps (kind == user)"},
+              @"bundle": @{@"type": @"string", @"description": @"Optional case-insensitive substring filter on bundleId or app name"},
+          }}},
         @{@"name": @"read_app_events", @"description": @"Read an app's stored events. Omit after/before to read the latest slice; pass before=oldestSeq to page older events, or after=latestSeq to poll newer events.",
           @"inputSchema": @{@"type": @"object", @"required": @[@"bundle_id"], @"properties": @{
               @"bundle_id": @{@"type": @"string", @"description": @"App bundle identifier"},

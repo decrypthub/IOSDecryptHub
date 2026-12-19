@@ -14,6 +14,7 @@
 #import "dh_flow.h"
 #import "hook_webkit.h"
 #import "dh_symtab.h"
+#import "dh_macho_sections.h"
 #import "../../trace/qbdi_trace.h"
 #import "../../trace/qbdi_live.h"
 #import "../../trace/qbdi_control_selftest.h"
@@ -25,6 +26,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#import <objc/runtime.h>
 #ifndef DH_VERSION_STR
 #define DH_VERSION_STR "0.0.0"
 #endif
@@ -142,41 +145,51 @@ static NSDictionary *tool_get_diag(NSDictionary *args) {
 static NSDictionary *tool_get_capture_coverage(NSDictionary *args) {
     (void)args;
     NSArray *items = @[
-        @[@"NSURLSession (ObjC)", @"", @"运行时 swizzle, 恒可用"],
-        @[@"NSURLConnection (ObjC)", @"", @"运行时 swizzle, 恒可用"],
-        @[@"OpenSSL/BoringSSL TLS", @"SSL_write", @"App 自带 TLS 才走这里"],
-        @[@"OpenSSL/BoringSSL TLS", @"SSL_write_ex", @""],
-        @[@"Apple SecureTransport", @"SSLWrite", @"Apple 命名无下划线: SSLWrite/SSLRead"],
-        @[@"Apple SecureTransport", @"SSLRead", @""],
-        @[@"BSD socket", @"socket", @"fd 生命周期跟踪"],
-        @[@"BSD socket", @"accept", @"服务端连接登记"],
-        @[@"BSD socket", @"connect", @"自研网络栈入口(可拿 ip:port)"],
-        @[@"BSD socket", @"send", @"TLS 密文; 仅能解 ClientHello SNI"],
-        @[@"BSD socket", @"sendto", @""],
-        @[@"BSD socket", @"sendmsg", @""],
-        @[@"BSD socket", @"recv", @""],
-        @[@"BSD socket", @"recvfrom", @""],
-        @[@"BSD socket", @"recvmsg", @""],
-        @[@"BSD socket", @"read", @"仅对已跟踪 socket fd 记录"],
-        @[@"BSD socket", @"write", @"仅对已跟踪 socket fd 记录"],
-        @[@"BSD socket", @"getaddrinfo", @"域名解析"],
-        @[@"Network.framework", @"nw_connection_send", @"NW 栈的明文入口"],
-        @[@"Network.framework", @"nw_connection_receive", @"NW 栈的明文接收"],
-        @[@"WebSocket (ObjC)", @"", @"NSURLSessionWebSocketTask 真实子类 send/recv/ping"],
-        @[@"WebKit (ObjC)", @"", @"宿主侧 WKWebView 导航/JS bridge/Cookie/Scheme；不含 WebContent/Networking 进程"],
-        @[@"Security RSA (modern)", @"SecKeyCreateEncryptedData", @""],
-        @[@"Security RSA (legacy)", @"SecKeyEncrypt", @""],
-        @[@"OpenSSL RSA", @"RSA_public_encrypt", @"静态链接时不可 hook"],
-        @[@"OpenSSL RSA", @"EVP_PKEY_encrypt", @""],
-        @[@"CommonCrypto", @"CCCrypt", @"对称加密(AES/DES)"],
-        @[@"CommonCrypto RNG", @"CCRandomGenerateBytes", @"随机数(RSA 填充常用)"],
-        @[@"Security RNG", @"SecRandomCopyBytes", @""],
+        @[@"NSURLSession (ObjC)", @"", @"运行时 swizzle, 恒可用", @(DHCategoryNetwork)],
+        @[@"NSURLConnection (ObjC)", @"", @"运行时 swizzle, 恒可用", @(DHCategoryNetwork)],
+        @[@"OpenSSL/BoringSSL TLS", @"SSL_write", @"App 自带 TLS 才走这里", @(DHCategoryNetwork)],
+        @[@"OpenSSL/BoringSSL TLS", @"SSL_write_ex", @"", @(DHCategoryNetwork)],
+        @[@"Apple SecureTransport", @"SSLWrite", @"Apple 命名无下划线: SSLWrite/SSLRead", @(DHCategoryNetwork)],
+        @[@"Apple SecureTransport", @"SSLRead", @"", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"socket", @"fd 生命周期跟踪", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"accept", @"服务端连接登记", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"connect", @"自研网络栈入口(可拿 ip:port)", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"send", @"TLS 密文; 仅能解 ClientHello SNI", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"sendto", @"", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"sendmsg", @"", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"recv", @"", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"recvfrom", @"", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"recvmsg", @"", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"read", @"仅对已跟踪 socket fd 记录", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"write", @"仅对已跟踪 socket fd 记录", @(DHCategoryNetwork)],
+        @[@"BSD socket", @"getaddrinfo", @"域名解析", @(DHCategoryNetwork)],
+        @[@"Network.framework", @"nw_connection_send", @"NW 栈的明文入口", @(DHCategoryNetwork)],
+        @[@"Network.framework", @"nw_connection_receive", @"NW 栈的明文接收", @(DHCategoryNetwork)],
+        @[@"WebSocket (ObjC)", @"", @"NSURLSessionWebSocketTask 真实子类 send/recv/ping", @(DHCategoryNetwork)],
+        @[@"WebKit (ObjC)", @"", @"宿主侧 WKWebView 导航/JS bridge/Cookie/Scheme；不含 WebContent/Networking 进程", @(DHCategoryNetwork)],
+        @[@"Security RSA (modern)", @"SecKeyCreateEncryptedData", @"", @(DHCategoryAsymmetric)],
+        @[@"Security RSA (legacy)", @"SecKeyEncrypt", @"", @(DHCategoryAsymmetric)],
+        @[@"OpenSSL RSA", @"RSA_public_encrypt", @"静态链接时不可 hook", @(DHCategoryAsymmetric)],
+        @[@"OpenSSL RSA", @"EVP_PKEY_encrypt", @"", @(DHCategoryAsymmetric)],
+        @[@"CommonCrypto", @"CCCrypt", @"对称加密(AES/DES)", @(DHCategorySymmetric)],
+        @[@"CommonCrypto RNG", @"CCRandomGenerateBytes", @"随机数(RSA 填充常用)", @(DHCategoryOther)],
+        @[@"Security RNG", @"SecRandomCopyBytes", @"", @(DHCategoryOther)],
     ];
+    DHLogStore *store = [DHLogStore shared];
+    NSUInteger netHits = [store countForCategory:DHCategoryNetwork];
+    NSUInteger symHits = [store countForCategory:DHCategorySymmetric];
+    NSUInteger asymHits = [store countForCategory:DHCategoryAsymmetric];
+    NSUInteger digestHits = [store countForCategory:DHCategoryDigest];
+    NSUInteger hmacHits = [store countForCategory:DHCategoryHMAC];
+    NSUInteger keychainHits = [store countForCategory:DHCategoryKeychain];
+    NSUInteger otherHits = [store countForCategory:DHCategoryOther];
+
     int imageCount = dh_symtab_image_count();
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableDictionary *layerAvail = [NSMutableDictionary dictionary];
     for (NSArray *item in items) {
         NSString *layer = item[0], *sym = item[1], *hint = item[2];
+        DHCategory cat = (DHCategory)[item[3] integerValue];
         BOOL available = YES;
         int images = 0;
         if (sym.length) {
@@ -194,15 +207,128 @@ static NSDictionary *tool_get_capture_coverage(NSDictionary *args) {
                           @"symbol": sym.length ? sym : @"(runtime swizzle)",
                           @"available": available ? @YES : @NO,
                           @"images_importing": @(images),
+                          @"category_hits": @([store countForCategory:cat]),
                           @"hint": hint}];
     }
     NSMutableArray *blind = [NSMutableArray array];
     for (NSString *layer in layerAvail) if (![layerAvail[layer] boolValue]) [blind addObject:layer];
+
+    // 诊断 App 自研/内嵌网络栈 (Cronet / QUIC / gRPC / 静态链接 BoringSSL / TTNet / Mars 等):
+    // 扫描已加载镜像路径 + O(1) objc_getClass 探测，绝不调用 objc_copyClassList。
+    NSMutableArray<NSDictionary *> *stackIndicators = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenTags = [NSMutableSet set];
+    NSArray<NSArray<NSString *> *> *imageSignatures = @[
+        @[@"cronet", @"Cronet"],
+        @[@"quiche", @"QUICHE/QUIC"],
+        @[@"grpc", @"gRPC"],
+        @[@"boringssl", @"BoringSSL"],
+        @[@"libssl", @"OpenSSL/BoringSSL"],
+        @[@"ttnet", @"TTNet"],
+        @[@"mars", @"WeChat Mars"],
+        @[@"tnet", @"TNet"],
+        @[@"envoy", @"Envoy Mobile"],
+        @[@"curl", @"libcurl"],
+    ];
+    uint32_t dyldCount = _dyld_image_count();
+    for (uint32_t i = 0; i < dyldCount; i++) {
+        const char *cpath = _dyld_get_image_name(i);
+        if (!cpath) continue;
+        NSString *lower = [[NSString stringWithUTF8String:cpath] lowercaseString];
+        if (!lower.length) continue;
+        // 跳过系统目录 (/System/Library, /usr/lib)，只盯 App/Framework 携带的自研栈镜像
+        if ([lower hasPrefix:@"/system/"] || [lower hasPrefix:@"/usr/lib/"]) continue;
+        for (NSArray<NSString *> *sig in imageSignatures) {
+            if ([lower containsString:sig[0]] && ![seenTags containsObject:sig[1]]) {
+                [seenTags addObject:sig[1]];
+                [stackIndicators addObject:@{
+                    @"stack": sig[1],
+                    @"evidence": @"loaded_image",
+                    @"match": [[NSString stringWithUTF8String:cpath] lastPathComponent] ?: @"",
+                }];
+            }
+        }
+    }
+    NSArray<NSArray<NSString *> *> *classSignatures = @[
+        @[@"Cronet", @"Cronet"],
+        @[@"SCNNetworkTypesUrlRequest", @"Cronet/SCNativeNetwork"],
+        @[@"SCNGrpcGrpcParameters", @"gRPC/SCNative"],
+        @[@"GRPCCall", @"gRPC"],
+        @[@"GRPCCall2", @"gRPC"],
+        @[@"GRPCChannel", @"gRPC"],
+        @[@"TTHttpTask", @"TTNet"],
+        @[@"NWSPDYSession", @"Custom SPDY/HTTP2"],
+    ];
+    for (NSArray<NSString *> *sig in classSignatures) {
+        if (objc_getClass(sig[0].UTF8String) && ![seenTags containsObject:sig[1]]) {
+            [seenTags addObject:sig[1]];
+            [stackIndicators addObject:@{
+                @"stack": sig[1],
+                @"evidence": @"objc_class",
+                @"match": sig[0],
+            }];
+        }
+    }
+    // 扫描主程序 __TEXT,__cstring (有界上限 16MB, 零分配), 识别静态链接进主二进制的 BoringSSL/Cronet/QUICHE/gRPC
+    const struct mach_header_64 *mainHdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    intptr_t mainSlide = _dyld_get_image_vmaddr_slide(0);
+    if (mainHdr && mainHdr->magic == MH_MAGIC_64) {
+        const struct section_64 *cstrSec = dh_macho_find_section(mainHdr, "__TEXT", "__cstring");
+        if (cstrSec && cstrSec->addr && cstrSec->size > 0) {
+            const uint8_t *base = (const uint8_t *)((uintptr_t)cstrSec->addr + (uintptr_t)mainSlide);
+            size_t scanLen = (size_t)cstrSec->size;
+            if (scanLen > 16 * 1024 * 1024) scanLen = 16 * 1024 * 1024;
+            struct { const char *needle; NSString *stack; } staticSigs[] = {
+                {"boringssl", @"BoringSSL"},
+                {"cronet_context", @"Cronet"},
+                {"Cronet/", @"Cronet"},
+                {"quiche/", @"QUICHE/QUIC"},
+                {"quic_session", @"QUICHE/QUIC"},
+                {"grpc_channel", @"gRPC"},
+            };
+            for (size_t si = 0; si < sizeof(staticSigs) / sizeof(staticSigs[0]); si++) {
+                NSString *tag = staticSigs[si].stack;
+                if ([seenTags containsObject:tag]) continue;
+                const char *needle = staticSigs[si].needle;
+                if (memmem(base, scanLen, needle, strlen(needle)) != NULL) {
+                    [seenTags addObject:tag];
+                    [stackIndicators addObject:@{
+                        @"stack": tag,
+                        @"evidence": @"main_cstring_static",
+                        @"match": @(needle),
+                    }];
+                }
+            }
+        }
+    }
+    BOOL opensslAvail = [layerAvail[@"OpenSSL/BoringSSL TLS"] boolValue];
+    BOOL bsdAvail = [layerAvail[@"BSD socket"] boolValue];
+    BOOL staticTlsSuspected = (!opensslAvail && (bsdAvail || [seenTags containsObject:@"BoringSSL"] || [seenTags containsObject:@"Cronet"] || [seenTags containsObject:@"QUICHE/QUIC"]) && stackIndicators.count > 0);
+    NSString *recommendation = stackIndicators.count > 0
+        ? @"检测到 App 自带/定制网络栈（常见于 Cronet/QUIC/gRPC/静态链接 BoringSSL）：NSURLSession 与 fishhook SSL_write 可能完全无明文命中，BSD socket 也只能看到密文/connect/SNI。建议改用 find_objc_methods 定位业务网络/序列化层 ObjC 方法并用 hook_method(describe_args=true, describe_max_bytes=4096) 抓明文，或用 find_string_refs + hook_inline 挂静态链接 TLS/HTTP2/gRPC 函数。"
+        : (netHits == 0
+           ? @"当前 net 分类命中为 0：请先在 App 内触发网络请求；若触发后仍仅见 BSD connect/SNI 而无明文 HTTP，说明 App 可能静态链接了自定义 TLS/QUIC 栈，建议从业务层 ObjC 方法或 find_string_refs 入手。"
+           : @"已观测到网络层命中；若部分请求缺失，请对照 blind_spots 与具体业务栈排查。");
+
     return tool_ok(@{
         @"images_scanned": @(imageCount),
         @"layers": rows,
         @"blind_spots": blind,
-        @"note": @"available=YES: 符号出现在某镜像导入表, fishhook 可拦截; 它只表示候选可用, 不代表当前请求一定经过该层。NO: 未被本 App 使用或已静态链接(不可 hook) —— 后者只能改走其调用层的 ObjC/Swift 入口取证。",
+        @"event_counts": @{
+            @"net": @(netHits),
+            @"sym": @(symHits),
+            @"asym": @(asymHits),
+            @"digest": @(digestHits),
+            @"hmac": @(hmacHits),
+            @"keychain": @(keychainHits),
+            @"other": @(otherHits),
+        },
+        @"custom_network_stack": @{
+            @"detected": @(stackIndicators.count > 0),
+            @"indicators": stackIndicators,
+            @"static_tls_suspected": @(staticTlsSuspected),
+            @"recommendation": recommendation,
+        },
+        @"note": @"available=YES 仅表示符号出现在导入表或 runtime swizzle 可挂钩，不代表业务流量一定经过该层；请结合 category_hits 与 custom_network_stack 判断实际抓包覆盖面。",
     });
 }
 

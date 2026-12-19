@@ -89,13 +89,44 @@ static NSDictionary *tool_search_memory(NSDictionary *args) {
     uint64_t hits[256];
     int n = analysis_search_memory(addr, length, pat.bytes, pat.length, hits, 256);
     if (n < 0) return tool_err(@"invalid arguments");
+    NSInteger ctxBytes = [args[@"context_bytes"] isKindOfClass:NSNumber.class]
+        ? [args[@"context_bytes"] integerValue] : 0;
+    if (ctxBytes < 0) ctxBytes = 0;
+    if (ctxBytes > 128) ctxBytes = 128;
+
     NSMutableArray *arr = [NSMutableArray arrayWithCapacity:n];
-    for (int i = 0; i < n; i++) [arr addObject:[NSString stringWithFormat:@"0x%llx", hits[i]]];
-    return tool_ok(@{
+    NSMutableArray *matches = ctxBytes > 0 ? [NSMutableArray arrayWithCapacity:n] : nil;
+    for (int i = 0; i < n; i++) {
+        NSString *addrHex = [NSString stringWithFormat:@"0x%llx", hits[i]];
+        [arr addObject:addrHex];
+        if (ctxBytes > 0) {
+            uint64_t start = hits[i] > (uint64_t)ctxBytes ? (hits[i] - (uint64_t)ctxBytes) : hits[i];
+            size_t want = (size_t)((hits[i] - start) + MIN(pat.length, (NSUInteger)256) + (size_t)ctxBytes);
+            if (want > 512) want = 512;
+            uint8_t buf[512];
+            int got = analysis_read_memory(start, want, buf, sizeof(buf));
+            NSMutableDictionary *entry = [@{@"address": addrHex} mutableCopy];
+            if (got > 0) {
+                entry[@"context_start"] = [NSString stringWithFormat:@"0x%llx", start];
+                entry[@"context_size"] = @(got);
+                entry[@"context_hex"] = DHHexFromData([NSData dataWithBytes:buf length:(NSUInteger)got]);
+                NSMutableString *asc = [NSMutableString stringWithCapacity:(NSUInteger)got];
+                for (int j = 0; j < got; j++) {
+                    uint8_t c = buf[j];
+                    [asc appendFormat:@"%c", (c >= 32 && c < 127) ? c : '.'];
+                }
+                entry[@"context_ascii"] = asc;
+            }
+            [matches addObject:entry];
+        }
+    }
+    NSMutableDictionary *out = [@{
         @"count": @(n),
         @"truncated": (n == 256) ? @YES : @NO,
         @"hits": arr,
-    });
+    } mutableCopy];
+    if (matches) out[@"matches"] = matches;
+    return tool_ok(out);
 }
 
 // get_macho_info —— 列举 App bundle 内已加载镜像

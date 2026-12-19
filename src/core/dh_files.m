@@ -21,7 +21,38 @@ static NSString * _Nullable dh_files_norm_rel(NSString * _Nullable rel) {
     return p;
 }
 
+static NSString * _Nullable dh_files_match_bundle_info_plist(NSString *rawPath) {
+    if (![rawPath isKindOfClass:NSString.class] || rawPath.length == 0) return nil;
+    NSString *trimmed = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([trimmed containsString:@".."] || [trimmed rangeOfString:@"\0"].location != NSNotFound) return nil;
+    NSString *bundlePath = [[[NSBundle mainBundle] bundlePath] stringByStandardizingPath];
+    if (!bundlePath.length) return nil;
+    NSString *infoAbs = [[bundlePath stringByAppendingPathComponent:@"Info.plist"] stringByStandardizingPath];
+    NSString *rel = dh_files_norm_rel(trimmed);
+    if ([rel isEqualToString:@"Info.plist"] || [rel isEqualToString:@"bundle/Info.plist"]) {
+        return infoAbs;
+    }
+    if ([trimmed hasPrefix:@"/"]) {
+        NSString *cand = [trimmed stringByResolvingSymlinksInPath];
+        NSString *realInfo = [infoAbs stringByResolvingSymlinksInPath];
+        if ([cand isEqualToString:realInfo] || [trimmed.stringByStandardizingPath isEqualToString:infoAbs]) {
+            return infoAbs;
+        }
+    }
+    return nil;
+}
+
 static NSString * _Nullable dh_files_resolve_abs(NSString *rel, BOOL mustExist, BOOL mustBeDir, NSError **err) {
+    if (!mustBeDir) {
+        NSString *bundleInfo = dh_files_match_bundle_info_plist(rel);
+        if (bundleInfo) {
+            if (mustExist && ![[NSFileManager defaultManager] fileExistsAtPath:bundleInfo]) {
+                if (err) *err = [NSError errorWithDomain:@"dh_files" code:404 userInfo:@{NSLocalizedDescriptionKey: @"Info.plist 不存在"}];
+                return nil;
+            }
+            return bundleInfo;
+        }
+    }
     rel = dh_files_norm_rel(rel);
     if (!rel) {
         if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"非法路径"}];
@@ -35,7 +66,7 @@ static NSString * _Nullable dh_files_resolve_abs(NSString *rel, BOOL mustExist, 
         NSString *top = [[rel componentsSeparatedByString:@"/"] firstObject];
         if (![kTopDirs() containsObject:top]) {
             if (err) *err = [NSError errorWithDomain:@"dh_files" code:403
-                                            userInfo:@{NSLocalizedDescriptionKey: @"仅允许访问 Documents / Library / tmp"}];
+                                            userInfo:@{NSLocalizedDescriptionKey: @"仅允许访问 Documents / Library / tmp 或当前 App 的只读 Info.plist"}];
             return nil;
         }
         abs = [[root stringByAppendingPathComponent:rel] stringByStandardizingPath];
@@ -156,7 +187,7 @@ NSDictionary *dh_files_preview_dict(NSString *relPath, NSUInteger limit, NSError
             if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"缺少 path"}];
             return nil;
         }
-        NSString *abs = dh_files_resolve_abs(rel, YES, NO, err);
+        NSString *abs = dh_files_resolve_abs(relPath, YES, NO, err);
         if (!abs) return nil;
         BOOL isDir = NO;
         if ([[NSFileManager defaultManager] fileExistsAtPath:abs isDirectory:&isDir] && isDir) {
@@ -170,9 +201,35 @@ NSDictionary *dh_files_preview_dict(NSString *relPath, NSUInteger limit, NSError
         BOOL truncated = data.length > limit;
         NSData *slice = truncated ? [data subdataWithRange:NSMakeRange(0, limit)] : data;
         NSString *name = [rel lastPathComponent];
-        BOOL asText = !dh_files_looks_binary(slice) || dh_files_text_ext(name);
-        NSString *text = asText ? [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding] : nil;
+        NSString *text = nil;
         NSString *format = @"text";
+        // 二进制 plist (如 iOS App 的 Info.plist) 自动转成可读 XML 文本预览。
+        if ([[name pathExtension].lowercaseString isEqualToString:@"plist"] &&
+            data.length >= 8 && memcmp(data.bytes, "bplist00", 8) == 0) {
+            id plistObj = [NSPropertyListSerialization propertyListWithData:data
+                                                                    options:NSPropertyListImmutable
+                                                                     format:NULL
+                                                                      error:nil];
+            if (plistObj) {
+                NSData *xmlData = [NSPropertyListSerialization dataWithPropertyList:plistObj
+                                                                             format:NSPropertyListXMLFormat_v1_0
+                                                                            options:0
+                                                                              error:nil];
+                if (xmlData.length) {
+                    BOOL xmlTrunc = xmlData.length > limit;
+                    NSData *xmlSlice = xmlTrunc ? [xmlData subdataWithRange:NSMakeRange(0, limit)] : xmlData;
+                    text = [[NSString alloc] initWithData:xmlSlice encoding:NSUTF8StringEncoding];
+                    if (text) {
+                        format = @"plist_xml";
+                        truncated = xmlTrunc;
+                    }
+                }
+            }
+        }
+        if (!text) {
+            BOOL asText = !dh_files_looks_binary(slice) || dh_files_text_ext(name);
+            text = asText ? [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding] : nil;
+        }
         if (!text) {
             format = @"hex";
             text = DHHexDumpFromData(slice);

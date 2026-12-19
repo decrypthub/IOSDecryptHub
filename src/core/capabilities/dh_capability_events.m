@@ -69,6 +69,15 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
     NSUInteger minSize = [args[@"min_size"] isKindOfClass:NSNumber.class] ? [args[@"min_size"] unsignedIntegerValue] : 0;
     NSUInteger maxSize = [args[@"max_size"] isKindOfClass:NSNumber.class] ? [args[@"max_size"] unsignedIntegerValue] : 0;
     uint64_t since = [args[@"since_seq"] isKindOfClass:NSNumber.class] ? [args[@"since_seq"] unsignedLongLongValue] : 0;
+    if (!since && [args[@"after"] isKindOfClass:NSNumber.class]) {
+        since = [args[@"after"] unsignedLongLongValue];
+    }
+    uint64_t before = [args[@"before_seq"] isKindOfClass:NSNumber.class] ? [args[@"before_seq"] unsignedLongLongValue] : 0;
+    if (!before && [args[@"before"] isKindOfClass:NSNumber.class]) {
+        before = [args[@"before"] unsignedLongLongValue];
+    }
+    NSInteger offset = [args[@"offset"] isKindOfClass:NSNumber.class] ? [args[@"offset"] integerValue] : 0;
+    if (offset < 0) offset = 0;
     NSInteger limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] integerValue] : 100;
     if (limit <= 0 || limit > 1000) limit = 100;
 
@@ -84,15 +93,32 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
     NSArray *src = [[DHLogStore shared] snapshotMatching:q category:cat minInputSize:minSize maxInputSize:maxSize];
     NSMutableArray *out = [NSMutableArray array];
     NSUInteger matched = 0;
+    uint64_t oldestReturned = 0;
+    uint64_t newestReturned = 0;
     for (NSInteger i = (NSInteger)src.count - 1; i >= 0; i--) {
         DHLogEntry *e = src[i];
         if (since && e.seq <= since) continue;
+        if (before && e.seq >= before) continue;
         if (!event_passes_context(e, args)) continue;
         if (!event_passes_extra(e, outHexEq, outHexPre, outLen, tid, sinceMs, untilMs, stackHas)) continue;
         matched++;
-        if ((NSInteger)out.count < limit) [out addObject:dh_log_entry_summary(e)];
+        if ((NSInteger)matched <= offset) continue;
+        if ((NSInteger)out.count < limit) {
+            if (!newestReturned) newestReturned = e.seq;
+            oldestReturned = e.seq;
+            [out addObject:dh_log_entry_summary(e)];
+        }
     }
-    return tool_ok(@{@"count": @(out.count), @"matched": @(matched), @"events": out});
+    NSMutableDictionary *res = [@{
+        @"count": @(out.count),
+        @"matched": @(matched),
+        @"offset": @(offset),
+        @"has_more": @((NSUInteger)(offset + (NSInteger)out.count) < matched),
+        @"events": out,
+    } mutableCopy];
+    if (oldestReturned) res[@"next_before_seq"] = @(oldestReturned);
+    if (newestReturned) res[@"latest_seq"] = @(newestReturned);
+    return tool_ok(res);
 }
 
 // wait_events —— 服务端阻塞等待，直到出现匹配事件或超时，一次返回。

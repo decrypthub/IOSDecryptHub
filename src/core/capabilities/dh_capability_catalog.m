@@ -115,15 +115,15 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"objc_call",
-            @"description": @"Invoke an Objective-C method and return its result. Use it to turn a signing/digest facade into an ORACLE: feed controlled inputs and observe outputs instead of guessing which fields feed a hash. Arguments are marshalled as NSString (pass null for nil), up to 8; the return value is rendered as text / NSData hex / description. class_method:true calls a +method; instance calls need object (live address). Synchronous and can crash the target if the selector has side effects.",
+            @"description": @"Invoke an Objective-C method and return its result. Validates live object pointers via isa check and blocks unsafe GPBMessage alloc/init. Arguments accept plain strings, null, JSON numbers (auto-unboxed for scalar params), {$intptr: N}, or typed objects: {type:'int|uint|bool|pointer|object|data|string|null', value/hex/base64}. class_method:true calls a +method; instance calls need object (live address).",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
                     @"class": @{@"type": @"string", @"description": @"Class name"},
                     @"selector": @{@"type": @"string", @"description": @"Selector, e.g. \"maHWP__unpliableness:errCode:\""},
                     @"class_method": @{@"type": @"boolean", @"description": @"true for a +method (default false)"},
-                    @"args": @{@"type": @"array", @"description": @"Argument list (0..6 entries); each entry becomes an NSString, null becomes nil"},
-                    @"object": @{@"type": @"string", @"description": @"Live receiver address (hex) for an instance method"},
+                    @"args": @{@"type": @"array", @"description": @"Argument list (0..6 entries): string, null, number (scalar), {$intptr:N}, or typed descriptor {type:'int|uint|bool|pointer|object|data|string|null', value/hex/base64}"},
+                    @"object": @{@"type": @"string", @"description": @"Live receiver address (hex) for an instance method (validated via isa check before dispatch)"},
                 },
                 @"required": @[@"selector"],
             },
@@ -160,7 +160,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"search_memory",
-            @"description": @"Scan [address, address+length) for a byte pattern or string. Skips unmapped pages. Returns hit addresses. Use to find constants/keys/xrefs.",
+            @"description": @"Scan [address, address+length) for a byte pattern or string. Skips unmapped pages. Returns hit addresses, and optional surrounding hex/ASCII context when context_bytes > 0.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
@@ -168,6 +168,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"length": @{@"type": @"number", @"description": @"Bytes to scan (capped at 256MB)"},
                     @"string": @{@"type": @"string", @"description": @"UTF-8 string to find (alternative to pattern)"},
                     @"pattern": @{@"type": @"string", @"description": @"Hex byte pattern to find, e.g. \"deadbeef\""},
+                    @"context_bytes": @{@"type": @"number", @"description": @"Optional bytes of surrounding hex/ASCII context per hit (0..128, default 0)"},
                 },
                 @"required": @[@"address", @"length"],
             },
@@ -314,7 +315,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"query": @{@"type": @"string", @"description": @"Keyword filter (algorithm/path/preview)"},
                     @"min_size": @{@"type": @"number", @"description": @"Min input bytes"},
                     @"max_size": @{@"type": @"number", @"description": @"Max input bytes (0 = no cap)"},
-                    @"since_seq": @{@"type": @"number", @"description": @"Only events with seq > this (incremental polling)"},
+                    @"since_seq": @{@"type": @"number", @"description": @"Only events with seq > this (incremental polling; alias: after)"},
+                    @"after": @{@"type": @"number", @"description": @"Alias of since_seq: only events with seq > this"},
+                    @"before_seq": @{@"type": @"number", @"description": @"Only events with seq < this (page older events using next_before_seq; alias: before)"},
+                    @"before": @{@"type": @"number", @"description": @"Alias of before_seq: only events with seq < this"},
+                    @"offset": @{@"type": @"number", @"description": @"Skip the first N matching newest-first events (default 0)"},
                     @"output_hex": @{@"type": @"string", @"description": @"Exact output match (case-insensitive hex). Decode a header/token to hex and find which crypto op produced it."},
                     @"output_hex_prefix": @{@"type": @"string", @"description": @"Output hex prefix match (e.g. MD5 s= first 8 chars)"},
                     @"output_len": @{@"type": @"number", @"description": @"Exact output byte length (e.g. 32 for SHA256/AES block)"},
@@ -427,11 +432,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"read_file",
-            @"description": @"Preview a sandbox file as UTF-8 text or hex dump.",
+            @"description": @"Preview a sandbox file (Documents/Library/tmp) or read-only bundle Info.plist as UTF-8 text, decoded XML plist, or hex dump.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
-                    @"path": @{@"type": @"string", @"description": @"Relative sandbox file path"},
+                    @"path": @{@"type": @"string", @"description": @"Relative sandbox file path (Documents/Library/tmp) or 'Info.plist'"},
                     @"limit": @{@"type": @"number", @"description": @"Max bytes to preview (default 4096)"},
                 },
                 @"required": @[@"path"],
@@ -497,7 +502,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"get_capture_coverage",
-            @"description": @"抓包/加密覆盖自检: 逐层检查本进程导入表, 报告哪些 hook 层真正可用(NSURLSession / OpenSSL TLS / Apple SecureTransport / BSD socket / Network.framework / Security RSA / OpenSSL RSA / CommonCrypto), 并列出 blind_spots —— 那些『未被本 App 使用或已静态链接』因而抓不到的层。用于回答「为什么抓不到这个请求/这段加密」。",
+            @"description": @"抓包/加密覆盖自检: 逐层检查本进程导入表与实时命中计数, 报告各 hook 层可用性与实际命中量, 自动探测 Cronet/QUIC/gRPC/静态链接 BoringSSL 等自研网络栈并给出替代定位建议。",
             @"inputSchema": @{@"type": @"object", @"properties": @{}},
         },
         @{
@@ -529,6 +534,9 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"symbol": @{@"type": @"string", @"description": @"Imported symbol name, no leading underscore, e.g. \"SSL_write\""},
                     @"label":  @{@"type": @"string", @"description": @"Optional note appended to the event name"},
                     @"describe_args": @{@"type": @"boolean", @"description": @"true 时尝试把前 4 个参数里「像可打印 C 字符串」的读出来(如 getaddrinfo 的域名、dlopen 的路径); 默认 false",},
+                    @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
+                    @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
+                    @"describe_depth": @{@"type": @"number", @"description": @"describe_args 展开容器递归深度 (0..3, 默认 1)"},
                     @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（x0；NSData→hex / NSString→文本 / 其它→description）。命中会变成两条事件：进入一条、返回一条（带 ret=）。代价是这层栈帧留到原函数返回；默认 false"},
                     @"capture_after": @{@"type": @"boolean", @"description": @"true 时把 capture_memory 的 ptr_arg 当成「调用之后才写好的输出缓冲」读（CCHmac 的 digest 出参、CCCrypt 的密文出参）。必须配 capture_memory 指定 ptr_arg；会自动启用返回值记录（post 路径）。默认 false"},
                     @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（一个 inline 目标只能装一个 hook 且槽位不回收）。语法 \"x0:64,x3:32,x5:128\"，寄存器 x0-x8，:N 为字节数，省略则用 capture_max_bytes。结果以 win xN @addr = N bytes: hex 写进事件 detail。默认关闭"},
@@ -555,7 +563,10 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"class":       @{@"type": @"string", @"description": @"ObjC class name, e.g. \"NSURLSession\""},
                     @"selector":    @{@"type": @"string", @"description": @"Selector, e.g. \"dataTaskWithRequest:completionHandler:\""},
                     @"classMethod": @{@"type": @"boolean", @"description": @"true for a class (+) method; default false (instance -)"},
-                    @"describe_args": @{@"type": @"boolean", @"description": @"true 时反引用前几个参数内容(NSData→hex 前缀 / NSString→文本 / 其它→description), 直接看明文、密钥、密文; 默认 false",},
+                    @"describe_args": @{@"type": @"boolean", @"description": @"true 时反引用前几个参数内容(NSData→hex+bytes_address / NSString→文本 / NSArray & NSDictionary 有界展开); 默认 false",},
+                    @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 对 NSData/NSString 的预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
+                    @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
+                    @"describe_depth": @{@"type": @"number", @"description": @"describe_args 展开 NSArray/NSDictionary 容器的递归深度 (0..3, 默认 1)"},
                     @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（x0；NSData→hex / NSString→文本 / 其它→description）。命中会变成两条事件：进入一条、返回一条（带 ret=）。代价是这层栈帧留到原函数返回；默认 false"},
                     @"capture_after": @{@"type": @"boolean", @"description": @"true 时把 capture_memory 的 ptr_arg 当成「调用之后才写好的输出缓冲」读（CCHmac 的 digest 出参、CCCrypt 的密文出参）。必须配 capture_memory 指定 ptr_arg；会自动启用返回值记录（post 路径）。默认 false"},
                     @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（一个 inline 目标只能装一个 hook 且槽位不回收）。语法 \"x0:64,x3:32,x5:128\"，寄存器 x0-x8，:N 为字节数，省略则用 capture_max_bytes。结果以 win xN @addr = N bytes: hex 写进事件 detail。默认关闭"},
@@ -584,6 +595,9 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"addr":    @{@"type": @"string", @"description": @"Absolute executable address (hex string like \"0x1004a2b30\" or number); use instead of symbol when the target is not exported"},
                     @"label":   @{@"type": @"string", @"description": @"Display name for list_hooks"},
                     @"describe_args": @{@"type": @"boolean", @"description": @"true 时把前几个参数里像可打印 C 字符串的内容记进事件（与 hook_import 一致）；默认 false",},
+                    @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
+                    @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
+                    @"describe_depth": @{@"type": @"number", @"description": @"describe_args 展开容器递归深度 (0..3, 默认 1)"},
                     @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（x0；NSData→hex / NSString→文本 / 其它→description）。命中会变成两条事件：进入一条、返回一条（带 ret=）。代价是这层栈帧留到原函数返回；默认 false"},
                     @"capture_after": @{@"type": @"boolean", @"description": @"true 时把 capture_memory 的 ptr_arg 当成「调用之后才写好的输出缓冲」读（CCHmac 的 digest 出参、CCCrypt 的密文出参）。必须配 capture_memory 指定 ptr_arg；会自动启用返回值记录（post 路径）。默认 false"},
                     @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（一个 inline 目标只能装一个 hook 且槽位不回收）。语法 \"x0:64,x3:32,x5:128\"，寄存器 x0-x8，:N 为字节数，省略则用 capture_max_bytes。结果以 win xN @addr = N bytes: hex 写进事件 detail。默认关闭"},

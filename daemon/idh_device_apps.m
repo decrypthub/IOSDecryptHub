@@ -51,7 +51,12 @@ static NSDictionary *idh_app_map(void) {
                     NSString *exec = info[@"CFBundleExecutable"];
                     if (!bid.length || !exec.length || map[bid]) continue;
                     NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: bid;
-                    map[bid] = @{@"name": name, @"execName": exec, @"appPath": appPath, @"kind": kind};
+                    NSString *version = [info[@"CFBundleShortVersionString"] isKindOfClass:NSString.class]
+                        ? info[@"CFBundleShortVersionString"] : @"";
+                    NSString *build = [info[@"CFBundleVersion"] isKindOfClass:NSString.class]
+                        ? info[@"CFBundleVersion"] : @"";
+                    map[bid] = @{@"name": name, @"execName": exec, @"appPath": appPath, @"kind": kind,
+                                 @"version": version, @"build": build};
                 }
             }
         }
@@ -96,7 +101,10 @@ NSDictionary *idh_apps_list(void) {
     for (NSString *bid in map) {
         NSDictionary *meta = map[bid];
         [apps addObject:@{@"bundleId": bid, @"name": meta[@"name"], @"execName": meta[@"execName"],
-                          @"kind": meta[@"kind"], @"running": @(idh_name_running(meta[@"execName"], running))}];
+                          @"kind": meta[@"kind"],
+                          @"version": meta[@"version"] ?: @"",
+                          @"build": meta[@"build"] ?: @"",
+                          @"running": @(idh_name_running(meta[@"execName"], running))}];
     }
     [apps sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"name"] compare:b[@"name"] options:NSCaseInsensitiveSearch];

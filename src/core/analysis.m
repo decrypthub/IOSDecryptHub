@@ -10,6 +10,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/getsect.h>
+#include <mach-o/compact_unwind_encoding.h>
 #include <pthread.h>
 #include "capstone/capstone.h"
 #include "analysis.h"
@@ -783,6 +784,100 @@ static FuncStartsCache *func_starts_for(const struct mach_header_64 *mh, intptr_
                     idx++;
                 }
                 nc->count = idx;
+            }
+        }
+    }
+
+    // 兜底: 若目标镜像裁剪了 LC_FUNCTION_STARTS (常见于大型 App Store / Bazel 二进制)，
+    // 回退解析 __TEXT,__unwind_info 紧凑展开表以恢复精确函数起点，避免 find_string_refs /
+    // disassemble_function / symbolicate 全部返回 from_func_start=null。
+    if (nc->count == 0 && have_text) {
+        const struct section_64 *usec = dh_macho_find_section(mh, "__TEXT", "__unwind_info");
+        if (usec && usec->size >= sizeof(struct unwind_info_section_header)) {
+            const uint8_t *ubase = (const uint8_t *)((uintptr_t)usec->addr + (uintptr_t)slide);
+            size_t usz = (size_t)usec->size;
+            const struct unwind_info_section_header *hdr = (const struct unwind_info_section_header *)ubase;
+            if (hdr->version == UNWIND_SECTION_VERSION &&
+                hdr->indexCount >= 2 &&
+                hdr->indexSectionOffset < usz &&
+                (size_t)hdr->indexCount <= (usz - hdr->indexSectionOffset) / sizeof(struct unwind_info_section_header_index_entry)) {
+                const struct unwind_info_section_header_index_entry *idxTab =
+                    (const struct unwind_info_section_header_index_entry *)(ubase + hdr->indexSectionOffset);
+                uint32_t pageCount = hdr->indexCount - 1;
+                size_t totalEntries = 0;
+                for (uint32_t pi = 0; pi < pageCount; pi++) {
+                    uint32_t off = idxTab[pi].secondLevelPagesSectionOffset;
+                    if (off == 0 || off + sizeof(uint32_t) > usz) continue;
+                    uint32_t kind = *(const uint32_t *)(ubase + off);
+                    if (kind == UNWIND_SECOND_LEVEL_REGULAR &&
+                        off + sizeof(struct unwind_info_regular_second_level_page_header) <= usz) {
+                        const struct unwind_info_regular_second_level_page_header *rh =
+                            (const struct unwind_info_regular_second_level_page_header *)(ubase + off);
+                        if (off + rh->entryPageOffset <= usz) {
+                            size_t maxFit = (usz - (off + rh->entryPageOffset)) / sizeof(struct unwind_info_regular_second_level_entry);
+                            totalEntries += (rh->entryCount <= maxFit) ? rh->entryCount : maxFit;
+                        }
+                    } else if (kind == UNWIND_SECOND_LEVEL_COMPRESSED &&
+                               off + sizeof(struct unwind_info_compressed_second_level_page_header) <= usz) {
+                        const struct unwind_info_compressed_second_level_page_header *ch =
+                            (const struct unwind_info_compressed_second_level_page_header *)(ubase + off);
+                        if (off + ch->entryPageOffset <= usz) {
+                            size_t maxFit = (usz - (off + ch->entryPageOffset)) / sizeof(uint32_t);
+                            totalEntries += (ch->entryCount <= maxFit) ? ch->entryCount : maxFit;
+                        }
+                    }
+                }
+                if (totalEntries > 0) {
+                    nc->arr = malloc(totalEntries * sizeof(FuncStart));
+                    if (nc->arr) {
+                        size_t outIdx = 0;
+                        uint64_t prevVm = 0;
+                        for (uint32_t pi = 0; pi < pageCount && outIdx < totalEntries; pi++) {
+                            uint32_t off = idxTab[pi].secondLevelPagesSectionOffset;
+                            if (off == 0 || off + sizeof(uint32_t) > usz) continue;
+                            uint32_t kind = *(const uint32_t *)(ubase + off);
+                            if (kind == UNWIND_SECOND_LEVEL_REGULAR &&
+                                off + sizeof(struct unwind_info_regular_second_level_page_header) <= usz) {
+                                const struct unwind_info_regular_second_level_page_header *rh =
+                                    (const struct unwind_info_regular_second_level_page_header *)(ubase + off);
+                                if (off + rh->entryPageOffset > usz) continue;
+                                size_t maxFit = (usz - (off + rh->entryPageOffset)) / sizeof(struct unwind_info_regular_second_level_entry);
+                                size_t cnt = (rh->entryCount <= maxFit) ? rh->entryCount : maxFit;
+                                const struct unwind_info_regular_second_level_entry *ents =
+                                    (const struct unwind_info_regular_second_level_entry *)(ubase + off + rh->entryPageOffset);
+                                for (size_t ei = 0; ei < cnt && outIdx < totalEntries; ei++) {
+                                    uint64_t vm = text_vmaddr + (uint64_t)ents[ei].functionOffset;
+                                    uint64_t rt = vm + (uint64_t)slide;
+                                    if (vm <= prevVm || (text_hi && rt >= text_hi)) continue;
+                                    nc->arr[outIdx].vmaddr = vm;
+                                    nc->arr[outIdx].runtime = rt;
+                                    prevVm = vm;
+                                    outIdx++;
+                                }
+                            } else if (kind == UNWIND_SECOND_LEVEL_COMPRESSED &&
+                                       off + sizeof(struct unwind_info_compressed_second_level_page_header) <= usz) {
+                                const struct unwind_info_compressed_second_level_page_header *ch =
+                                    (const struct unwind_info_compressed_second_level_page_header *)(ubase + off);
+                                if (off + ch->entryPageOffset > usz) continue;
+                                size_t maxFit = (usz - (off + ch->entryPageOffset)) / sizeof(uint32_t);
+                                size_t cnt = (ch->entryCount <= maxFit) ? ch->entryCount : maxFit;
+                                const uint32_t *ents = (const uint32_t *)(ubase + off + ch->entryPageOffset);
+                                uint64_t baseOff = idxTab[pi].functionOffset;
+                                for (size_t ei = 0; ei < cnt && outIdx < totalEntries; ei++) {
+                                    uint64_t foff = baseOff + (uint64_t)UNWIND_INFO_COMPRESSED_ENTRY_FUNC_OFFSET(ents[ei]);
+                                    uint64_t vm = text_vmaddr + foff;
+                                    uint64_t rt = vm + (uint64_t)slide;
+                                    if (vm <= prevVm || (text_hi && rt >= text_hi)) continue;
+                                    nc->arr[outIdx].vmaddr = vm;
+                                    nc->arr[outIdx].runtime = rt;
+                                    prevVm = vm;
+                                    outIdx++;
+                                }
+                            }
+                        }
+                        nc->count = outIdx;
+                    }
+                }
             }
         }
     }
