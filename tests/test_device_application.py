@@ -132,6 +132,16 @@ def test_error_identity_and_details_are_preserved():
     assert failure.value.details == {"a": 1} and failure.value.status == 409
 
 
+def test_invalid_arguments_appends_details_path():
+    with pytest.raises(DeviceError) as failure:
+        decode_result({"protocol": "idh.device/1", "requestId": "id", "ok": False,
+                       "error": {"code": "invalid_arguments", "message": "required argument is missing",
+                                 "details": {"path": "$.net_seq"}}}, "id")
+    assert failure.value.code == "invalid_arguments"
+    assert failure.value.message == "required argument is missing ($.net_seq)"
+    assert failure.value.details == {"path": "$.net_seq"} and failure.value.status == 400
+
+
 def test_address_reuse_rechecks_current_contract_before_any_operation():
     app, native = service()
     app.invoke("get_app_settings", {"bundleId": BUNDLE})

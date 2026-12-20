@@ -124,7 +124,10 @@ def run_doctor(
     if not usb_info["available"] and online_count == 0:
         hints.append("usbmuxd unavailable: on Windows install Apple Devices / iTunes service, or use explicit LAN in Manager.")
     if online_count > 0 and mismatch_count == 0:
-        hints.append("Ready for AI Agents: configure `idh mcp` in Claude Code / Codex and call `idh_list_skills` + `idh_list_processes`.")
+        hints.append(
+            f"Ready for AI Agents (idh {__version__}): configure `idh mcp` in Claude Code / Codex; "
+            "after upgrading idh, run `/mcp reconnect` or restart your AI host so the MCP server uses the latest CLI."
+        )
 
     if mismatch_count > 0:
         overall = "error"
@@ -200,7 +203,11 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     lines.append(f"  Devices : {len(eps)} configured")
     for item in eps:
         mark = "OK" if item["online"] else "FAIL"
-        detail = f"v{item['version']}" if item.get("version") else (item.get("error") or "unreachable")
+        detail = (
+            f"v{item['version']}"
+            if item.get("version")
+            else ("online" if item["online"] else (item.get("error") or "unreachable"))
+        )
         apps = f" | online apps: {', '.join(item['apps'])}" if item["apps"] else ""
         lines.append(f"    - [{mark}] {item['connectionId']} ({item['kind']}, {detail}){apps}")
         if item.get("hint"):

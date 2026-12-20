@@ -10,9 +10,12 @@ ENDPOINT=AppEndpoint.from_url("http://127.0.0.1:18001")
 
 def test_exact_contract_types_and_current_product_release_only():
     assert device_contract_matches(copy.deepcopy(DEVICE_PRODUCT_CONTRACT))
+    assert device_contract_matches({**DEVICE_PRODUCT_CONTRACT, "contractVersion": 3})
     for compatible_version in ["2.0.1", "2.1.0", "2.12.34"]:
         assert device_contract_matches({**DEVICE_PRODUCT_CONTRACT, "productVersion": compatible_version})
     for value in [None,{}, {**DEVICE_PRODUCT_CONTRACT,"extra":1}, {**DEVICE_PRODUCT_CONTRACT,"ipcProtocol":1},
+                  {**DEVICE_PRODUCT_CONTRACT,"contractVersion":2}, {**DEVICE_PRODUCT_CONTRACT,"contractVersion":5},
+                  {**DEVICE_PRODUCT_CONTRACT,"contractVersion":True},
                   {**DEVICE_PRODUCT_CONTRACT,"contractVersion":2.0}, {**DEVICE_PRODUCT_CONTRACT,"settingsSchemaVersion":True},
                   {**DEVICE_PRODUCT_CONTRACT,"productVersion":"1.28.52"},
                   {**DEVICE_PRODUCT_CONTRACT,"productVersion":"3.0.0"},
@@ -20,6 +23,36 @@ def test_exact_contract_types_and_current_product_release_only():
                   {**DEVICE_PRODUCT_CONTRACT,"productVersion":"2.0.0-beta.1"},
                   {**DEVICE_PRODUCT_CONTRACT,"productVersion":2}]:
         assert not device_contract_matches(value)
+
+
+def test_contract_v3_daemon_graceful_fallback_message_for_v4_ops():
+    from idh.device_api import DeviceClient, DeviceError, PROTOCOL
+
+    def fake_requester(_ep, path, body=None):
+        if path == "/health":
+            return 200, {
+                "ok": True,
+                "service": "idhjd",
+                "version": "2.0.4",
+                "productContract": {**DEVICE_PRODUCT_CONTRACT, "contractVersion": 3, "productVersion": "2.0.4"},
+                "apps": [],
+            }
+        import json
+        req = json.loads(body.decode("utf-8"))
+        return 200, {
+            "protocol": PROTOCOL,
+            "requestId": req["requestId"],
+            "ok": False,
+            "error": {"code": "unknown_operation", "message": "unknown_operation"},
+        }
+
+    client = DeviceClient(ENDPOINT, requester=fake_requester)
+    with pytest.raises(DeviceError) as exc_info:
+        client.call("find_instances", {"class": "NSObject"})
+    assert exc_info.value.code == "unknown_operation"
+    assert "2.0.5+" in exc_info.value.message
+    assert exc_info.value.details["requiredContractVersion"] == 4
+    assert exc_info.value.details["observedContractVersion"] == 3
 
 @pytest.mark.parametrize("contract",[None,{}, {**DEVICE_PRODUCT_CONTRACT,"productVersion":"1.28.52"}, {**DEVICE_PRODUCT_CONTRACT,"ipcProtocol":1}])
 def test_old_or_mixed_device_is_rejected_without_stats_fallback(monkeypatch,contract):

@@ -14,12 +14,23 @@ stale target_ids.
 `query_events` / `read_app_events` / `get_event` for detail;
 `disassemble_function` / `analyze_function` / `read_memory` only as needed.
 Cite every fact with its source tool and event seq/id; anything you cannot cite
-is inference, not fact.
+is inference, not fact. Note: `get_stats`/`idh_process_snapshot.byCategory`
+counts retained in-memory `DHLogStore` events across built-in and dynamic hooks
+(dynamic hooks land in `other`), which is distinct from `list_hooks` per-slot
+hit counters. For `idh_export_events.categories` / `read_app_events.categories`,
+integer category IDs map to: `0=digest, 1=hmac, 2=sym, 3=asym, 4=file, 5=sys,
+6=net, 7=keychain, 8=other`.
 
-(3) Address quality: for stack/branch addresses, when returned, inspect
-`symbolicate.symbol_source` and `confidence`. Use `function_start` or
-`disassemble_function.resolved_start`; never infer a function entry only from
-prologue bytes. Treat `dladdr_nearest` / low confidence as a hint, not a label.
+(3) Address quality & compact queries: for stack/branch addresses, inspect
+`symbolicate.kind` (`code|stub|data|unknown`), `segment`/`section`,
+`symbol_source`, and `confidence`. Non-code/data sections return `kind:"data"`
+and `found:false` instead of large-offset `dladdr_nearest` hints; import stubs
+return single-stub disassembly + `stub_target`. Use `idh_list_capabilities`
+with `names:[...]` or `offset`/`limit` instead of dumping all full schemas; use
+`query_events` `fields`/`detail_max_bytes`, `correlate_request`
+`summary`/`only_matched`/`dedupe`/`limit`, `list_loaded_images` `scope`/`path`,
+and `read_memory` `encoding:"base64"` (up to 256KB/call; or `idh dump-memory` /
+`idh pull-file` to stream straight to host files).
 
 (4) Coverage: xref/string/selector/function scans are paged. When scan
 metadata is returned and `scan.coverage_complete` is false, follow

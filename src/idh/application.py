@@ -4,9 +4,14 @@ This module speaks domain operations only. MCP formatting belongs to device_mcp.
 """
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -189,11 +194,28 @@ class ApplicationService:
             current = self.catalogue(target)
             entry = next((item for item in current["operations"] if item["name"] == operation), None)
             if entry is None:
+                if operation in {"find_instances", "objc_build_gpb"}:
+                    health = self.client.last_health or {}
+                    pc = health.get("productContract") if isinstance(health, dict) else None
+                    observed_cv = pc.get("contractVersion") if isinstance(pc, dict) else None
+                    if observed_cv == 3:
+                        raise DeviceError(
+                            "unknown_operation",
+                            f"Operation '{operation}' requires IOSDecryptHub 2.0.5+ (contractVersion 4) on iPhone "
+                            "(observed contractVersion 3); upgrade the iOS package via https://ios.decrypthub.com/.",
+                            details={
+                                "operation": operation,
+                                "requiredContractVersion": 4,
+                                "observedContractVersion": 3,
+                            },
+                        )
                 raise DeviceError("unknown_operation", details={"operation": operation})
             args.update(target.arguments())
-            # Some runtime operations also carry the original inner generation fence.
+            # Mutating runtime operations carry an inner process_generation fence;
+            # read-only operations like query_events use process_generation only as an optional filter.
             properties = entry["inputSchema"].get("properties", {})
-            if "process_generation" in properties:
+            required_fields = entry["inputSchema"].get("required", [])
+            if "process_generation" in required_fields or (entry["readOnly"] is False and "process_generation" in properties):
                 inner = args.get("process_generation", target.generation)
                 if inner != target.generation:
                     raise DeviceError("process_changed", "Inner and outer generation must match")
@@ -339,3 +361,172 @@ class ApplicationService:
                     "scannedBytes": scanned_bytes, "pages": pages,
                     "readStartedAt": started_at, "readFinishedAt": _utc()}
         return {"events": sorted(events, key=lambda e: e["seq"], reverse=True), "coverage": coverage}
+
+    @staticmethod
+    def _publish_temp_file(temporary: Path, destination: Path, *, force: bool) -> None:
+        if force:
+            os.replace(temporary, destination)
+        else:
+            os.link(temporary, destination)
+            temporary.unlink()
+
+    def dump_memory_to_file(self, address: str | int, size: int, output: str | Path, *,
+                            bundle_id: str | None = None, generation: str | None = None,
+                            force: bool = False, chunk_size: int = 262144) -> dict[str, Any]:
+        """Stream process memory in bounded chunks and write atomically to a local host file."""
+        if isinstance(address, str):
+            try:
+                base_addr = int(address, 0)
+            except ValueError as exc:
+                raise DeviceError("invalid_arguments", f"Invalid address: {address}") from exc
+        elif type(address) is int:
+            base_addr = address
+        else:
+            raise DeviceError("invalid_arguments", "address must be a hex string or integer")
+        if base_addr <= 0 or type(size) is not int or size <= 0 or size > 64 * 1024 * 1024:
+            raise DeviceError("invalid_arguments", "size must be between 1 and 67108864 bytes")
+        if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 262144:
+            raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 262144")
+
+        destination = Path(output).expanduser().resolve()
+        if destination.exists() and not force:
+            raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
+        target = self.select_process(bundle_id, generation)
+        use_base64 = True
+        step = chunk_size
+        remaining = size
+        cursor = base_addr
+        chunks = 0
+        written = 0
+        digest = hashlib.sha256()
+        temporary: Path | None = None
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, prefix="." + destination.name + ".",
+                                             suffix=".tmp", delete=False) as handle:
+                temporary = Path(handle.name)
+                while remaining > 0:
+                    want = min(remaining, step)
+                    req_args: dict[str, Any] = {
+                        **target.arguments(),
+                        "address": hex(cursor),
+                        "size": want,
+                    }
+                    if use_base64:
+                        req_args["encoding"] = "base64"
+                        req_args["include_hexdump"] = False
+                    try:
+                        reply = self.invoke("read_memory", req_args)
+                    except DeviceError as error:
+                        # Smoothly fall back to 4KB hex reads on older agents that don't support encoding/256KB.
+                        if use_base64 and error.code == "invalid_arguments":
+                            use_base64 = False
+                            step = min(step, 4096)
+                            continue
+                        raise
+                    if "base64" in reply and isinstance(reply["base64"], str):
+                        raw = base64.b64decode(reply["base64"])
+                    elif "hex" in reply and isinstance(reply["hex"], str):
+                        raw = bytes.fromhex(reply["hex"])
+                    else:
+                        raise DeviceError("invalid_memory_response", "read_memory returned neither base64 nor hex")
+                    if not raw:
+                        break
+                    handle.write(raw)
+                    digest.update(raw)
+                    written += len(raw)
+                    cursor += len(raw)
+                    remaining -= len(raw)
+                    chunks += 1
+                    if len(raw) < want and not reply.get("truncated"):
+                        break
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._publish_temp_file(temporary, destination, force=force)
+            temporary = None
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {
+            "ok": True,
+            "path": str(destination),
+            "address": hex(base_addr),
+            "requestedBytes": size,
+            "bytes": written,
+            "complete": written == size,
+            "chunks": chunks,
+            "sha256": digest.hexdigest(),
+            "bundleId": target.bundle_id,
+            "processGeneration": target.generation,
+        }
+
+    def pull_sandbox_file(self, remote_path: str, output: str | Path, *,
+                          bundle_id: str | None = None, generation: str | None = None,
+                          force: bool = False, chunk_size: int = 262144) -> dict[str, Any]:
+        """Download a sandbox file (e.g. from objc_export_data or spill_to_file) atomically to host."""
+        if not isinstance(remote_path, str) or not remote_path.strip():
+            raise DeviceError("invalid_arguments", "remote_path is required")
+        if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 262144:
+            raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 262144")
+        destination = Path(output).expanduser().resolve()
+        if destination.exists() and not force:
+            raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
+        target = self.select_process(bundle_id, generation)
+        offset = 0
+        chunks = 0
+        written = 0
+        digest = hashlib.sha256()
+        temporary: Path | None = None
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, prefix="." + destination.name + ".",
+                                             suffix=".tmp", delete=False) as handle:
+                temporary = Path(handle.name)
+                while True:
+                    reply = self.invoke("read_file", {
+                        **target.arguments(),
+                        "path": remote_path,
+                        "offset": offset,
+                        "limit": chunk_size,
+                        "encoding": "base64",
+                    })
+                    b64 = reply.get("base64")
+                    if not isinstance(b64, str):
+                        raise DeviceError(
+                            "unsupported_remote_read_file",
+                            "Remote read_file did not return base64; upgrade IOSDecryptHub to 2.0.5+ on the device",
+                        )
+                    raw = base64.b64decode(b64)
+                    if raw:
+                        handle.write(raw)
+                        digest.update(raw)
+                        written += len(raw)
+                        offset += len(raw)
+                    chunks += 1
+                    if not reply.get("truncated"):
+                        break
+                    if not raw:
+                        raise DeviceError("invalid_file_cursor", "read_file reported truncated=true with 0 bytes")
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._publish_temp_file(temporary, destination, force=force)
+            temporary = None
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {
+            "ok": True,
+            "path": str(destination),
+            "remotePath": remote_path,
+            "bytes": written,
+            "chunks": chunks,
+            "sha256": digest.hexdigest(),
+            "bundleId": target.bundle_id,
+            "processGeneration": target.generation,
+        }

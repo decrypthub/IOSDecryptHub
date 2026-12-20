@@ -91,10 +91,37 @@ MCP仅由CLI对外提供。标准客户端读取到固定五个工作流工具�
 | MCP工具 | 用途 |
 |---|---|
 | `idh_list_processes` | 真实在线进程身份；空列表不等同设备离线 |
-| `idh_list_capabilities` | 当前设备/进程能力目录，`detail=full`包含输入schema |
-| `idh_call_operation` | 按精确operation和arguments调用；写操作需`allow_mutation=true` |
+| `idh_list_capabilities` | 当前设备/进程能力目录；支持 `names` 精确查、`match`、`offset`/`limit` 分页与 `detail=full` |
+| `idh_call_operation` | 按精确operation和arguments调用；写操作需`allow_mutation=true`（自动同步内层 `process_generation`） |
 | `idh_process_snapshot` | 进程/诊断/完整设置快照，绑定进程代，不声称运行时原子快照 |
 | `idh_export_events` | 共用固定边界归档流程，原子发布本地文件并返回路径/SHA/范围 |
+
+### 口径与分类对照
+
+- **`idh_process_snapshot.byCategory`（`get_stats`）与 `list_hooks` 命中数**：`byCategory` 统计的是当前内存 `DHLogStore` 中保留的按分类事件条数（内置密码/网络/文件 Hook 与动态 Hook 均计入，其中动态 Hook 统一落入 `other`，受保留窗口/过滤/清空影响）；`list_hooks` 的 `hits` 仅统计各动态 Hook 槽位累计触发次数，两者不是同一口径。
+- **`idh_export_events.categories` / `read_app_events.categories` 整数映射**：
+
+| 数值 | `categoryName` | 说明 |
+|---|---|---|
+| `0` | `digest` | 哈希摘要（MD5/SHA 等） |
+| `1` | `hmac` | HMAC |
+| `2` | `sym` | 对称加解密（AES/DES/SM4 等） |
+| `3` | `asym` | 非对称加解密/签名（RSA/EC 等） |
+| `4` | `file` | 文件 I/O |
+| `5` | `sys` | 系统/设备信息 |
+| `6` | `net` | 网络请求与响应 |
+| `7` | `keychain` | Keychain 读写 |
+| `8` | `other` | 动态 Hook 与其他事件 |
+
+### 大块内存与沙盒文件拉取
+
+- MCP 内直接调 `read_memory`（单次上限 256KB，支持 `encoding="base64"`、`include_hexdump=false`）或 `read_file`（支持 `offset` + `encoding="base64"`）。
+- CLI 流式落盘到本机：
+
+```text
+idh dump-memory 0x109229d80 85000 --bundle-id <BUNDLE_ID> -o pwdTable.bin
+idh pull-file tmp/idh-captures/<gen>/blob.bin --bundle-id <BUNDLE_ID> -o blob.bin
+```
 
 调用示例（MCP工具参数，不是手机协议）：
 

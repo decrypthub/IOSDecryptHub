@@ -147,10 +147,11 @@ def probe_endpoint(endpoint: AppEndpoint, *, timeout: float = 1.0) -> AppEndpoin
             for app in apps
             if isinstance(app, dict) and isinstance(app.get("bundleId"), str) and app["bundleId"]
         )
+        props = {"status": "online", "app_count": str(len(apps))}
+        if isinstance(health.get("version"), str):
+            props["idh_version"] = health["version"]
         return replace(
-            endpoint.with_kind("device").with_properties(
-                {"status": "online", "app_count": str(len(apps))}
-            ),
+            endpoint.with_kind("device").with_properties(props),
             observed_apps=bundles,
         )
 

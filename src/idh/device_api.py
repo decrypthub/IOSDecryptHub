@@ -99,7 +99,13 @@ def decode_result(value: Any, request_id: str) -> dict[str, Any]:
             or not isinstance(error.get("message"), str) or not error["message"]
             or ("details" in error and not isinstance(error["details"], dict))):
         raise DeviceError("invalid_device_response", "Invalid device error identity")
-    raise DeviceError(error["code"], error["message"], error.get("details"), status={
+    message = error["message"]
+    details = error.get("details")
+    if error["code"] == "invalid_arguments" and isinstance(details, dict):
+        arg_path = details.get("path")
+        if isinstance(arg_path, str) and arg_path and arg_path not in message:
+            message = f"{message} ({arg_path})"
+    raise DeviceError(error["code"], message, details, status={
         "revision_conflict": 409, "stale_generation": 409, "pid_reused": 409,
         "multiple_processes": 409, "ambiguous_process": 409, "process_generation_required": 409,
         "not_online": 404, "invalid_arguments": 400, "too_large": 413,
@@ -200,7 +206,29 @@ class DeviceClient:
             if isinstance(value, dict) and value.get("protocol") == PROTOCOL:
                 decode_result(value, request_id)
             raise DeviceError("device_transport_failed", details={"httpStatus": status}, status=502)
-        return decode_result(value, request_id)
+        try:
+            return decode_result(value, request_id)
+        except DeviceError as error:
+            if error.code in {"unknown_operation", "unknown_tool"} and operation in {"find_instances", "objc_build_gpb"}:
+                observed_cv = None
+                if isinstance(self.last_health, dict):
+                    pc = self.last_health.get("productContract")
+                    if isinstance(pc, dict):
+                        observed_cv = pc.get("contractVersion")
+                if observed_cv == 3:
+                    raise DeviceError(
+                        error.code,
+                        f"Operation '{operation}' requires IOSDecryptHub 2.0.5+ (contractVersion 4) on iPhone "
+                        f"(observed contractVersion 3); upgrade the iOS package via https://ios.decrypthub.com/.",
+                        details={
+                            **(error.details if isinstance(error.details, dict) else {}),
+                            "operation": operation,
+                            "requiredContractVersion": 4,
+                            "observedContractVersion": 3,
+                        },
+                        status=error.status,
+                    ) from error
+            raise
 
 
 def validate_catalogue(value: dict[str, Any]) -> dict[str, Any]:

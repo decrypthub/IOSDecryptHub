@@ -196,6 +196,29 @@ def build_parser() -> argparse.ArgumentParser:
     skills = subparsers.add_parser("skills", help="list or read bundled/hot-updated reverse-engineering skills")
     skills.add_argument("name", nargs="?", help="skill name to print; omit to list all skills")
     skills.add_argument("--json", action="store_true", help="output skills as JSON")
+
+    dump_mem = subparsers.add_parser("dump-memory", help="stream process memory in chunks to a local binary file")
+    dump_mem.add_argument("address", help="start address in hex or decimal (e.g. 0x109229d80)")
+    dump_mem.add_argument("size", type=int, help="number of bytes to dump (up to 64MB)")
+    dump_mem.add_argument("--output", "-o", required=True, metavar="PATH", help="local output file path")
+    dump_mem.add_argument("--force", action="store_true", help="replace an existing output file")
+    dump_mem.add_argument("--target", help="device target_id / address")
+    dump_mem.add_argument("--bundle-id", help="target App bundle ID")
+    dump_mem.add_argument("--process-generation", help="exact observed process generation")
+    dump_mem.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_memory chunk (default 262144)")
+    dump_mem.add_argument("--json", action="store_true", help="output metadata as JSON")
+    _add_endpoint_options(dump_mem)
+
+    pull_file = subparsers.add_parser("pull-file", help="download a sandbox file (e.g. objc_export_data output) to host")
+    pull_file.add_argument("remote_path", help="relative sandbox path (Documents/Library/tmp/...)")
+    pull_file.add_argument("--output", "-o", required=True, metavar="PATH", help="local output file path")
+    pull_file.add_argument("--force", action="store_true", help="replace an existing output file")
+    pull_file.add_argument("--target", help="device target_id / address")
+    pull_file.add_argument("--bundle-id", help="target App bundle ID")
+    pull_file.add_argument("--process-generation", help="exact observed process generation")
+    pull_file.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_file chunk (default 262144)")
+    pull_file.add_argument("--json", action="store_true", help="output metadata as JSON")
+    _add_endpoint_options(pull_file)
     return parser
 
 
@@ -820,6 +843,7 @@ def _run_update(args: argparse.Namespace) -> int:
         print(f"idh: run manually: {method} upgrade", file=sys.stderr)
         return 1
     print(f"upgrade complete, current version: {latest}")
+    print("note: if an AI client (Claude Code / Codex / Cursor) already has an active `idh mcp` session, run `/mcp reconnect` or restart it to load the new version.")
     return 0
 
 
@@ -884,6 +908,73 @@ def _run_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dump_memory(args: argparse.Namespace) -> int:
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    try:
+        endpoint = connections.resolve_device(endpoints, args.target, command="dump-memory")
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if endpoint.kind != "device":
+        print("idh: dump-memory requires a jailbreak 2.0 device endpoint", file=sys.stderr)
+        return 2
+    try:
+        service = ApplicationService(_device_client(endpoint))
+        result = service.dump_memory_to_file(
+            args.address,
+            args.size,
+            args.output,
+            bundle_id=args.bundle_id,
+            generation=args.process_generation,
+            force=args.force,
+            chunk_size=args.chunk_size,
+        )
+    except DeviceError as error:
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}, ensure_ascii=False, indent=2))
+        else:
+            print(f"idh: {error.code}: {error.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"dumped {result['bytes']} byte(s) from {result['address']} to {result['path']} (chunks={result['chunks']}, sha256={result['sha256']})")
+    return 0
+
+
+def _run_pull_file(args: argparse.Namespace) -> int:
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    try:
+        endpoint = connections.resolve_device(endpoints, args.target, command="pull-file")
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if endpoint.kind != "device":
+        print("idh: pull-file requires a jailbreak 2.0 device endpoint", file=sys.stderr)
+        return 2
+    try:
+        service = ApplicationService(_device_client(endpoint))
+        result = service.pull_sandbox_file(
+            args.remote_path,
+            args.output,
+            bundle_id=args.bundle_id,
+            generation=args.process_generation,
+            force=args.force,
+            chunk_size=args.chunk_size,
+        )
+    except DeviceError as error:
+        if args.json:
+            print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}, ensure_ascii=False, indent=2))
+        else:
+            print(f"idh: {error.code}: {error.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"pulled {result['bytes']} byte(s) from {result['remotePath']} to {result['path']} (chunks={result['chunks']}, sha256={result['sha256']})")
+    return 0
+
+
 def _run_auto_update(args: argparse.Namespace) -> None:
     if getattr(args, "no_auto_update", False):
         return
@@ -939,6 +1030,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_doctor(args)
         if args.command == "skills":
             return _run_skills(args)
+        if args.command == "dump-memory":
+            return _run_dump_memory(args)
+        if args.command == "pull-file":
+            return _run_pull_file(args)
     except ValueError as exc:
         print(f"idh: {exc}", file=sys.stderr)
         return 2
