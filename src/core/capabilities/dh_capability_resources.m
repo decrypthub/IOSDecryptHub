@@ -28,13 +28,19 @@ static NSDictionary *tool_list_files(NSDictionary *args) {
     return tool_ok(d);
 }
 
-// read_file —— 沙箱文件预览 (UTF-8 文本或 Hex Dump)
+// read_file —— 沙箱文件读取 (支持 offset 分片、auto/base64/hex 编码)
 static NSDictionary *tool_read_file(NSDictionary *args) {
     NSString *path = args[@"path"];
     if (![path isKindOfClass:NSString.class]) return tool_err(@"missing 'path'");
-    NSUInteger limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] unsignedIntegerValue] : 4096;
+    NSString *encoding = [args[@"encoding"] isKindOfClass:NSString.class] ? args[@"encoding"] : @"auto";
+    NSNumber *offsetN = [args[@"offset"] isKindOfClass:NSNumber.class] ? args[@"offset"] : nil;
+    if (offsetN && offsetN.longLongValue < 0) return tool_err(@"offset must be >= 0");
+    NSUInteger offset = offsetN ? (NSUInteger)offsetN.unsignedLongLongValue : 0;
+    BOOL rawMode = [encoding isEqualToString:@"base64"] || [encoding isEqualToString:@"hex"];
+    NSUInteger defaultLimit = rawMode ? 262144 : 4096;
+    NSUInteger limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? (NSUInteger)[args[@"limit"] unsignedLongLongValue] : defaultLimit;
     NSError *err = nil;
-    NSDictionary *d = dh_files_preview_dict(path, limit, &err);
+    NSDictionary *d = dh_files_read_dict(path, offset, limit, encoding, &err);
     if (!d) return tool_err(err.localizedDescription ?: @"read failed");
     return tool_ok(d);
 }

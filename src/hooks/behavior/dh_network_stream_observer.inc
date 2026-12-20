@@ -11,8 +11,9 @@ static char g_dh_net_cf_read_reason[192] = "not installed";
 static char g_dh_net_cf_buffer_reason[192] = "not installed";
 
 #define DH_NET_STREAM_PREVIEW_MAX (16 * 1024)
+#define DH_NET_DELEGATE_RESP_MAX  (64 * 1024)
 #define DH_NET_STREAM_ATTEMPTS_MAX 4
-#define DH_NET_OBSERVER_MAX 48
+#define DH_NET_OBSERVER_MAX 96
 
 // Stable slots contain only real original IMPs. An inherited observer is reused;
 // an overriding concrete method gets its own forwarding IMP, not a global orig.
@@ -96,6 +97,7 @@ static _Thread_local unsigned g_dh_stream_read_depth;
 static _Thread_local unsigned g_dh_stream_close_depth;
 static _Thread_local unsigned g_dh_stream_open_depth;
 static void dh_net_stream_entry_refresh(id task);
+static void dh_net_delegate_chunk_refresh(id task, DHNetSnap *snap, NSData *respData);
 static void dh_net_enrich(id task, DHNetSnap *snap, NSData *respData, NSURLResponse *resp, NSError *err);
 static void dh_net_track_body_stream(DHNetSnap *snap, NSInputStream *stream, NSString *source, BOOL retry);
 
@@ -392,9 +394,12 @@ static void dh_net_observe_task_lifecycle(id task) {
         } copy];
     })) dh_health_hook_fail(DH_DIAG_SYS, "-[NSURLSessionTask cancel] stream observer");
 }
+static _Thread_local unsigned g_dh_delegate_recv_depth;
+static _Thread_local unsigned g_dh_delegate_complete_depth;
 static void dh_net_observe_stream_delegate(id session) {
     id delegate = [session isKindOfClass:NSURLSession.class] ? [(NSURLSession *)session delegate] : nil;
     Class cls = object_getClass(delegate);
+    if (!cls) return;
     SEL retry = @selector(URLSession:task:needNewBodyStream:);
     if ([delegate respondsToSelector:retry]) dh_net_observe_selector(cls, retry, "-[NSURLSessionTaskDelegate URLSession:task:needNewBodyStream:]", ^id(IMP original) {
         return [^(id target, NSURLSession *s, NSURLSessionTask *task, void (^completion)(NSInputStream *)) {
@@ -408,11 +413,68 @@ static void dh_net_observe_stream_delegate(id session) {
         } copy];
     });
     SEL complete = @selector(URLSession:task:didCompleteWithError:);
-    if ([delegate respondsToSelector:complete]) dh_net_observe_selector(cls, complete, "-[NSURLSessionTaskDelegate URLSession:task:didCompleteWithError:]", ^id(IMP original) {
+    BOOL hasComplete = [delegate respondsToSelector:complete] && class_getInstanceMethod(cls, complete) != NULL;
+    SEL recvData = @selector(URLSession:dataTask:didReceiveData:);
+    if ([delegate respondsToSelector:recvData]) dh_net_observe_selector(cls, recvData, "-[NSURLSessionDataDelegate URLSession:dataTask:didReceiveData:]", ^id(IMP original) {
+        return [^(id target, NSURLSession *s, NSURLSessionDataTask *task, NSData *data) {
+            int saved = errno;
+            unsigned nested = g_dh_delegate_recv_depth++;
+            if (!nested && data.length && dh_capture_operation_enabled(DH_OP_NETWORK_HTTP)) @try {
+                DHNetSnap *snap = objc_getAssociatedObject(task, kDHNetSnap);
+                if (snap && !snap.completionPaired && !snap.delegateEnriched &&
+                    snap.captureEpoch == dh_capture_operation_epoch(DH_OP_NETWORK_HTTP)) {
+                    NSData *snapshotForDirect = nil;
+                    @synchronized (snap) {
+                        if (!snap.respBuffer) snap.respBuffer = [NSMutableData data];
+                        snap.respObservedBytes += data.length;
+                        if (snap.respBuffer.length < DH_NET_DELEGATE_RESP_MAX) {
+                            NSUInteger room = DH_NET_DELEGATE_RESP_MAX - snap.respBuffer.length;
+                            NSUInteger take = MIN(data.length, room);
+                            if (take) [snap.respBuffer appendBytes:data.bytes length:take];
+                        }
+                        if (!hasComplete) snapshotForDirect = [snap.respBuffer copy];
+                    }
+                    if (!hasComplete && snapshotForDirect) {
+                        dh_net_delegate_chunk_refresh(task, snap, snapshotForDirect);
+                    }
+                }
+            } @catch (__unused NSException *e) {}
+            errno = saved;
+            @try { ((void (*)(id, SEL, id, id, id))original)(target, recvData, s, task, data); }
+            @finally { --g_dh_delegate_recv_depth; }
+        } copy];
+    });
+    if (hasComplete) dh_net_observe_selector(cls, complete, "-[NSURLSessionTaskDelegate URLSession:task:didCompleteWithError:]", ^id(IMP original) {
         return [^(id target, NSURLSession *s, NSURLSessionTask *task, NSError *error) {
             int saved = errno;
-            @try { DHNetSnap *snap = objc_getAssociatedObject(task, kDHNetSnap); if (snap.streamBody && !snap.completionPaired) dh_net_enrich(task, snap, nil, task.response, error); } @catch (__unused NSException *e) {}
-            errno = saved; ((void (*)(id, SEL, id, id, id))original)(target, complete, s, task, error);
+            unsigned nested = g_dh_delegate_complete_depth++;
+            if (!nested) @try {
+                DHNetSnap *snap = objc_getAssociatedObject(task, kDHNetSnap);
+                if (snap && !snap.completionPaired && !snap.delegateEnriched) {
+                    NSData *respData = nil;
+                    BOOL shouldEnrich = NO;
+                    @synchronized (snap) {
+                        if (!snap.delegateEnriched) {
+                            snap.delegateEnriched = YES;
+                            shouldEnrich = YES;
+                            if (snap.respBuffer.length) {
+                                respData = [snap.respBuffer copy];
+                                if (snap.respObservedBytes > respData.length && !snap.respNote.length) {
+                                    snap.respNote = [NSString stringWithFormat:@"[delegate response truncated: captured %lu / %llu bytes]",
+                                                     (unsigned long)respData.length, (unsigned long long)snap.respObservedBytes];
+                                }
+                                snap.respBuffer = nil;
+                            }
+                        }
+                    }
+                    if (shouldEnrich && (snap.streamBody || respData.length || task.response || error)) {
+                        dh_net_enrich(task, snap, respData, task.response, error);
+                    }
+                }
+            } @catch (__unused NSException *e) {}
+            errno = saved;
+            @try { ((void (*)(id, SEL, id, id, id))original)(target, complete, s, task, error); }
+            @finally { --g_dh_delegate_complete_depth; }
         } copy];
     });
 }

@@ -262,6 +262,20 @@ static NSDictionary *tool_analyze_function(NSDictionary *args) {
     });
 }
 
+static BOOL dh_insn_is_ret(const char *m) {
+    if (!m) return NO;
+    return strcmp(m, "ret") == 0 || strcmp(m, "retaa") == 0 ||
+           strcmp(m, "retab") == 0 || strcmp(m, "retaaz") == 0 ||
+           strcmp(m, "retabz") == 0;
+}
+
+static BOOL dh_insn_is_indirect_branch(const char *m) {
+    if (!m) return NO;
+    return strcmp(m, "br") == 0 || strcmp(m, "braa") == 0 ||
+           strcmp(m, "braaz") == 0 || strcmp(m, "brab") == 0 ||
+           strcmp(m, "brabz") == 0;
+}
+
 // C 回调: 把符号名收集进 NSMutableArray (与 http_server 的 /api/symbols 同路)
 static NSDictionary *tool_disassemble_function(NSDictionary *args) {
     NSString *addrStr = args[@"address"];
@@ -279,51 +293,120 @@ static NSDictionary *tool_disassemble_function(NSDictionary *args) {
     unsigned int alignment = [arch isEqualToString:@"thumb"] ? 2 : 4;
     if (pageOffset % alignment) return tool_err(@"byte_offset must align to the instruction size");
 
+    AnalysisAddressInfo info;
+    memset(&info, 0, sizeof(info));
+    BOOL haveInfo = (analysis_address_info(addr, &info) == 0);
+    if (haveInfo && info.address_mapped && !info.is_code) {
+        return tool_err([NSString stringWithFormat:
+            @"address 0x%llx is in non-executable data section %s,%s (kind=%s); use read_memory instead of disassemble_function",
+            addr, info.segment[0] ? info.segment : "?", info.section[0] ? info.section : "?",
+            info.address_kind[0] ? info.address_kind : "data"]);
+    }
+
+    if (haveInfo && info.is_stub) {
+        if (pageOffset) return tool_err(@"byte_offset is not applicable to import/ObjC stubs");
+        uint64_t stubStart = info.function_start ? info.function_start : info.normalized_address;
+        size_t stubBytes = info.stub_size ? (size_t)info.stub_size : 32;
+        if (stubBytes > 64) stubBytes = 64;
+        AnalysisInsn stubInsns[16];
+        memset(stubInsns, 0, sizeof(stubInsns));
+        int n = analysis_disassemble_stub(stubStart, stubBytes, arch.UTF8String, stubInsns, 16);
+        if (n == -2) return tool_err([NSString stringWithFormat:@"memory not readable at 0x%llx", addr]);
+        if (n < 0) return tool_err(@"capstone init failed");
+        uint64_t decodedEnd = n > 0 ? stubInsns[n - 1].address + stubInsns[n - 1].size : stubStart;
+        uint64_t resolvedEnd = info.function_end > stubStart ? info.function_end : decodedEnd;
+        NSArray *instructions = insns_to_array(stubInsns, n, arch);
+        NSMutableDictionary *result = [@{
+            @"address": [NSString stringWithFormat:@"0x%llx", addr],
+            @"requested_address": [NSString stringWithFormat:@"0x%llx", addr],
+            @"resolved_start": [NSString stringWithFormat:@"0x%llx", stubStart],
+            @"resolved_end": [NSString stringWithFormat:@"0x%llx", resolvedEnd],
+            @"requested_offset": @(info.normalized_address >= stubStart ? info.normalized_address - stubStart : 0),
+            @"decode_start": [NSString stringWithFormat:@"0x%llx", stubStart],
+            @"byte_offset": @0,
+            @"instruction_limit": @16,
+            @"next_byte_offset": [NSNull null],
+            @"arch": arch,
+            @"kind": @"stub",
+            @"segment": info.segment[0] ? (id)@(info.segment) : (id)[NSNull null],
+            @"section": info.section[0] ? (id)@(info.section) : (id)[NSNull null],
+            @"image": info.image[0] ? (id)@(info.image) : (id)[NSNull null],
+            @"stub_size": @(resolvedEnd - stubStart),
+            @"count": @(n),
+            @"ends_with_ret": @NO,
+            @"boundary_source": @"macho_stub",
+            @"boundary_confidence": @"high",
+            @"boundary_complete": @YES,
+            @"truncated": @NO,
+            @"next_address": [NSNull null],
+            @"symbol": info.symbol[0] ? (id)@(info.symbol) : (id)[NSNull null],
+            @"symbol_source": @(info.symbol_source),
+            @"note": @"Address is an import/ObjC stub rather than a function body. Disassemble stub_target (if resolved) or use read_memory/find_xrefs.",
+            @"instructions": instructions,
+        } mutableCopy];
+        if (info.stub_target) {
+            result[@"stub_target"] = [NSString stringWithFormat:@"0x%llx", info.stub_target];
+        }
+        return tool_ok(result);
+    }
+
     AnalysisInsn *insns = calloc(1024, sizeof(AnalysisInsn));
     if (!insns) return tool_err(@"out of memory");
-    AnalysisAddressInfo info;
-    BOOL haveFunction = analysis_address_info(addr, &info) == 0 && info.has_function &&
-                        info.function_end > info.function_start;
+    BOOL haveFunction = haveInfo && info.has_function && info.function_end > info.function_start;
     if (pageOffset && !haveFunction) { free(insns); return tool_err(@"byte_offset requires a known function boundary"); }
     if (haveFunction && pageOffset >= info.function_end - info.function_start) {
         free(insns); return tool_err(@"byte_offset is outside the resolved function");
     }
-    uint64_t functionStart = haveFunction ? info.function_start : addr;
+    uint64_t functionStart = haveFunction ? info.function_start : (haveInfo ? info.normalized_address : addr);
     uint64_t readStart = functionStart + pageOffset;
     size_t readSize = maxBytes;
     if (haveFunction && info.function_end - readStart < readSize)
         readSize = (size_t)(info.function_end - readStart);
+    else if (!haveFunction && haveInfo && info.section_end > readStart && info.section_end - readStart < readSize)
+        readSize = (size_t)(info.section_end - readStart);
 
     int n = haveFunction
         ? analysis_disassemble_at(readStart, readSize, arch.UTF8String, insns, 1024)
         : analysis_disassemble_func(readStart, readSize, arch.UTF8String, insns, 1024);
     if (n == -2) { free(insns); return tool_err([NSString stringWithFormat:@"memory not readable at 0x%llx", addr]); }
     if (n < 0)  { free(insns); return tool_err(@"capstone init failed"); }
-    BOOL endsWithRet = (n > 0 && strcmp(insns[n-1].mnemonic, "ret") == 0);
+    BOOL endsWithRet = (n > 0 && dh_insn_is_ret(insns[n-1].mnemonic));
+    BOOL endsWithStubBranch = (!haveFunction && n > 0 && n <= 8 && dh_insn_is_indirect_branch(insns[n-1].mnemonic));
     uint64_t decodedEnd = n > 0 ? insns[n - 1].address + insns[n - 1].size : readStart;
-    BOOL truncated = haveFunction ? decodedEnd < info.function_end : (!endsWithRet && readSize == maxBytes);
+    BOOL truncated = haveFunction
+        ? decodedEnd < info.function_end
+        : (!endsWithRet && !endsWithStubBranch && (decodedEnd - readStart) >= readSize);
     NSArray *instructions = insns_to_array(insns, n, arch);
     free(insns);
+    NSString *boundarySource = haveFunction ? @"lc_function_starts"
+        : (endsWithStubBranch ? @"stub_heuristic" : @"ret_heuristic");
+    NSString *boundaryConfidence = haveFunction ? @"medium" : (endsWithStubBranch ? @"medium" : @"low");
     NSMutableDictionary *result = [@{
         @"address": [NSString stringWithFormat:@"0x%llx", addr],
         @"requested_address": [NSString stringWithFormat:@"0x%llx", addr],
         @"resolved_start": [NSString stringWithFormat:@"0x%llx", functionStart],
-        @"requested_offset": @(addr - functionStart),
+        @"requested_offset": @(addr >= functionStart ? addr - functionStart : 0),
         @"decode_start": [NSString stringWithFormat:@"0x%llx", readStart],
         @"byte_offset": @(pageOffset),
         @"instruction_limit": @1024,
         @"next_byte_offset": truncated && haveFunction ? @(decodedEnd - functionStart) : (id)[NSNull null],
         @"arch": arch,
+        @"kind": endsWithStubBranch ? @"stub" : (haveInfo && info.address_kind[0] ? @(info.address_kind) : @"unknown"),
         @"count": @(n),
         @"ends_with_ret": @(endsWithRet),
-        @"boundary_source": haveFunction ? @"lc_function_starts" : @"ret_heuristic",
+        @"boundary_source": boundarySource,
         // 下一 FUNCTION_STARTS 是可靠上界，但可能包含尾部对齐填充，不宣称是精确 CFG 结束点。
-        @"boundary_confidence": haveFunction ? @"medium" : @"low",
-        @"boundary_complete": haveFunction ? @(decodedEnd >= info.function_end) : @(endsWithRet),
+        @"boundary_confidence": boundaryConfidence,
+        @"boundary_complete": haveFunction ? @(decodedEnd >= info.function_end) : @(endsWithRet || endsWithStubBranch),
         @"truncated": @(truncated),
         @"next_address": truncated ? (id)[NSString stringWithFormat:@"0x%llx", decodedEnd] : (id)[NSNull null],
         @"instructions": instructions,
     } mutableCopy];
+    if (haveInfo && info.segment[0]) result[@"segment"] = @(info.segment);
+    if (haveInfo && info.section[0]) result[@"section"] = @(info.section);
+    if (endsWithStubBranch) {
+        result[@"note"] = @"Detected short stub/trampoline ending in indirect branch (br/braa).";
+    }
     if (haveFunction) {
         result[@"resolved_end"] = [NSString stringWithFormat:@"0x%llx", info.function_end];
         result[@"function_vmaddr"] = [NSString stringWithFormat:@"0x%llx", info.function_vmaddr];
@@ -348,12 +431,13 @@ static NSString *parse_scan_window(NSDictionary *args, uint64_t *offset, uint64_
 static NSDictionary *scan_info_dict(const AnalysisScanInfo *s) {
     NSMutableArray *reasons = [NSMutableArray array];
     if (s->has_more) [reasons addObject:@"scan_range_incomplete"];
+    if (s->time_budget_reached) [reasons addObject:@"time_budget_reached"];
     if (s->result_limit_reached) [reasons addObject:@"max_results"];
     if (s->scan_size_capped) [reasons addObject:@"scan_size_capped"];
     if (s->insufficient_memory) [reasons addObject:@"insufficient_memory"];
     if (s->unreadable_pages) [reasons addObject:@"unreadable_pages"];
     if (s->partial_pages) [reasons addObject:@"partial_pages"];
-    BOOL complete = !s->has_more && !s->result_limit_reached &&
+    BOOL complete = !s->has_more && !s->time_budget_reached && !s->result_limit_reached &&
                     s->unreadable_pages == 0 && s->partial_pages == 0;
     return @{
         @"text_start": [NSString stringWithFormat:@"0x%llx", s->text_start],
@@ -369,8 +453,12 @@ static NSDictionary *scan_info_dict(const AnalysisScanInfo *s) {
         @"scanned_insns": @(s->scanned_insns),
         @"unreadable_pages": @(s->unreadable_pages),
         @"partial_pages": @(s->partial_pages),
+        @"skipped_words": @(s->skipped_words),
         @"warmup_bytes": @(s->warmup_bytes),
         @"has_more": s->has_more ? @YES : @NO,
+        @"partial": !complete ? @YES : @NO,
+        @"time_budget_reached": s->time_budget_reached ? @YES : @NO,
+        @"elapsed_ms": @(s->elapsed_ms),
         @"result_limit_reached": s->result_limit_reached ? @YES : @NO,
         @"scan_size_capped": s->scan_size_capped ? @YES : @NO,
         @"insufficient_memory": s->insufficient_memory ? @YES : @NO,
@@ -381,7 +469,7 @@ static NSDictionary *scan_info_dict(const AnalysisScanInfo *s) {
 }
 
 static BOOL scan_is_truncated(const AnalysisScanInfo *s) {
-    return s->has_more || s->result_limit_reached || s->unreadable_pages || s->partial_pages;
+    return s->has_more || s->time_budget_reached || s->result_limit_reached || s->unreadable_pages || s->partial_pages;
 }
 
 // find_xrefs —— tier-1: 扫某镜像 __text 里所有直接 BL 到目标符号/地址的调用点
@@ -446,6 +534,9 @@ static NSDictionary *tool_find_xrefs(NSDictionary *args) {
         @"scanned_insns": @(scan.scanned_insns),
         @"count":         @(n),
         @"truncated":     scan_is_truncated(&scan) ? @YES : @NO,
+        @"partial":       scan_is_truncated(&scan) ? @YES : @NO,
+        @"time_budget_reached": scan.time_budget_reached ? @YES : @NO,
+        @"next_scan_offset": scan.has_more ? (id)@(scan.next_scan_offset) : (id)[NSNull null],
         @"scan":          scan_info_dict(&scan),
         @"results":       arr,
     } mutableCopy];
@@ -514,6 +605,9 @@ static NSDictionary *tool_find_string_refs(NSDictionary *args) {
         @"scanned_insns": @(scan.scanned_insns),
         @"count":         @(n),
         @"truncated":     scan_is_truncated(&scan) ? @YES : @NO,
+        @"partial":       scan_is_truncated(&scan) ? @YES : @NO,
+        @"time_budget_reached": scan.time_budget_reached ? @YES : @NO,
+        @"next_scan_offset": scan.has_more ? (id)@(scan.next_scan_offset) : (id)[NSNull null],
         @"scan":          scan_info_dict(&scan),
         @"results":       arr,
     } mutableCopy];
@@ -581,6 +675,9 @@ static NSDictionary *tool_find_selector_refs(NSDictionary *args) {
         @"scanned_insns": @(scan.scanned_insns),
         @"count":         @(n),
         @"truncated":     scan_is_truncated(&scan) ? @YES : @NO,
+        @"partial":       scan_is_truncated(&scan) ? @YES : @NO,
+        @"time_budget_reached": scan.time_budget_reached ? @YES : @NO,
+        @"next_scan_offset": scan.has_more ? (id)@(scan.next_scan_offset) : (id)[NSNull null],
         @"scan":          scan_info_dict(&scan),
         @"results":       arr,
     } mutableCopy];
@@ -642,6 +739,9 @@ static NSDictionary *tool_find_function_refs(NSDictionary *args) {
         @"scanned_insns": @(scan.scanned_insns),
         @"count":         @(n),
         @"truncated":     scan_is_truncated(&scan) ? @YES : @NO,
+        @"partial":       scan_is_truncated(&scan) ? @YES : @NO,
+        @"time_budget_reached": scan.time_budget_reached ? @YES : @NO,
+        @"next_scan_offset": scan.has_more ? (id)@(scan.next_scan_offset) : (id)[NSNull null],
         @"scan":          scan_info_dict(&scan),
         @"results":       arr,
     } mutableCopy];

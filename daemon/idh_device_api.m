@@ -18,7 +18,8 @@ static NSArray *device_definitions(void) {
         @{@"name": @"read_app_events", @"description": @"Read an app's stored events. Omit after/before to read the latest slice; pass before=oldestSeq to page older events, or after=latestSeq to poll newer events.",
           @"inputSchema": @{@"type": @"object", @"required": @[@"bundle_id"], @"properties": @{
               @"bundle_id": @{@"type": @"string", @"description": @"App bundle identifier"},
-              @"categories": @{@"type": @"array", @"items": @{@"type": @"integer", @"minimum": @0, @"maximum": @8}},
+              @"categories": @{@"type": @"array", @"items": @{@"type": @"integer", @"minimum": @0, @"maximum": @8},
+                               @"description": @"Optional category IDs: 0=digest, 1=hmac, 2=sym, 3=asym, 4=file, 5=sys, 6=net, 7=keychain, 8=other"},
               @"after": @{@"type": @"integer", @"minimum": @0},
               @"before": @{@"type": @"integer", @"minimum": @1},
               @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @500},

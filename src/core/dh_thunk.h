@@ -55,9 +55,17 @@ typedef enum {
 } dh_hook_kind;
 
 // 完整配置在发布 patch 之前应用；发布后的槽位配置不可变。
+#define DH_THUNK_DESCRIBE_MAX 65536
+#define DH_THUNK_DEFAULT_MAX_HITS 10000ULL
+#define DH_THUNK_MAX_HITS_CAP 1000000ULL
 typedef struct dh_hook_options {
     int describe_args, capture_return, capture_after;
-    int describe_max_bytes, describe_depth; // describe_args: NSData/NSString 预览上限(默认 1024, 最大 16384) 与容器递归深度(默认 1, 最大 3)
+    int describe_max_bytes, describe_depth; // describe_args: NSData/NSString 预览上限(默认 1024; capture_return 默认 4096; 最大 65536) 与容器递归深度(默认 1, 最大 3)
+    int spill_to_file; // 1 = 大 payload 落盘到沙盒 tmp/idh-captures/<gen>/... 并在事件返回相对路径
+    uint64_t max_hits; // 默认 10000 (0=不限, 上限 1000000); 超限自动软停并标记 partial
+    unsigned int sample_every; // 采样步长 (默认 1=每次都记, N=每 N 次记 1 次)
+    char arg_contains[128]; // 可选不区分大小写子串过滤(命中参数/detail 才入队)
+    int risky_target; // 1 = inline 目标为非符号或非函数起点/外部镜像, unhook 时强警告
     int fixed_abi; // ObjC 元数据不能识别 ...；post 需要调用者确认固定非变参原型。
     int ptr_arg, len_arg, max_bytes;
     char capture_multi[96], capture_ret_multi[96];
@@ -66,6 +74,7 @@ typedef struct dh_hook_options {
     char argument_types[32]; // ObjC 标量编码；^=指针，不接受浮点/聚合/变参 post。
     char return_type;
 } dh_hook_options;
+uint64_t dh_thunk_original_imp_for_method(Method m);
 void dh_thunk_options_default(dh_hook_options *options);
 int dh_thunk_validate_options(const dh_hook_options *options, char *err, size_t errsz);
 // method: owner=class/name=selector；inline: owner=module/name=symbol；import: name=symbol。
@@ -90,6 +99,15 @@ typedef struct {
     unsigned int method_stack_bytes; // 入口栈快照上限（最多 256B）
     dh_hook_kind kind;
     uint64_t     hits;
+    uint64_t     hits_since_install;
+    uint64_t     original_imp;
+    uint64_t     target_address;
+    uint64_t     max_hits;
+    unsigned int sample_every;
+    int          auto_paused;
+    int          risky_target;
+    int          spill_to_file;
+    char         arg_contains[128];
     const char  *name;    // 符号名 / "-[Class sel]"
     int          capture_ptr_arg;   // >=0: 从该寄存器位置的指针参数抓内存; -1: 未开启
     int          capture_len_arg;   // >=0: 从该寄存器位置取长度; -1: 用 capture_max_bytes 固定长度

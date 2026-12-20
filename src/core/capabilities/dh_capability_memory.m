@@ -47,7 +47,7 @@ static NSString *format_hexdump(uint64_t base, const uint8_t *buf, int n) {
     return s;
 }
 
-// read_memory —— 读内存并 hexdump
+// read_memory —— 读内存 (支持最大 256KB、hex/base64 编码与可选 hexdump)
 static NSDictionary *tool_read_memory(NSDictionary *args) {
     NSString *addrStr = args[@"address"];
     NSNumber *sizeNum = args[@"size"];
@@ -56,18 +56,53 @@ static NSDictionary *tool_read_memory(NSDictionary *args) {
     size_t size = [sizeNum isKindOfClass:NSNumber.class] ? (size_t)sizeNum.unsignedLongLongValue : 256;
     if (size == 0) size = 256;
 
-    uint8_t buf[4096];
-    int got = analysis_read_memory(addr, size, buf, sizeof(buf));
-    if (got == -2) return tool_err([NSString stringWithFormat:@"memory not readable at 0x%llx", addr]);
-    if (got < 0)  return tool_err(@"invalid arguments");
+    NSString *encoding = [args[@"encoding"] isKindOfClass:NSString.class] ? args[@"encoding"] : @"hex";
+    if (![encoding isEqualToString:@"hex"] && ![encoding isEqualToString:@"base64"]) {
+        return tool_err(@"encoding must be 'hex' or 'base64'");
+    }
+    NSNumber *includeHexdumpN = [args[@"include_hexdump"] isKindOfClass:NSNumber.class] ? args[@"include_hexdump"] : nil;
 
-    NSString *hex = DHHexFromData([NSData dataWithBytes:buf length:got]);
-    return tool_ok(@{
+    const size_t maxCap = 256 * 1024;
+    size_t allocSize = size > maxCap ? maxCap : size;
+    uint8_t *buf = malloc(allocSize);
+    if (!buf) return tool_err(@"out of memory");
+    int got = analysis_read_memory(addr, size, buf, allocSize);
+    if (got == -2) { free(buf); return tool_err([NSString stringWithFormat:@"memory not readable at 0x%llx", addr]); }
+    if (got < 0)   { free(buf); return tool_err(@"invalid arguments"); }
+
+    NSData *raw = [NSData dataWithBytesNoCopy:buf length:(NSUInteger)got freeWhenDone:NO];
+    BOOL truncated = ((size_t)got < size);
+    BOOL wantHexdump = includeHexdumpN
+        ? [includeHexdumpN boolValue]
+        : (got <= 4096 && [encoding isEqualToString:@"hex"]);
+
+    NSMutableDictionary *out = [@{
         @"address": [NSString stringWithFormat:@"0x%llx", addr],
+        @"requested_size": @(size),
         @"size": @(got),
-        @"hex": hex,
-        @"hexdump": format_hexdump(addr, buf, got),
-    });
+        @"max_size": @(maxCap),
+        @"truncated": @(truncated),
+        @"encoding": encoding,
+    } mutableCopy];
+    if ([encoding isEqualToString:@"base64"]) {
+        out[@"base64"] = [raw base64EncodedStringWithOptions:0] ?: @"";
+    } else {
+        out[@"hex"] = DHHexFromData(raw);
+    }
+    if (wantHexdump) {
+        const int maxDumpBytes = 16384;
+        int dumpLen = got > maxDumpBytes ? maxDumpBytes : got;
+        out[@"hexdump"] = format_hexdump(addr, buf, dumpLen);
+        if (got > maxDumpBytes) {
+            out[@"hexdump_truncated"] = @YES;
+            out[@"hexdump_bytes"] = @(dumpLen);
+        }
+    }
+    free(buf);
+    if (truncated) {
+        out[@"next_address"] = [NSString stringWithFormat:@"0x%llx", addr + (uint64_t)got];
+    }
+    return tool_ok(out);
 }
 
 // search_memory —— 在 [address, address+length) 搜索 pattern(hex) 或 string

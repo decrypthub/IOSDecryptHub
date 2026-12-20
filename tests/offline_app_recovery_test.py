@@ -98,6 +98,6 @@ with tempfile.TemporaryDirectory(prefix="idh-offline-recovery-") as work:
     service = "#include <sys/types.h>\nextern int IDHFixtureKill(pid_t,int);\n" + service.replace("kill(", "IDHFixtureKill(")
     (work / "service.m").write_text(service)
     sources = [work / "fixture.m", work / "service.m"] + [root / p for p in ["daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
-    command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-I"+str(root / "daemon"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(work / "test")]
+    command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-DIDH_ALIVE_GRACE_SECONDS=5", "-I"+str(root / "daemon"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(work / "test")]
     subprocess.run(command, check=True)
     raise SystemExit(subprocess.run([str(work / "test")], timeout=15).returncode)

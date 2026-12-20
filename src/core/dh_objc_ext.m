@@ -1,0 +1,1256 @@
+// dh_objc_ext.m — ObjC 运行时扩展：有界句柄池、ARM64 NSInvocation 编组(含浮点与 block)、
+// 占位类防护、安全 GPBMessage 构建器、以及基于 Darwin malloc_zone_t 的活实例精确 isa 枚举。
+#import "dh_objc_ext.h"
+#import "capabilities/dh_capability_common.h"
+#import "analysis.h"
+#import "dh_event.h"
+#import "log_store.h"
+#include <ctype.h>
+#include <math.h>
+#include <malloc/malloc.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <os/lock.h>
+#include <ptrauth.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+// ============================================================
+// 1. 有界对象句柄池（绑定当前 processGeneration + TTL + LRU 上限）
+// ============================================================
+
+#define DH_OBJC_HANDLE_CAP 64
+#define DH_OBJC_HANDLE_DEFAULT_TTL 300.0
+#define DH_OBJC_HANDLE_MAX_TTL 600.0
+
+@interface DHObjcHandleEntry : NSObject
+@property (nonatomic, copy) NSString *handleId;
+@property (nonatomic, copy) NSString *generation;
+@property (nonatomic, strong) id object;
+@property (nonatomic, copy) NSString *className;
+@property (nonatomic, assign) NSTimeInterval createdAt;
+@property (nonatomic, assign) NSTimeInterval expiresAt;
+@property (nonatomic, assign) NSTimeInterval lastUsedAt;
+@end
+@implementation DHObjcHandleEntry
+@end
+
+static os_unfair_lock gHandleLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, DHObjcHandleEntry *> *gHandlePool = nil;
+static uint64_t gHandleSeq = 0;
+
+static void dh_handle_sweep_locked(NSTimeInterval now, NSString *gen) {
+    if (!gHandlePool.count) return;
+    NSMutableArray<NSString *> *expired = [NSMutableArray array];
+    for (NSString *key in gHandlePool) {
+        DHObjcHandleEntry *e = gHandlePool[key];
+        if (now >= e.expiresAt || ![e.generation isEqualToString:gen]) {
+            [expired addObject:key];
+        }
+    }
+    if (expired.count) [gHandlePool removeObjectsForKeys:expired];
+}
+
+NSDictionary *dh_objc_handle_retain(id obj, double ttlSeconds) {
+    if (!obj) return nil;
+    if (!isfinite(ttlSeconds) || ttlSeconds <= 0) ttlSeconds = DH_OBJC_HANDLE_DEFAULT_TTL;
+    if (ttlSeconds > DH_OBJC_HANDLE_MAX_TTL) ttlSeconds = DH_OBJC_HANDLE_MAX_TTL;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSString *gen = DHProcessGeneration() ?: @"proc";
+    NSString *genTag = gen.length > 8 ? [gen substringToIndex:8] : gen;
+
+    os_unfair_lock_lock(&gHandleLock);
+    if (!gHandlePool) gHandlePool = [NSMutableDictionary dictionaryWithCapacity:DH_OBJC_HANDLE_CAP];
+    dh_handle_sweep_locked(now, gen);
+    if (gHandlePool.count >= DH_OBJC_HANDLE_CAP) {
+        NSString *oldestKey = nil;
+        NSTimeInterval oldestUse = INFINITY;
+        for (NSString *k in gHandlePool) {
+            DHObjcHandleEntry *e = gHandlePool[k];
+            if (e.lastUsedAt < oldestUse) { oldestUse = e.lastUsedAt; oldestKey = k; }
+        }
+        if (oldestKey) [gHandlePool removeObjectForKey:oldestKey];
+    }
+    uint64_t seq = ++gHandleSeq;
+    NSString *hid = [NSString stringWithFormat:@"h_%llu_%@", seq, genTag];
+    DHObjcHandleEntry *entry = [DHObjcHandleEntry new];
+    entry.handleId = hid;
+    entry.generation = gen;
+    entry.object = obj;
+    entry.className = NSStringFromClass(object_getClass(obj)) ?: @"?";
+    entry.createdAt = now;
+    entry.expiresAt = now + ttlSeconds;
+    entry.lastUsedAt = now;
+    gHandlePool[hid] = entry;
+    NSUInteger poolSize = gHandlePool.count;
+    os_unfair_lock_unlock(&gHandleLock);
+
+    return @{
+        @"handle_id": hid,
+        @"handle_expires_in_sec": @((NSInteger)llround(ttlSeconds)),
+        @"handle_pool_size": @(poolSize),
+        @"handle_pool_cap": @(DH_OBJC_HANDLE_CAP),
+        @"class": entry.className,
+        @"address": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)(__bridge void *)obj],
+    };
+}
+
+id dh_objc_handle_resolve(NSString *handleId, NSString **errorOut) {
+    if (![handleId isKindOfClass:NSString.class] || !handleId.length) {
+        if (errorOut) *errorOut = @"empty handle id";
+        return nil;
+    }
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSString *gen = DHProcessGeneration() ?: @"proc";
+    os_unfair_lock_lock(&gHandleLock);
+    dh_handle_sweep_locked(now, gen);
+    DHObjcHandleEntry *entry = gHandlePool[handleId];
+    id obj = nil;
+    if (entry) {
+        entry.lastUsedAt = now;
+        obj = entry.object;
+    }
+    os_unfair_lock_unlock(&gHandleLock);
+    if (!obj && errorOut) {
+        *errorOut = [NSString stringWithFormat:@"handle '%@' not found, expired, or invalidated by process restart", handleId];
+    }
+    return obj;
+}
+
+BOOL dh_objc_handle_release(NSString *handleId) {
+    if (![handleId isKindOfClass:NSString.class] || !handleId.length) return NO;
+    os_unfair_lock_lock(&gHandleLock);
+    BOOL existed = (gHandlePool[handleId] != nil);
+    if (existed) [gHandlePool removeObjectForKey:handleId];
+    os_unfair_lock_unlock(&gHandleLock);
+    return existed;
+}
+
+// ============================================================
+// 2. 占位类检测 + 安全 isa 校验 + 选择子家族判定
+// ============================================================
+
+static int dh_ext_class_cmp(const void *a, const void *b) {
+    uintptr_t ca = (uintptr_t)*(const Class *)a;
+    uintptr_t cb = (uintptr_t)*(const Class *)b;
+    return (ca > cb) - (ca < cb);
+}
+
+static Class dh_ext_class_from_isa(uint64_t isa) {
+    static Class *sortedClasses = NULL;
+    static unsigned int classCount = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned int n = 0;
+        Class *list = objc_copyClassList(&n);
+        if (list && n > 0) {
+            qsort(list, n, sizeof(Class), dh_ext_class_cmp);
+            sortedClasses = list;
+            classCount = n;
+        }
+    });
+    if (!sortedClasses || !isa) return Nil;
+    uint64_t masked48 = (isa & 0x0000FFFFFFFFFFFFULL) & ~0x7ULL;
+    uint64_t masked39 = (isa & 0x0000007FFFFFFFFFULL) & ~0x7ULL;
+    uint64_t masked36 = (isa & 0x0000000FFFFFFFFFULL) & ~0x7ULL;
+    uint64_t masked33 = (isa & 0x00000001FFFFFFFFULL) & ~0x7ULL;
+    uint64_t cands[7] = {
+        (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isa, ptrauth_key_asda),
+        (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isa, ptrauth_key_asia),
+        isa,
+        masked48, masked39, masked36, masked33,
+    };
+    for (int i = 0; i < 7; i++) {
+        Class key = (__bridge Class)(void *)(uintptr_t)cands[i];
+        if (!key) continue;
+        if (bsearch(&key, sortedClasses, classCount, sizeof(Class), dh_ext_class_cmp)) return key;
+    }
+    return Nil;
+}
+
+Class dh_objc_validate_live_object(uint64_t addr, uint64_t *isaOut) {
+    if (isaOut) *isaOut = 0;
+    if (addr < 0x100000000ULL || (addr & 7) != 0) return Nil;
+    uint8_t isaBuf[8] = {0};
+    if (analysis_read_memory(addr, 8, isaBuf, sizeof(isaBuf)) != 8) return Nil;
+    uint64_t isa = 0;
+    memcpy(&isa, isaBuf, sizeof(isa));
+    if (isaOut) *isaOut = isa;
+    if (!isa) return Nil;
+    return dh_ext_class_from_isa(isa);
+}
+
+static BOOL dh_sel_in_family(NSString *selName, const char *family) {
+    if (!selName.length || !family) return NO;
+    const char *s = selName.UTF8String;
+    if (!s) return NO;
+    while (*s == '_') s++;
+    size_t flen = strlen(family);
+    if (strncmp(s, family, flen) != 0) return NO;
+    char next = s[flen];
+    return next == '\0' || !islower((unsigned char)next);
+}
+
+static BOOL dh_sel_is_init_family(NSString *selName) {
+    return dh_sel_in_family(selName, "init");
+}
+
+static BOOL dh_sel_returns_owned(NSString *selName) {
+    return dh_sel_in_family(selName, "alloc") ||
+           dh_sel_in_family(selName, "new") ||
+           dh_sel_in_family(selName, "copy") ||
+           dh_sel_in_family(selName, "mutableCopy") ||
+           dh_sel_in_family(selName, "init");
+}
+
+BOOL dh_objc_is_placeholder(id obj, NSString *selectorName) {
+    if (!obj) return NO;
+    if ([selectorName isEqualToString:@"alloc"] || [selectorName isEqualToString:@"allocWithZone:"]) return YES;
+    Class cls = object_getClass(obj);
+    const char *cname = cls ? class_getName(cls) : NULL;
+    if (!cname) return NO;
+    return strstr(cname, "Placeholder") != NULL || strstr(cname, "placeholder") != NULL;
+}
+
+static const char *dh_skip_type_qualifiers(const char *t) {
+    if (!t) return "";
+    while (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' || *t == 'O' || *t == 'R' || *t == 'V') t++;
+    return t;
+}
+
+// ============================================================
+// 3. 异步回调 block 支持（有界环保留 + 可选回调事件记录）
+// ============================================================
+
+#define DH_BLOCK_RING_CAP 64
+static os_unfair_lock gBlockRingLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *gBlockRing = nil;
+
+static void dh_retain_callback_block(id block) {
+    if (!block) return;
+    os_unfair_lock_lock(&gBlockRingLock);
+    if (!gBlockRing) gBlockRing = [NSMutableArray arrayWithCapacity:DH_BLOCK_RING_CAP];
+    if (gBlockRing.count >= DH_BLOCK_RING_CAP) [gBlockRing removeObjectAtIndex:0];
+    [gBlockRing addObject:block];
+    os_unfair_lock_unlock(&gBlockRingLock);
+}
+
+static NSString *dh_safe_callback_arg_desc(id obj) {
+    if (!obj) return @"nil";
+    if (dh_objc_is_placeholder(obj, nil)) {
+        return [NSString stringWithFormat:@"<%@: 0x%llx>",
+                NSStringFromClass(object_getClass(obj)) ?: @"Placeholder",
+                (unsigned long long)(uintptr_t)(__bridge void *)obj];
+    }
+    @try {
+        if ([obj isKindOfClass:[NSString class]]) {
+            NSString *s = (NSString *)obj;
+            return s.length > 512 ? [[s substringToIndex:512] stringByAppendingString:@"…"] : s;
+        }
+        if ([obj isKindOfClass:[NSData class]]) {
+            NSData *d = (NSData *)obj;
+            NSUInteger take = MIN(d.length, (NSUInteger)512);
+            return [NSString stringWithFormat:@"NSData(%lu) %@%@", (unsigned long)d.length,
+                    DHHexFromData([d subdataWithRange:NSMakeRange(0, take)]),
+                    d.length > take ? @"…" : @""];
+        }
+        if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj stringValue];
+        if ([obj isKindOfClass:[NSError class]]) {
+            NSError *err = (NSError *)obj;
+            return [NSString stringWithFormat:@"NSError(%@:%ld %@)", err.domain ?: @"?", (long)err.code, err.localizedDescription ?: @""];
+        }
+        return [NSString stringWithFormat:@"<%@: 0x%llx>",
+                NSStringFromClass(object_getClass(obj)) ?: @"?",
+                (unsigned long long)(uintptr_t)(__bridge void *)obj];
+    } @catch (__unused NSException *ex) {
+        return @"<callback-arg-exception>";
+    }
+}
+
+static void dh_record_block_callback_raw(NSString *label, int arity, uintptr_t a0, uintptr_t a1, uintptr_t a2) {
+    @autoreleasepool {
+        uintptr_t rawVals[3] = {a0, a1, a2};
+        int count = arity < 0 ? 0 : (arity > 3 ? 3 : arity);
+        NSMutableArray<NSString *> *descs = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        for (int i = 0; i < count; i++) {
+            uint64_t raw = (uint64_t)rawVals[i];
+            Class cls = Nil;
+            if (raw >= 0x100000000ULL && (raw & 7) == 0) {
+                uint8_t isaBuf[8] = {0};
+                if (analysis_read_memory(raw, 8, isaBuf, sizeof(isaBuf)) == 8) {
+                    uint64_t isa = 0;
+                    memcpy(&isa, isaBuf, sizeof(isa));
+                    cls = dh_ext_class_from_isa(isa);
+                }
+            }
+            if (cls) {
+                id obj = (__bridge id)(void *)(uintptr_t)raw;
+                NSString *d = dh_safe_callback_arg_desc(obj);
+                [descs addObject:[NSString stringWithFormat:@"arg%d=%@", i, d]];
+                [items addObject:@{
+                    @"index": @(i),
+                    @"kind": @"object",
+                    @"class": NSStringFromClass(cls) ?: @"?",
+                    @"address": [NSString stringWithFormat:@"0x%llx", raw],
+                    @"description": d ?: @"",
+                }];
+            } else {
+                NSString *d = [NSString stringWithFormat:@"0x%llx (%llu)", raw, raw];
+                [descs addObject:[NSString stringWithFormat:@"arg%d=%@", i, d]];
+                [items addObject:@{
+                    @"index": @(i),
+                    @"kind": raw == 0 ? @"null_or_zero" : @"scalar_or_pointer",
+                    @"value": [NSString stringWithFormat:@"0x%llx", raw],
+                    @"uint_value": @(raw),
+                }];
+            }
+        }
+        DHLogEntry *e = [DHLogEntry new];
+        e.category = DHCategoryOther;
+        e.algorithm = @"objc-callback";
+        e.operation = label ?: @"objc_call.block";
+        e.detail = descs.count ? [descs componentsJoinedByString:@"\n"] : @"(no callback args)";
+        e.eventPayload = @{@"label": label ?: @"objc_call.block", @"argCount": @(count), @"arguments": items};
+        e.timestamp = DHTimestampNow();
+        [[DHLogStore shared] append:e];
+    }
+}
+
+static id dh_make_objc_block(int arity, BOOL record, NSString *label) {
+    // 回调参数使用 uintptr_t 而非 ARC id，避免回调传入 BOOL/NSUInteger/BOOL* 等标量/栈指针时
+    // ARC 自动 objc_retain 引发 SIGSEGV；由 dh_record_block_callback_raw 先做安全 isa 校验再解读。
+    NSString *lbl = [label copy] ?: @"objc_call.block";
+    id blk = nil;
+    if (arity <= 0) {
+        void (^b)(void) = ^{
+            if (record) dh_record_block_callback_raw(lbl, 0, 0, 0, 0);
+        };
+        blk = [b copy];
+    } else if (arity == 1) {
+        void (^b)(uintptr_t) = ^(uintptr_t a0) {
+            if (record) dh_record_block_callback_raw(lbl, 1, a0, 0, 0);
+        };
+        blk = [b copy];
+    } else if (arity == 2) {
+        void (^b)(uintptr_t, uintptr_t) = ^(uintptr_t a0, uintptr_t a1) {
+            if (record) dh_record_block_callback_raw(lbl, 2, a0, a1, 0);
+        };
+        blk = [b copy];
+    } else {
+        void (^b)(uintptr_t, uintptr_t, uintptr_t) = ^(uintptr_t a0, uintptr_t a1, uintptr_t a2) {
+            if (record) dh_record_block_callback_raw(lbl, 3, a0, a1, a2);
+        };
+        blk = [b copy];
+    }
+    dh_retain_callback_block(blk);
+    return blk;
+}
+
+// ============================================================
+// 4. 通用 NSInvocation 参数封送（精确覆盖 ARM64 浮点/整数/对象/句柄/block）
+// ============================================================
+
+typedef union {
+    int8_t   i8;
+    uint8_t  u8;
+    int16_t  i16;
+    uint16_t u16;
+    int32_t  i32;
+    uint32_t u32;
+    int64_t  i64;
+    uint64_t u64;
+    BOOL     b;
+    float    f;
+    double   d;
+    void    *ptr;
+    SEL      sel;
+} DHArgStorage;
+
+static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const char *rawTypeEnc,
+                                  id value, DHArgStorage *slot, int32_t *intOutSlot, BOOL *intOutUsed,
+                                  NSMutableArray *keep, NSString *fallbackLabel, NSString **errOut) {
+    const char *enc = dh_skip_type_qualifiers(rawTypeEnc);
+    char tc = enc[0];
+    memset(slot, 0, sizeof(*slot));
+
+    if ([value isKindOfClass:[NSNull class]] || !value) {
+        if (tc == 'd' || tc == 'f') {
+            [inv setArgument:slot atIndex:(NSInteger)invIndex];
+        } else {
+            void *nilPtr = NULL;
+            slot->ptr = nilPtr;
+            [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+        }
+        return YES;
+    }
+
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)value;
+        if (dict[@"$intptr"]) {
+            *intOutSlot = (int32_t)[dict[@"$intptr"] intValue];
+            *intOutUsed = YES;
+            slot->ptr = (void *)intOutSlot;
+            [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+            return YES;
+        }
+        NSString *argType = [dict[@"type"] isKindOfClass:[NSString class]] ? [dict[@"type"] lowercaseString] : nil;
+        if (argType.length > 0) {
+            id val = dict[@"value"];
+            if ([argType isEqualToString:@"null"] || [argType isEqualToString:@"nil"]) {
+                slot->ptr = NULL;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"double"]) {
+                double dv = [val isKindOfClass:[NSNumber class]] ? [val doubleValue] : ([val isKindOfClass:[NSString class]] ? strtod([val UTF8String], NULL) : 0.0);
+                if (tc == 'f') { slot->f = (float)dv; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                else { slot->d = dv; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
+                return YES;
+            }
+            if ([argType isEqualToString:@"float"]) {
+                float fv = [val isKindOfClass:[NSNumber class]] ? [val floatValue] : ([val isKindOfClass:[NSString class]] ? strtof([val UTF8String], NULL) : 0.0f);
+                if (tc == 'd') { slot->d = (double)fv; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
+                else { slot->f = fv; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                return YES;
+            }
+            if ([argType isEqualToString:@"int"] || [argType isEqualToString:@"i32"] || [argType isEqualToString:@"i64"]) {
+                int64_t n = [val isKindOfClass:[NSNumber class]] ? [val longLongValue] : ([val isKindOfClass:[NSString class]] ? strtoll([val UTF8String], NULL, 0) : 0);
+                if (tc == 'c') { slot->i8 = (int8_t)n; [inv setArgument:&slot->i8 atIndex:(NSInteger)invIndex]; }
+                else if (tc == 's') { slot->i16 = (int16_t)n; [inv setArgument:&slot->i16 atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'i') { slot->i32 = (int32_t)n; [inv setArgument:&slot->i32 atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'B') { slot->b = (n != 0); [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'd') { slot->d = (double)n; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'f') { slot->f = (float)n; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                else { slot->i64 = n; [inv setArgument:&slot->i64 atIndex:(NSInteger)invIndex]; }
+                return YES;
+            }
+            if ([argType isEqualToString:@"uint"] || [argType isEqualToString:@"u32"] || [argType isEqualToString:@"u64"]) {
+                uint64_t n = [val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : ([val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : 0);
+                if (tc == 'C') { slot->u8 = (uint8_t)n; [inv setArgument:&slot->u8 atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'S') { slot->u16 = (uint16_t)n; [inv setArgument:&slot->u16 atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'I') { slot->u32 = (uint32_t)n; [inv setArgument:&slot->u32 atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'd') { slot->d = (double)n; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
+                else if (tc == 'f') { slot->f = (float)n; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                else { slot->u64 = n; [inv setArgument:&slot->u64 atIndex:(NSInteger)invIndex]; }
+                return YES;
+            }
+            if ([argType isEqualToString:@"bool"]) {
+                BOOL b = [val isKindOfClass:[NSNumber class]] ? [val boolValue] : ([val isKindOfClass:[NSString class]] ? ([[val lowercaseString] isEqualToString:@"true"] || [val isEqualToString:@"1"]) : NO);
+                slot->b = b;
+                [inv setArgument:&slot->b atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"pointer"]) {
+                uint64_t p = [val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : ([val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : 0);
+                slot->ptr = (void *)(uintptr_t)p;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"sel"] || [argType isEqualToString:@"selector"]) {
+                NSString *s = [val isKindOfClass:[NSString class]] ? val : @"";
+                slot->sel = NSSelectorFromString(s);
+                [inv setArgument:&slot->sel atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"handle"]) {
+                NSString *hid = [val isKindOfClass:[NSString class]] ? val : nil;
+                NSString *herr = nil;
+                id resolved = dh_objc_handle_resolve(hid, &herr);
+                if (!resolved) { if (errOut) *errOut = herr ?: @"invalid handle"; return NO; }
+                [keep addObject:resolved];
+                slot->ptr = (__bridge void *)resolved;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"object"]) {
+                if ([val isKindOfClass:[NSString class]] && [(NSString *)val hasPrefix:@"h_"]) {
+                    NSString *herr = nil;
+                    id resolved = dh_objc_handle_resolve(val, &herr);
+                    if (!resolved) { if (errOut) *errOut = herr ?: @"invalid handle"; return NO; }
+                    [keep addObject:resolved];
+                    slot->ptr = (__bridge void *)resolved;
+                    [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                    return YES;
+                }
+                uint64_t p = [val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : ([val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : 0);
+                uint8_t argIsaBuf[8] = {0}; uint64_t argIsa = 0;
+                if (p < 0x100000000ULL || analysis_read_memory(p, 8, argIsaBuf, sizeof(argIsaBuf)) != 8) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"object 0x%llx is not readable", p];
+                    return NO;
+                }
+                memcpy(&argIsa, argIsaBuf, sizeof(argIsa));
+                if (!dh_ext_class_from_isa(argIsa)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"object 0x%llx isa=0x%llx is not a valid live ObjC object", p, argIsa];
+                    return NO;
+                }
+                slot->ptr = (void *)(uintptr_t)p;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"data"]) {
+                NSData *d = [dict[@"hex"] isKindOfClass:[NSString class]] ? DHDataFromHex(dict[@"hex"])
+                          : ([dict[@"base64"] isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:dict[@"base64"] options:NSDataBase64DecodingIgnoreUnknownCharacters]
+                          : ([val isKindOfClass:[NSString class]] ? [val dataUsingEncoding:NSUTF8StringEncoding] : nil));
+                if (!d) { if (errOut) *errOut = @"invalid data encoding (provide hex, base64, or value)"; return NO; }
+                [keep addObject:d];
+                slot->ptr = (__bridge void *)d;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"string"]) {
+                NSString *s = [val isKindOfClass:[NSString class]] ? val : ([val description] ?: @"");
+                [keep addObject:s];
+                slot->ptr = (__bridge void *)s;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"block"] || [argType isEqualToString:@"noop_block"]) {
+                int arity = [dict[@"arity"] isKindOfClass:[NSNumber class]] ? [dict[@"arity"] intValue] : 2;
+                if (arity < 0) arity = 0;
+                if (arity > 3) arity = 3;
+                BOOL record = [dict[@"record_callback"] boolValue];
+                NSString *lbl = [dict[@"label"] isKindOfClass:[NSString class]] ? dict[@"label"] : fallbackLabel;
+                id blk = dh_make_objc_block(arity, record, lbl);
+                [keep addObject:blk];
+                slot->ptr = (__bridge void *)blk;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if (errOut) *errOut = [NSString stringWithFormat:@"unsupported arg type '%@'", argType];
+            return NO;
+        }
+    }
+
+    if ([value isKindOfClass:[NSNumber class]]) {
+        NSNumber *num = (NSNumber *)value;
+        switch (tc) {
+            case 'd': slot->d = [num doubleValue]; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; return YES;
+            case 'f': slot->f = [num floatValue]; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; return YES;
+            case 'B': slot->b = [num boolValue]; [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; return YES;
+            case 'c': slot->i8 = [num charValue]; [inv setArgument:&slot->i8 atIndex:(NSInteger)invIndex]; return YES;
+            case 'C': slot->u8 = [num unsignedCharValue]; [inv setArgument:&slot->u8 atIndex:(NSInteger)invIndex]; return YES;
+            case 's': slot->i16 = [num shortValue]; [inv setArgument:&slot->i16 atIndex:(NSInteger)invIndex]; return YES;
+            case 'S': slot->u16 = [num unsignedShortValue]; [inv setArgument:&slot->u16 atIndex:(NSInteger)invIndex]; return YES;
+            case 'i': slot->i32 = [num intValue]; [inv setArgument:&slot->i32 atIndex:(NSInteger)invIndex]; return YES;
+            case 'I': slot->u32 = [num unsignedIntValue]; [inv setArgument:&slot->u32 atIndex:(NSInteger)invIndex]; return YES;
+            case 'l':
+            case 'q': slot->i64 = [num longLongValue]; [inv setArgument:&slot->i64 atIndex:(NSInteger)invIndex]; return YES;
+            case 'L':
+            case 'Q': slot->u64 = [num unsignedLongLongValue]; [inv setArgument:&slot->u64 atIndex:(NSInteger)invIndex]; return YES;
+            case '@':
+                // 目标参数声明为 id / NSNumber* 时直接传 NSNumber 对象
+                [keep addObject:num];
+                slot->ptr = (__bridge void *)num;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            default: break;
+        }
+    }
+
+    if (tc == '@' && ([value isKindOfClass:[NSArray class]] || [value isKindOfClass:[NSDictionary class]])) {
+        [keep addObject:value];
+        slot->ptr = (__bridge void *)value;
+        [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+        return YES;
+    }
+
+    NSString *s = [value isKindOfClass:[NSString class]] ? value : [value description];
+    if (tc == 'd') { slot->d = strtod(s.UTF8String ?: "0", NULL); [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; return YES; }
+    if (tc == 'f') { slot->f = strtof(s.UTF8String ?: "0", NULL); [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; return YES; }
+    if (tc == ':') { slot->sel = NSSelectorFromString(s); [inv setArgument:&slot->sel atIndex:(NSInteger)invIndex]; return YES; }
+    [keep addObject:s];
+    slot->ptr = (__bridge void *)s;
+    [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+    return YES;
+}
+
+// ============================================================
+// 5. objc_call 完整实现
+// ============================================================
+
+NSDictionary *dh_objc_call_execute(NSDictionary *args) {
+    // 允许通过 objc_call 直接释放一个或多个句柄（可选，不强制提供 selector）
+    if (args[@"release_handle"] || args[@"release_handles"]) {
+        NSMutableArray *released = [NSMutableArray array];
+        if ([args[@"release_handle"] isKindOfClass:NSString.class]) {
+            if (dh_objc_handle_release(args[@"release_handle"])) [released addObject:args[@"release_handle"]];
+        }
+        if ([args[@"release_handles"] isKindOfClass:NSArray.class]) {
+            for (id h in args[@"release_handles"]) {
+                if ([h isKindOfClass:NSString.class] && dh_objc_handle_release(h)) [released addObject:h];
+            }
+        }
+        if (![args[@"selector"] isKindOfClass:NSString.class] || ![args[@"selector"] length]) {
+            return tool_ok(@{@"released_handles": released, @"count": @(released.count)});
+        }
+    }
+
+    NSString *className = [args[@"class"] isKindOfClass:NSString.class] ? args[@"class"] : nil;
+    NSString *selName   = [args[@"selector"] isKindOfClass:NSString.class] ? args[@"selector"] : nil;
+    BOOL isClassMethod  = [args[@"class_method"] boolValue];
+    NSArray *argList    = [args[@"args"] isKindOfClass:NSArray.class] ? args[@"args"] : @[];
+    NSString *objStr    = [args[@"object"] isKindOfClass:NSString.class] ? args[@"object"] : nil;
+    NSString *handleStr = [args[@"handle"] isKindOfClass:NSString.class] ? args[@"handle"] : nil;
+    BOOL retainResult   = [args[@"retain"] boolValue];
+    double retainTTL    = [args[@"retain_ttl_sec"] isKindOfClass:NSNumber.class] ? [args[@"retain_ttl_sec"] doubleValue] : DH_OBJC_HANDLE_DEFAULT_TTL;
+
+    if (!selName.length) return tool_err(@"missing 'selector'");
+    if (!className.length && !objStr.length && !handleStr.length) return tool_err(@"provide 'class', 'object', or 'handle'");
+    if (argList.count > 6) return tool_err(@"at most 6 arguments supported (marshalling defines 0..6)");
+
+    SEL sel = NSSelectorFromString(selName);
+    id receiver = nil;
+    Class targetCls = NULL;
+    BOOL receiverFromHandle = NO;
+
+    if (!handleStr.length && [objStr hasPrefix:@"h_"]) {
+        handleStr = objStr;
+        objStr = nil;
+    }
+
+    if (handleStr.length) {
+        NSString *herr = nil;
+        receiver = dh_objc_handle_resolve(handleStr, &herr);
+        if (!receiver) return tool_err(herr ?: @"handle not found or expired");
+        targetCls = object_getClass(receiver);
+        receiverFromHandle = YES;
+    } else if (objStr.length) {
+        uint64_t a = strtoull(objStr.UTF8String, NULL, 0);
+        if (a < 0x100000000ULL) return tool_err(@"object address looks invalid");
+        uint8_t isaBuf[8] = {0};
+        if (analysis_read_memory(a, 8, isaBuf, sizeof(isaBuf)) != 8) {
+            return tool_err([NSString stringWithFormat:@"object address 0x%llx is not readable (expired or freed pointer)", a]);
+        }
+        uint64_t isa = 0;
+        memcpy(&isa, isaBuf, sizeof(isa));
+        targetCls = dh_ext_class_from_isa(isa);
+        if (!targetCls) {
+            return tool_err([NSString stringWithFormat:
+                @"object 0x%llx isa=0x%llx is not a valid live ObjC object (expired/freed pointer or tagged pointer)", a, isa]);
+        }
+        receiver = (__bridge id)(void *)(uintptr_t)a;
+    } else {
+        Class cls = objc_getClass(className.UTF8String);
+        if (!cls) return tool_err([NSString stringWithFormat:@"class not found: %@", className]);
+        targetCls = cls;
+        receiver = (id)cls;
+        if (!isClassMethod) return tool_err(@"instance call needs 'object' or 'handle'; set class_method:true for +method");
+    }
+
+    // GPBMessage 子类禁止直接 alloc/init/new，引导使用 +message 或 objc_build_gpb
+    Class gpbBase = objc_getClass("GPBMessage");
+    if (gpbBase && targetCls && [targetCls isSubclassOfClass:gpbBase]) {
+        if ([selName isEqualToString:@"alloc"] ||
+            [selName isEqualToString:@"allocWithZone:"] ||
+            [selName isEqualToString:@"new"] ||
+            [selName isEqualToString:@"init"]) {
+            return tool_err([NSString stringWithFormat:
+                @"refusing unsafe '%@' on GPBMessage subclass '%s' (protobuf message alloc/init without descriptor crashes host app); use +message (with retain:true) or objc_build_gpb",
+                selName, class_getName(targetCls)]);
+        }
+    }
+
+    Class lookupCls = isClassMethod ? object_getClass((id)receiver) : object_getClass(receiver);
+    Method m = class_getInstanceMethod(lookupCls, sel);
+    if (!m) return tool_err([NSString stringWithFormat:@"selector not found: %@", selName]);
+    const char *typeEnc = method_getTypeEncoding(m);
+    if (!typeEnc || !typeEnc[0]) return tool_err(@"missing method type encoding");
+
+    NSMethodSignature *sig = nil;
+    @try {
+        sig = [NSMethodSignature signatureWithObjCTypes:typeEnc];
+    } @catch (NSException *ex) {
+        return tool_err([NSString stringWithFormat:@"unsupported ObjC method signature '%s': %@", typeEnc, ex.reason]);
+    }
+    if (!sig) return tool_err(@"failed to construct NSMethodSignature");
+    if (sig.numberOfArguments < 2 + argList.count) {
+        return tool_err([NSString stringWithFormat:@"too many arguments: selector '%@' expects %lu, got %lu",
+                         selName, (unsigned long)(sig.numberOfArguments - 2), (unsigned long)argList.count]);
+    }
+
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setTarget:receiver];
+    [inv setSelector:sel];
+
+    NSMutableArray *keep = [NSMutableArray array];
+    DHArgStorage argSlots[8];
+    int32_t intSlots[8] = {0};
+    BOOL intSlotUsed[8] = {NO};
+    NSString *cbLabel = [NSString stringWithFormat:@"%@.%@", className ?: @(class_getName(targetCls)), selName];
+
+    for (NSUInteger i = 0; i < argList.count; i++) {
+        const char *aenc = [sig getArgumentTypeAtIndex:(NSInteger)(i + 2)];
+        NSString *aerr = nil;
+        if (!dh_set_invocation_arg(inv, i + 2, aenc, argList[i], &argSlots[i],
+                                   &intSlots[i], &intSlotUsed[i], keep, cbLabel, &aerr)) {
+            return tool_err([NSString stringWithFormat:@"arg[%lu]: %@", (unsigned long)i, aerr ?: @"invalid argument"]);
+        }
+    }
+
+    const char *retEnc = dh_skip_type_qualifiers([sig methodReturnType]);
+    char rc = retEnc[0];
+
+    NSMutableDictionary *out = [@{
+        @"class": className ?: @(class_getName(targetCls)),
+        @"selector": selName,
+        @"class_method": isClassMethod ? @YES : @NO,
+        @"arg_count": @(argList.count),
+        @"return_type": @(retEnc),
+    } mutableCopy];
+
+    BOOL isInit = !isClassMethod && dh_sel_is_init_family(selName);
+    BOOL returnsOwned = dh_sel_returns_owned(selName);
+    // init 家族方法会消耗一次 self 引用计数；如果 receiver 来自句柄池，先 CFRetain 一次保持池内引用平衡。
+    if (isInit && receiverFromHandle && receiver) {
+        CFRetain((__bridge CFTypeRef)receiver);
+    }
+
+    @try {
+        [inv invoke];
+    } @catch (NSException *ex) {
+        return tool_err([NSString stringWithFormat:@"target raised %@: %@", ex.name, ex.reason]);
+    }
+
+    if (rc == 'v') {
+        out[@"returned_nil"] = @YES;
+        out[@"result"] = @"(void)";
+    } else if (rc == 'd') {
+        double rv = 0.0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'f') {
+        float rv = 0.0f; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'B') {
+        BOOL rv = NO; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'c') {
+        int8_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'C') {
+        uint8_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 's') {
+        int16_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'S') {
+        uint16_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'i') {
+        int32_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'I') {
+        uint32_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'l' || rc == 'q') {
+        int64_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == 'L' || rc == 'Q') {
+        uint64_t rv = 0; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @NO; out[@"result"] = @(rv);
+    } else if (rc == '@' || rc == '#') {
+        void *rawPtr = NULL;
+        [inv getReturnValue:&rawPtr];
+        id result = nil;
+        if (rawPtr) {
+            result = returnsOwned ? (__bridge_transfer id)rawPtr : (__bridge id)rawPtr;
+        }
+        out[@"returned_nil"] = result ? @NO : @YES;
+        if (result) {
+            BOOL isPlaceholder = dh_objc_is_placeholder(result, selName);
+            NSString *retClass = NSStringFromClass(object_getClass(result)) ?: @"?";
+            NSString *retAddr = [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)(__bridge void *)result];
+            out[@"return_class"] = retClass;
+            out[@"return_address"] = retAddr;
+            out[@"placeholder"] = @(isPlaceholder);
+
+            if (retainResult) {
+                NSDictionary *hinfo = dh_objc_handle_retain(result, retainTTL);
+                if (hinfo) {
+                    out[@"retained"] = @YES;
+                    out[@"handle_id"] = hinfo[@"handle_id"];
+                    out[@"handle_expires_in_sec"] = hinfo[@"handle_expires_in_sec"];
+                }
+            } else {
+                out[@"retained"] = @NO;
+            }
+
+            if (isPlaceholder) {
+                // 绝不对未初始化占位类调用 -description / -length / -objCType（Foundation 必崩）
+                out[@"result"] = [NSString stringWithFormat:@"<%@: %@>", retClass, retAddr];
+                out[@"note"] = @"uninitialized placeholder object; pass retain:true and invoke an init... selector using handle_id";
+            } else {
+                NSString *desc = nil;
+                @try {
+                    if ([result isKindOfClass:[NSString class]]) {
+                        desc = result;
+                    } else if ([result isKindOfClass:[NSData class]]) {
+                        NSData *d = (NSData *)result;
+                        NSUInteger take = MIN(d.length, (NSUInteger)65536);
+                        desc = [NSString stringWithFormat:@"NSData(%lu) %@", (unsigned long)d.length,
+                                DHHexFromData([d subdataWithRange:NSMakeRange(0, MIN(take, (NSUInteger)2048))])];
+                        out[@"data_length"] = @(d.length);
+                        out[@"captured_length"] = @(take);
+                        out[@"truncated"] = @(take < d.length);
+                        out[@"data_hex"] = DHHexFromData([d subdataWithRange:NSMakeRange(0, take)]);
+                        out[@"bytes_address"] = d.length ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)d.bytes] : @"0x0";
+                    } else if ([result isKindOfClass:[NSNumber class]]) {
+                        desc = [(NSNumber *)result stringValue];
+                        out[@"number_value"] = result;
+                    } else {
+                        desc = [result description];
+                    }
+                } @catch (NSException *ex) {
+                    desc = [NSString stringWithFormat:@"<%@: %@ (description threw %@)>", retClass, retAddr, ex.name];
+                }
+                if (desc.length > 4096) desc = [[desc substringToIndex:4096] stringByAppendingString:@"…"];
+                out[@"result"] = desc ?: @"";
+            }
+        }
+    } else if (rc == '^' || rc == '*') {
+        void *rv = NULL; [inv getReturnValue:&rv];
+        out[@"returned_nil"] = @(rv == NULL);
+        out[@"result"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)rv];
+    } else {
+        return tool_err([NSString stringWithFormat:@"unsupported return type '%s' (supported: object, void, scalar, float, double, pointer)", retEnc]);
+    }
+
+    NSMutableDictionary *outs = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < argList.count; i++) {
+        if (intSlotUsed[i]) outs[[NSString stringWithFormat:@"arg%lu_int", (unsigned long)i]] = @(intSlots[i]);
+    }
+    if (outs.count) out[@"out_params"] = outs;
+    return tool_ok(out);
+}
+
+// ============================================================
+// 6. 安全 GPBMessage 构建器（create → set → serialize / retain）
+// ============================================================
+
+static id dh_build_gpb_recursive(NSString *className, NSDictionary *fields, int depth,
+                                 NSMutableArray<NSString *> *appliedFields, NSString **errOut) {
+    if (depth > 8) { if (errOut) *errOut = @"nested GPBMessage depth exceeds limit (8)"; return nil; }
+    Class cls = objc_getClass(className.UTF8String);
+    if (!cls) { if (errOut) *errOut = [NSString stringWithFormat:@"GPB class not found: %@", className]; return nil; }
+    SEL msgSel = NSSelectorFromString(@"message");
+    if (![cls respondsToSelector:msgSel]) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"class '%@' does not respond to +message (not a GPBMessage subclass)", className];
+        return nil;
+    }
+    id msg = nil;
+    @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        msg = [cls performSelector:msgSel];
+#pragma clang diagnostic pop
+    } @catch (NSException *ex) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"+[%@ message] raised %@: %@", className, ex.name, ex.reason];
+        return nil;
+    }
+    if (!msg) { if (errOut) *errOut = [NSString stringWithFormat:@"+[%@ message] returned nil", className]; return nil; }
+
+    NSMutableArray *keep = [NSMutableArray array];
+    for (NSString *rawKey in fields) {
+        if (![rawKey isKindOfClass:NSString.class] || !rawKey.length) continue;
+        id rawVal = fields[rawKey];
+        NSString *setterName = [rawKey hasSuffix:@":"] ? rawKey
+            : [NSString stringWithFormat:@"set%@%@:",
+               [[rawKey substringToIndex:1] uppercaseString],
+               rawKey.length > 1 ? [rawKey substringFromIndex:1] : @""];
+        SEL setterSel = NSSelectorFromString(setterName);
+        Method m = class_getInstanceMethod(object_getClass(msg), setterSel);
+        if (!m) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"field '%@': setter '%@' not found on %@", rawKey, setterName, className];
+            return nil;
+        }
+        const char *enc = method_getTypeEncoding(m);
+        NSMethodSignature *sig = enc ? [NSMethodSignature signatureWithObjCTypes:enc] : nil;
+        if (!sig || sig.numberOfArguments < 3) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"field '%@': invalid setter signature on %@", rawKey, className];
+            return nil;
+        }
+
+        id preparedVal = rawVal;
+        if ([rawVal isKindOfClass:[NSDictionary class]] && [rawVal[@"class"] isKindOfClass:[NSString class]] && !rawVal[@"type"]) {
+            NSDictionary *subFields = [rawVal[@"fields"] isKindOfClass:[NSDictionary class]] ? rawVal[@"fields"] : @{};
+            NSMutableArray *subApplied = [NSMutableArray array];
+            NSString *subErr = nil;
+            id nested = dh_build_gpb_recursive(rawVal[@"class"], subFields, depth + 1, subApplied, &subErr);
+            if (!nested) {
+                if (errOut) *errOut = [NSString stringWithFormat:@"field '%@': %@", rawKey, subErr ?: @"nested build failed"];
+                return nil;
+            }
+            [keep addObject:nested];
+            preparedVal = nested;
+        }
+
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        [inv setTarget:msg];
+        [inv setSelector:setterSel];
+        DHArgStorage slot;
+        int32_t intOut = 0; BOOL intUsed = NO;
+        NSString *aerr = nil;
+        const char *argEnc = [sig getArgumentTypeAtIndex:2];
+        if ([preparedVal isKindOfClass:[NSObject class]] &&
+            ![preparedVal isKindOfClass:[NSString class]] &&
+            ![preparedVal isKindOfClass:[NSNumber class]] &&
+            ![preparedVal isKindOfClass:[NSArray class]] &&
+            ![preparedVal isKindOfClass:[NSDictionary class]] &&
+            ![preparedVal isKindOfClass:[NSNull class]]) {
+            // 嵌套构建出的 GPBMessage 实例直接以对象传入
+            slot.ptr = (__bridge void *)preparedVal;
+            [inv setArgument:&slot.ptr atIndex:2];
+        } else if (!dh_set_invocation_arg(inv, 2, argEnc, preparedVal, &slot, &intOut, &intUsed, keep, setterName, &aerr)) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"field '%@' (%@): %@", rawKey, setterName, aerr ?: @"invalid value"];
+            return nil;
+        }
+        @try {
+            [inv invoke];
+        } @catch (NSException *ex) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"field '%@' (%@) raised %@: %@", rawKey, setterName, ex.name, ex.reason];
+            return nil;
+        }
+        [appliedFields addObject:rawKey];
+    }
+    return msg;
+}
+
+NSDictionary *dh_objc_build_gpb_execute(NSDictionary *args) {
+    NSString *className = [args[@"class"] isKindOfClass:NSString.class] ? args[@"class"] : nil;
+    if (!className.length) return tool_err(@"missing 'class' (GPBMessage subclass name)");
+    NSDictionary *fields = [args[@"fields"] isKindOfClass:NSDictionary.class] ? args[@"fields"] : @{};
+    BOOL doSerialize = args[@"serialize"] ? [args[@"serialize"] boolValue] : YES;
+    BOOL retainMsg   = [args[@"retain"] boolValue];
+    double retainTTL = [args[@"retain_ttl_sec"] isKindOfClass:NSNumber.class] ? [args[@"retain_ttl_sec"] doubleValue] : DH_OBJC_HANDLE_DEFAULT_TTL;
+
+    NSMutableArray<NSString *> *applied = [NSMutableArray array];
+    NSString *err = nil;
+    id msg = dh_build_gpb_recursive(className, fields, 0, applied, &err);
+    if (!msg) return tool_err(err ?: @"GPB build failed");
+
+    NSMutableDictionary *out = [@{
+        @"class": NSStringFromClass(object_getClass(msg)) ?: className,
+        @"object_address": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)(__bridge void *)msg],
+        @"applied_fields": applied,
+        @"retained": @(retainMsg),
+    } mutableCopy];
+
+    if (retainMsg) {
+        NSDictionary *hinfo = dh_objc_handle_retain(msg, retainTTL);
+        if (hinfo) {
+            out[@"handle_id"] = hinfo[@"handle_id"];
+            out[@"handle_expires_in_sec"] = hinfo[@"handle_expires_in_sec"];
+        }
+    }
+
+    if (doSerialize) {
+        SEL dataSel = NSSelectorFromString(@"data");
+        if (![msg respondsToSelector:dataSel]) {
+            out[@"serialize_error"] = @"message does not respond to -data";
+        } else {
+            NSData *serialized = nil;
+            @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                id d = [msg performSelector:dataSel];
+#pragma clang diagnostic pop
+                if ([d isKindOfClass:[NSData class]]) serialized = (NSData *)d;
+            } @catch (NSException *ex) {
+                return tool_err([NSString stringWithFormat:@"-[%@ data] raised %@: %@", className, ex.name, ex.reason]);
+            }
+            if (serialized) {
+                NSUInteger take = MIN(serialized.length, (NSUInteger)65536);
+                NSData *slice = [serialized subdataWithRange:NSMakeRange(0, take)];
+                out[@"serialized_length"] = @(serialized.length);
+                out[@"captured_length"] = @(take);
+                out[@"truncated"] = @(take < serialized.length);
+                out[@"serialized_hex"] = DHHexFromData(slice);
+                out[@"serialized_base64"] = [slice base64EncodedStringWithOptions:0];
+            } else {
+                out[@"serialized_length"] = @0;
+                out[@"serialized_hex"] = @"";
+                out[@"serialized_base64"] = @"";
+            }
+        }
+    }
+    return tool_ok(out);
+}
+
+// ============================================================
+// 7. 活实例精确 isa 枚举（Darwin malloc_zone_t，无堆盲扫、回调零分配、mmap 隔离上下文防自匹配）
+// ============================================================
+
+#define DH_FIND_INST_MAX_LIMIT 500
+#define DH_FIND_INST_MAGIC 0x444846494E44494EULL
+
+typedef struct {
+    uintptr_t cls;
+    size_t    instanceSize;
+} DHFindTarget;
+
+typedef struct {
+    uint64_t      magic;           // 放在偏移 0，确保 ctx 永不可能像 ObjC isa
+    DHFindTarget *targets;         // mmap 分配并按 cls 升序排序（完全在 malloc zone 之外）
+    unsigned      targetCount;
+    size_t        minInstanceSize;
+    uintptr_t     singleClass;     // targetCount == 1 时快路径
+    size_t        singleSize;
+
+    uint64_t      foundAddrs[DH_FIND_INST_MAX_LIMIT];
+    uintptr_t     foundClasses[DH_FIND_INST_MAX_LIMIT];
+    size_t        foundSizes[DH_FIND_INST_MAX_LIMIT];
+    unsigned      foundCount;
+    unsigned      limit;
+
+    uint64_t      blocksScanned;
+    uint64_t      deadlineNs;
+    int           timeBudgetReached;
+    int           limitReached;
+} DHFindInstancesCtx;
+
+static int dh_find_target_cmp(const void *a, const void *b) {
+    uintptr_t ca = ((const DHFindTarget *)a)->cls;
+    uintptr_t cb = ((const DHFindTarget *)b)->cls;
+    return (ca > cb) - (ca < cb);
+}
+
+static inline const DHFindTarget *dh_find_target_lookup(const DHFindInstancesCtx *ctx, uintptr_t key) {
+    if (!key) return NULL;
+    if (ctx->targetCount == 1) {
+        return (key == ctx->singleClass) ? &ctx->targets[0] : NULL;
+    }
+    unsigned lo = 0, hi = ctx->targetCount;
+    while (lo < hi) {
+        unsigned mid = lo + ((hi - lo) >> 1);
+        uintptr_t cur = ctx->targets[mid].cls;
+        if (cur == key) return &ctx->targets[mid];
+        if (cur < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+static inline const DHFindTarget *dh_match_isa_raw(const DHFindInstancesCtx *ctx, uint64_t isaRaw, vm_size_t blockSize) {
+    if (!isaRaw) return NULL;
+    BOOL isNonPointer = (isaRaw & 1ULL) != 0;
+    const DHFindTarget *hit = NULL;
+    if (isNonPointer) {
+        // iOS arm64 / arm64e non-pointer isa：shiftcls 位于低 36 位（或旧版 33 位 / arm64e 47 位）
+        uint64_t c36 = isaRaw & 0x0000000FFFFFFFF8ULL;
+        hit = dh_find_target_lookup(ctx, (uintptr_t)c36);
+        if (!hit) {
+            uint64_t c33 = isaRaw & 0x00000001FFFFFFF8ULL;
+            if (c33 != c36) hit = dh_find_target_lookup(ctx, (uintptr_t)c33);
+        }
+        if (!hit) {
+            uint64_t c47 = isaRaw & 0x00007FFFFFFFFFF8ULL;
+            if (c47 != c36) hit = dh_find_target_lookup(ctx, (uintptr_t)c47);
+        }
+    } else {
+        // 原始指针 isa（或 PAC 签名原始 isa）
+        hit = dh_find_target_lookup(ctx, (uintptr_t)isaRaw);
+        if (!hit) {
+            uint64_t stripped = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isaRaw, ptrauth_key_asda);
+            if (stripped != isaRaw) hit = dh_find_target_lookup(ctx, (uintptr_t)stripped);
+        }
+        if (!hit) {
+            uint64_t c39 = isaRaw & 0x0000007FFFFFFFF8ULL;
+            if (c39 != isaRaw) hit = dh_find_target_lookup(ctx, (uintptr_t)c39);
+        }
+        if (!hit) {
+            uint64_t c36 = isaRaw & 0x0000000FFFFFFFF8ULL;
+            if (c36 != isaRaw) hit = dh_find_target_lookup(ctx, (uintptr_t)c36);
+        }
+        // 原始指针首字极易与 Class[] 表/普通结构体撞车：过滤超大非对象数组
+        if (hit && blockSize > 65536 && blockSize > hit->instanceSize * 16) {
+            return NULL;
+        }
+    }
+    if (!hit || blockSize < hit->instanceSize) return NULL;
+    return hit;
+}
+
+static kern_return_t dh_zone_mem_reader(task_t task, vm_address_t remote_address, vm_size_t size, void **local_memory) {
+    (void)task; (void)size;
+    *local_memory = (void *)remote_address;
+    return KERN_SUCCESS;
+}
+
+static void dh_instance_recorder(task_t task, void *context, unsigned type_mask,
+                                 vm_range_t *ranges, unsigned count) {
+    (void)task; (void)type_mask;
+    DHFindInstancesCtx *ctx = (DHFindInstancesCtx *)context;
+    if (!ctx || ctx->limitReached || ctx->timeBudgetReached) return;
+    for (unsigned i = 0; i < count; i++) {
+        ctx->blocksScanned++;
+        if ((ctx->blocksScanned & 1023ULL) == 0 && DHMonotonicNS() >= ctx->deadlineNs) {
+            ctx->timeBudgetReached = 1;
+            return;
+        }
+        vm_address_t addr = ranges[i].address;
+        vm_size_t sz = ranges[i].size;
+        if (addr < 0x100000000ULL || (addr & 7) != 0 || sz < ctx->minInstanceSize) continue;
+        if (addr == (vm_address_t)ctx || addr == (vm_address_t)ctx->targets) continue;
+
+        uint64_t isaRaw = 0;
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), addr, sizeof(isaRaw), (vm_address_t)&isaRaw, &got) != KERN_SUCCESS ||
+            got != sizeof(isaRaw) || !isaRaw) {
+            continue;
+        }
+
+        const DHFindTarget *hit = dh_match_isa_raw(ctx, isaRaw, sz);
+        if (hit) {
+            if (ctx->foundCount < ctx->limit) {
+                ctx->foundAddrs[ctx->foundCount] = (uint64_t)addr;
+                ctx->foundClasses[ctx->foundCount] = hit->cls;
+                ctx->foundSizes[ctx->foundCount] = (size_t)sz;
+                ctx->foundCount++;
+            }
+            if (ctx->foundCount >= ctx->limit) {
+                ctx->limitReached = 1;
+                return;
+            }
+        }
+    }
+}
+
+NSDictionary *dh_objc_find_instances_execute(NSDictionary *args) {
+    NSString *className = [args[@"class"] isKindOfClass:NSString.class] ? args[@"class"] : nil;
+    if (!className.length) return tool_err(@"missing 'class'");
+    Class targetCls = objc_getClass(className.UTF8String);
+    if (!targetCls) return tool_err([NSString stringWithFormat:@"class not found: %@", className]);
+
+    int limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] intValue] : 50;
+    if (limit <= 0) limit = 50;
+    if (limit > DH_FIND_INST_MAX_LIMIT) limit = DH_FIND_INST_MAX_LIMIT;
+    BOOL includeSubclasses = [args[@"include_subclasses"] boolValue];
+    int budgetMs = [args[@"time_budget_ms"] isKindOfClass:NSNumber.class] ? [args[@"time_budget_ms"] intValue] : 5000;
+    if (budgetMs < 200) budgetMs = 200;
+    if (budgetMs > 8000) budgetMs = 8000;
+
+    // 关键：使用匿名 mmap 分配上下文和目标类表，彻底隔离在所有 malloc_zone 之外，杜绝自匹配！
+    size_t ctxBytes = (sizeof(DHFindInstancesCtx) + 4095) & ~(size_t)4095;
+    DHFindInstancesCtx *ctx = mmap(NULL, ctxBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ctx == MAP_FAILED) return tool_err(@"out of memory (mmap ctx)");
+    memset(ctx, 0, sizeof(DHFindInstancesCtx));
+    ctx->magic = DH_FIND_INST_MAGIC;
+    ctx->limit = (unsigned)limit;
+
+    size_t baseSize = class_getInstanceSize(targetCls);
+    if (baseSize < sizeof(void *)) baseSize = sizeof(void *);
+    ctx->minInstanceSize = baseSize;
+
+    size_t targetsMapBytes = 0;
+    unsigned maxTargets = 1;
+    Class *all = NULL;
+    unsigned int allCount = 0;
+    if (includeSubclasses) {
+        all = objc_copyClassList(&allCount);
+        if (all && allCount > 0) maxTargets = allCount + 1;
+    }
+    targetsMapBytes = (maxTargets * sizeof(DHFindTarget) + 4095) & ~(size_t)4095;
+    DHFindTarget *targets = mmap(NULL, targetsMapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (targets == MAP_FAILED) {
+        if (all) free(all);
+        munmap(ctx, ctxBytes);
+        return tool_err(@"out of memory (mmap targets)");
+    }
+    ctx->targets = targets;
+    targets[0].cls = (uintptr_t)(__bridge void *)targetCls;
+    targets[0].instanceSize = baseSize;
+    ctx->targetCount = 1;
+
+    if (includeSubclasses && all) {
+        for (unsigned int i = 0; i < allCount && ctx->targetCount < maxTargets; i++) {
+            Class c = all[i];
+            if (c == targetCls) continue;
+            Class sup = class_getSuperclass(c);
+            int hops = 0;
+            while (sup && hops++ < 32) {
+                if (sup == targetCls) {
+                    size_t isz = class_getInstanceSize(c);
+                    if (isz < sizeof(void *)) isz = sizeof(void *);
+                    targets[ctx->targetCount].cls = (uintptr_t)(__bridge void *)c;
+                    targets[ctx->targetCount].instanceSize = isz;
+                    if (isz < ctx->minInstanceSize) ctx->minInstanceSize = isz;
+                    ctx->targetCount++;
+                    break;
+                }
+                sup = class_getSuperclass(sup);
+            }
+        }
+        // 释放前清零，防止残留 Class 指针落在复用的 malloc 块首字
+        memset(all, 0, (size_t)allCount * sizeof(Class));
+        free(all);
+        all = NULL;
+    }
+
+    if (ctx->targetCount > 1) {
+        qsort(targets, ctx->targetCount, sizeof(DHFindTarget), dh_find_target_cmp);
+    }
+    ctx->singleClass = targets[0].cls;
+    ctx->singleSize = targets[0].instanceSize;
+
+    uint64_t startNs = DHMonotonicNS();
+    ctx->deadlineNs = startNs + (uint64_t)budgetMs * 1000000ULL;
+
+    vm_address_t *zones = NULL;
+    unsigned int zoneCount = 0;
+    unsigned int zonesScanned = 0;
+    kern_return_t kr = malloc_get_all_zones(mach_task_self(), NULL, &zones, &zoneCount);
+    if (kr == KERN_SUCCESS && zones) {
+        for (unsigned int zi = 0; zi < zoneCount; zi++) {
+            if (ctx->limitReached || ctx->timeBudgetReached) break;
+            malloc_zone_t *zone = (malloc_zone_t *)zones[zi];
+            if (!zone || !zone->introspect || !zone->introspect->enumerator) continue;
+            zonesScanned++;
+            zone->introspect->enumerator(mach_task_self(), ctx, MALLOC_PTR_IN_USE_RANGE_TYPE,
+                                         (vm_address_t)zone, dh_zone_mem_reader, dh_instance_recorder);
+        }
+    }
+    uint64_t elapsedMs = (DHMonotonicNS() - startNs) / 1000000ULL;
+
+    // 枚举结束后复核每个命中地址仍可读且 isa 仍匹配目标类，过滤扫描期间瞬态释放的悬空块。
+    NSMutableArray<NSString *> *addresses = [NSMutableArray arrayWithCapacity:ctx->foundCount];
+    NSMutableArray<NSDictionary *> *instances = [NSMutableArray arrayWithCapacity:ctx->foundCount];
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet setWithCapacity:ctx->foundCount];
+    for (unsigned i = 0; i < ctx->foundCount; i++) {
+        uint64_t a = ctx->foundAddrs[i];
+        NSNumber *key = @(a);
+        if ([seen containsObject:key]) continue;
+        uint64_t liveIsa = 0;
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof(liveIsa), (vm_address_t)&liveIsa, &got) != KERN_SUCCESS ||
+            got != sizeof(liveIsa) || !liveIsa) {
+            continue;
+        }
+        const DHFindTarget *verified = dh_match_isa_raw(ctx, liveIsa, ctx->foundSizes[i]);
+        if (!verified) continue;
+        [seen addObject:key];
+        NSString *addrHex = [NSString stringWithFormat:@"0x%llx", a];
+        Class matchedCls = (__bridge Class)(void *)verified->cls;
+        NSString *matchedName = matchedCls ? @(class_getName(matchedCls)) : className;
+        [addresses addObject:addrHex];
+        [instances addObject:@{@"address": addrHex, @"class": matchedName}];
+    }
+
+    NSDictionary *res = @{
+        @"class": className,
+        @"include_subclasses": @(includeSubclasses),
+        @"matched_classes": @(ctx->targetCount),
+        @"count": @(addresses.count),
+        @"limit": @(limit),
+        @"truncated": @(ctx->limitReached || ctx->timeBudgetReached),
+        @"time_budget_reached": @(ctx->timeBudgetReached != 0),
+        @"zones_scanned": @(zonesScanned),
+        @"blocks_scanned": @(ctx->blocksScanned),
+        @"elapsed_ms": @(elapsedMs),
+        @"addresses": addresses,
+        @"instances": instances,
+    };
+    munmap(targets, targetsMapBytes);
+    munmap(ctx, ctxBytes);
+    return tool_ok(res);
+}

@@ -62,7 +62,36 @@ static BOOL event_passes_context(DHLogEntry *event, NSDictionary *args) {
     return YES;
 }
 
-// query_events —— 过滤检索捕获事件 (最新在前), 返回摘要
+static NSDictionary *project_event_dict(NSDictionary *src, NSArray *fields, NSNumber *detailMaxN) {
+    if (!fields.count && !detailMaxN) return src;
+    NSDictionary *base = src;
+    if (detailMaxN) {
+        NSInteger maxD = detailMaxN.integerValue;
+        if (maxD < 0) maxD = 0;
+        if (maxD > 65536) maxD = 65536;
+        NSString *detail = [src[@"detail"] isKindOfClass:NSString.class] ? src[@"detail"] : nil;
+        if (detail && detail.length > (NSUInteger)maxD) {
+            NSMutableDictionary *m = [src mutableCopy];
+            m[@"detail"] = maxD == 0 ? @"" : [[detail substringToIndex:(NSUInteger)maxD] stringByAppendingString:@"…"];
+            m[@"detailTruncated"] = @YES;
+            base = m;
+        }
+    }
+    if (!fields.count) return base;
+    NSMutableDictionary *proj = [NSMutableDictionary dictionaryWithCapacity:fields.count];
+    for (id key in fields) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        id val = base[key];
+        if (val) {
+            proj[key] = val;
+        } else if ([key isEqualToString:@"algo"] && base[@"algorithm"]) {
+            proj[@"algorithm"] = base[@"algorithm"];
+        }
+    }
+    return proj;
+}
+
+// query_events —— 过滤检索捕获事件 (最新在前), 返回摘要 (支持 fields 投影与 detail_max_bytes 截断)
 static NSDictionary *tool_query_events(NSDictionary *args) {
     NSInteger cat = category_from_string(args[@"category"]);
     NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? args[@"query"] : @"";
@@ -81,7 +110,7 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
     NSInteger limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] integerValue] : 100;
     if (limit <= 0 || limit > 1000) limit = 100;
 
-    // 增量过滤参数 (Batch 1)
+    // 增量过滤参数 (Batch 1) + 投影/截断参数
     NSString *outHexEq   = [args[@"output_hex"] isKindOfClass:NSString.class] ? args[@"output_hex"] : nil;
     NSString *outHexPre  = [args[@"output_hex_prefix"] isKindOfClass:NSString.class] ? args[@"output_hex_prefix"] : nil;
     NSNumber *outLen     = [args[@"output_len"] isKindOfClass:NSNumber.class] ? args[@"output_len"] : nil;
@@ -89,6 +118,8 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
     uint64_t sinceMs     = [args[@"since_ts_ms"] isKindOfClass:NSNumber.class] ? [args[@"since_ts_ms"] unsignedLongLongValue] : 0;
     uint64_t untilMs     = [args[@"until_ts_ms"] isKindOfClass:NSNumber.class] ? [args[@"until_ts_ms"] unsignedLongLongValue] : 0;
     NSString *stackHas   = [args[@"stack_contains"] isKindOfClass:NSString.class] ? args[@"stack_contains"] : nil;
+    NSArray *fields      = [args[@"fields"] isKindOfClass:NSArray.class] ? args[@"fields"] : nil;
+    NSNumber *detailMaxN = [args[@"detail_max_bytes"] isKindOfClass:NSNumber.class] ? args[@"detail_max_bytes"] : nil;
 
     NSArray *src = [[DHLogStore shared] snapshotMatching:q category:cat minInputSize:minSize maxInputSize:maxSize];
     NSMutableArray *out = [NSMutableArray array];
@@ -106,7 +137,7 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
         if ((NSInteger)out.count < limit) {
             if (!newestReturned) newestReturned = e.seq;
             oldestReturned = e.seq;
-            [out addObject:dh_log_entry_summary(e)];
+            [out addObject:project_event_dict(dh_log_entry_summary(e), fields, detailMaxN)];
         }
     }
     NSMutableDictionary *res = [@{
@@ -235,6 +266,16 @@ static NSDictionary *tool_correlate_request(NSDictionary *args) {
 
     uint64_t windowMs = [args[@"window_ms"] isKindOfClass:NSNumber.class] ? [args[@"window_ms"] unsignedLongLongValue] : 300;
     BOOL sameThread = [args[@"same_thread_only"] isKindOfClass:NSNumber.class] ? [args[@"same_thread_only"] boolValue] : NO;
+    NSInteger eventLimit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] integerValue] : 100;
+    if (eventLimit < 0) eventLimit = 0;
+    if (eventLimit > 1000) eventLimit = 1000;
+    BOOL onlyMatched = [args[@"only_matched"] isKindOfClass:NSNumber.class] && [args[@"only_matched"] boolValue];
+    BOOL dedupe = [args[@"dedupe"] isKindOfClass:NSNumber.class] && [args[@"dedupe"] boolValue];
+    NSString *groupBy = [args[@"group_by"] isKindOfClass:NSString.class] ? args[@"group_by"] : @"none";
+    if (![@[@"none", @"algorithm", @"category"] containsObject:groupBy]) {
+        return tool_err(@"group_by must be one of: none, algorithm, category");
+    }
+    NSArray *fields = [args[@"fields"] isKindOfClass:NSArray.class] ? args[@"fields"] : nil;
 
     // include 分类集合 (默认全部)
     NSMutableSet *allow = [NSMutableSet set];
@@ -264,10 +305,11 @@ static NSDictionary *tool_correlate_request(NSDictionary *args) {
     // 不再把 X-Validator 写死 —— 它只是「优先展示」的兼容默认。
     NSString *matchHeader = [args[@"match_header"] isKindOfClass:NSString.class] ? args[@"match_header"] : nil;
 
-    // 聚合时间窗事件, 同时建 输出hex -> 首个事件 索引
+    // 聚合时间窗事件, 同时建 输出hex -> 首个事件 索引, 并保留 >=8B 输出用于子串反查
     NSArray *all = [[DHLogStore shared] snapshotMatching:@"" category:-1 minInputSize:0 maxInputSize:0];
     NSMutableArray *events = [NSMutableArray array];
     NSMutableDictionary *outIndex = [NSMutableDictionary dictionary];   // hex -> @{seq,category,algorithm}
+    NSMutableArray *candidates = [NSMutableArray array];                // @{seq,category,algorithm,hex,b64,b64url}
     for (DHLogEntry *e in all) {
         if (e.seq == anchor.seq || e.timestampMs == 0) continue;
         if (!allowAll && ![allow containsObject:@(e.category)]) continue;
@@ -275,19 +317,40 @@ static NSDictionary *tool_correlate_request(NSDictionary *args) {
         long long delta = (long long)e.timestampMs - (long long)anchor.timestampMs;
         if (llabs(delta) > (long long)windowMs) continue;
         NSString *oh = e.output.length ? [DHHexFromData(e.output) lowercaseString] : @"";
+        NSString *catName = @(dh_log_category_name(e.category));
         [events addObject:@{
-            @"seq": @(e.seq), @"category": @(dh_log_category_name(e.category)),
+            @"seq": @(e.seq), @"category": catName,
             @"deltaMs": @(delta), @"algorithm": e.algorithm ?: @"",
             @"outLen": @(e.output.length),
             @"outputHexPreview": oh.length > 16 ? [oh substringToIndex:16] : oh,
         }];
         if (oh.length && !outIndex[oh])
-            outIndex[oh] = @{@"seq": @(e.seq), @"category": @(dh_log_category_name(e.category)), @"algorithm": e.algorithm ?: @""};
+            outIndex[oh] = @{@"seq": @(e.seq), @"category": catName, @"algorithm": e.algorithm ?: @""};
+        if (e.category != DHCategoryNetwork && e.output.length >= 8 && e.output.length <= 4096) {
+            NSString *b64 = [e.output base64EncodedStringWithOptions:0] ?: @"";
+            NSString *b64Trim = [b64 stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"="]];
+            NSString *b64Url = [[b64Trim stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
+                                stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+            [candidates addObject:@{
+                @"seq": @(e.seq), @"category": catName, @"algorithm": e.algorithm ?: @"",
+                @"hex": oh, @"b64": b64, @"b64Trim": b64Trim, @"b64Url": b64Url,
+            }];
+        }
     }
     [events sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"deltaMs"] compare:b[@"deltaMs"]]; }];
 
-    // 反查: 每个候选头 base64 解码 -> hex, 在事件输出里找命中(泛化到任意 base64 头, 不止 X-Validator)
+    // 请求体文本副本 (最多 64KB), 用于反查表单/JSON 里的签名字段 (如 sign=<hex> 或 JSON 嵌入 base64)
+    NSString *bodyText = @"";
+    if (!matchHeader && anchor.input.length > 0) {
+        NSUInteger bodyLen = MIN(anchor.input.length, (NSUInteger)65536);
+        NSString *utf8 = [[NSString alloc] initWithBytes:anchor.input.bytes length:bodyLen encoding:NSUTF8StringEncoding];
+        if (!utf8) utf8 = [[NSString alloc] initWithBytes:anchor.input.bytes length:bodyLen encoding:NSISOLatin1StringEncoding];
+        if (utf8) bodyText = utf8;
+    }
+
+    // 反查 1: 整值 base64 请求头 -> hex 精确匹配 (兼容 X-Validator 等整值 base64 头)
     NSMutableArray *matches = [NSMutableArray array];
+    NSMutableSet *seenMatches = [NSMutableSet set];
     NSString *validatorHex = @"";   // 兼容: anchor 仍单独给 X-Validator 的解码 hex
     for (NSString *h in headers) {
         if (matchHeader && [h caseInsensitiveCompare:matchHeader] != NSOrderedSame) continue;
@@ -296,12 +359,69 @@ static NSDictionary *tool_correlate_request(NSDictionary *args) {
         NSString *hex = [DHHexFromData(dec) lowercaseString];
         if ([h caseInsensitiveCompare:@"X-Validator"] == NSOrderedSame) validatorHex = hex;
         NSDictionary *hit = outIndex[hex];
-        if (hit) [matches addObject:@{@"header": h, @"decodedHex": hex, @"matchedSeq": hit[@"seq"],
-                                      @"matchedCategory": hit[@"category"], @"matchedAlgorithm": hit[@"algorithm"]}];
+        if (hit) {
+            NSString *loc = [NSString stringWithFormat:@"header:%@", h];
+            NSString *dedup = [NSString stringWithFormat:@"%@|%@", loc, hit[@"seq"]];
+            [seenMatches addObject:dedup];
+            [matches addObject:@{
+                @"header": h, @"location": loc, @"encoding": @"header-base64",
+                @"decodedHex": hex, @"matchedSeq": hit[@"seq"],
+                @"matchedCategory": hit[@"category"], @"matchedAlgorithm": hit[@"algorithm"],
+            }];
+        }
+    }
+
+    // 反查 2: hex / base64 / base64url 子串扫描 (覆盖 JSON 头内嵌签名如 jdgs.b4/b5/b6、URL 参数、POST body 如 sign=)
+    NSMutableArray *targets = [NSMutableArray array];
+    for (NSString *h in headers) {
+        if (matchHeader && [h caseInsensitiveCompare:matchHeader] != NSOrderedSame) continue;
+        NSString *val = [headers[h] isKindOfClass:NSString.class] ? headers[h] : @"";
+        if (val.length >= 12) [targets addObject:@{@"header": h, @"location": [NSString stringWithFormat:@"header:%@", h], @"text": val}];
+    }
+    if (!matchHeader && url.length >= 12)
+        [targets addObject:@{@"header": @"<url>", @"location": @"url", @"text": url}];
+    if (!matchHeader && bodyText.length >= 12)
+        [targets addObject:@{@"header": @"<body>", @"location": @"body", @"text": bodyText}];
+
+    for (NSDictionary *t in targets) {
+        NSString *text = t[@"text"];
+        NSString *loc = t[@"location"];
+        NSString *hdr = t[@"header"];
+        for (NSDictionary *c in candidates) {
+            NSString *dedup = [NSString stringWithFormat:@"%@|%@", loc, c[@"seq"]];
+            if ([seenMatches containsObject:dedup]) continue;
+            NSString *encoding = nil;
+            NSString *hex = c[@"hex"];
+            NSString *b64 = c[@"b64"];
+            NSString *b64Trim = c[@"b64Trim"];
+            NSString *b64Url = c[@"b64Url"];
+            if (hex.length >= 16 && [text rangeOfString:hex options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                encoding = @"hex";
+            } else if (b64.length >= 12 && [text rangeOfString:b64 options:0].location != NSNotFound) {
+                encoding = @"base64";
+            } else if (b64Trim.length >= 12 && [text rangeOfString:b64Trim options:0].location != NSNotFound) {
+                encoding = @"base64-unpadded";
+            } else if (b64Url.length >= 12 && ![b64Url isEqualToString:b64Trim] &&
+                       [text rangeOfString:b64Url options:0].location != NSNotFound) {
+                encoding = @"base64url";
+            }
+            if (encoding) {
+                [seenMatches addObject:dedup];
+                [matches addObject:@{
+                    @"header": hdr, @"location": loc, @"encoding": encoding,
+                    @"decodedHex": hex, @"matchedSeq": c[@"seq"],
+                    @"matchedCategory": c[@"category"], @"matchedAlgorithm": c[@"algorithm"],
+                }];
+            }
+        }
     }
     // match 块: 兼容旧字段(X-Validator 命中优先, 否则第一个命中) + 全部命中数组 matches
     NSDictionary *primary = nil;
-    for (NSDictionary *m in matches) if ([m[@"header"] caseInsensitiveCompare:@"X-Validator"] == NSOrderedSame) { primary = m; break; }
+    NSMutableSet *matchedSeqs = [NSMutableSet set];
+    for (NSDictionary *m in matches) {
+        if (m[@"matchedSeq"]) [matchedSeqs addObject:m[@"matchedSeq"]];
+        if (!primary && [m[@"header"] caseInsensitiveCompare:@"X-Validator"] == NSOrderedSame) primary = m;
+    }
     if (!primary) primary = matches.firstObject;
     NSMutableDictionary *matchDict = [@{@"validatorOutputFound": (primary != nil) ? @YES : @NO, @"matches": matches} mutableCopy];
     if (primary) {
@@ -311,30 +431,138 @@ static NSDictionary *tool_correlate_request(NSDictionary *args) {
         matchDict[@"matchedAlgorithm"] = primary[@"matchedAlgorithm"];
     }
 
-    return tool_ok(@{
+    // 始终生成按 (category, algorithm) 的紧凑分布摘要 (Top 20)，避免大时间窗无聚合直接刷屏
+    NSMutableDictionary *summaryMap = [NSMutableDictionary dictionary];
+    NSMutableDictionary *groupMap = ![groupBy isEqualToString:@"none"] ? [NSMutableDictionary dictionary] : nil;
+    for (NSDictionary *ev in events) {
+        NSString *cat = ev[@"category"] ?: @"";
+        NSString *alg = ev[@"algorithm"] ?: @"";
+        NSString *sKey = [NSString stringWithFormat:@"%@|%@", cat, alg];
+        NSMutableDictionary *sRow = summaryMap[sKey];
+        if (!sRow) {
+            sRow = [@{@"category": cat, @"algorithm": alg, @"count": @0} mutableCopy];
+            summaryMap[sKey] = sRow;
+        }
+        sRow[@"count"] = @([sRow[@"count"] integerValue] + 1);
+        if (groupMap) {
+            NSString *gKey = [groupBy isEqualToString:@"category"] ? cat : (alg.length ? alg : cat);
+            NSMutableDictionary *gRow = groupMap[gKey];
+            long long dm = [ev[@"deltaMs"] longLongValue];
+            if (!gRow) {
+                gRow = [@{@"key": gKey, @"count": @0, @"minDeltaMs": @(dm), @"maxDeltaMs": @(dm),
+                          @"sampleSeqs": [NSMutableArray array]} mutableCopy];
+                groupMap[gKey] = gRow;
+            }
+            gRow[@"count"] = @([gRow[@"count"] integerValue] + 1);
+            if (dm < [gRow[@"minDeltaMs"] longLongValue]) gRow[@"minDeltaMs"] = @(dm);
+            if (dm > [gRow[@"maxDeltaMs"] longLongValue]) gRow[@"maxDeltaMs"] = @(dm);
+            NSMutableArray *samples = gRow[@"sampleSeqs"];
+            if (samples.count < 5) [samples addObject:ev[@"seq"]];
+        }
+    }
+    NSArray *sortedSummary = [[summaryMap allValues] sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"count"] compare:a[@"count"]];
+    }];
+    if (sortedSummary.count > 20) sortedSummary = [sortedSummary subarrayWithRange:NSMakeRange(0, 20)];
+
+    NSUInteger totalEvents = events.count;
+    NSArray *filtered = events;
+    if (onlyMatched) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSDictionary *ev in filtered) if ([matchedSeqs containsObject:ev[@"seq"]]) [kept addObject:ev];
+        filtered = kept;
+    }
+    if (dedupe) {
+        NSMutableDictionary *seenMap = [NSMutableDictionary dictionary];
+        NSMutableArray *deduped = [NSMutableArray array];
+        for (NSDictionary *ev in filtered) {
+            NSString *dk = [NSString stringWithFormat:@"%@|%@|%@|%@",
+                            ev[@"category"] ?: @"", ev[@"algorithm"] ?: @"",
+                            ev[@"outLen"] ?: @0, ev[@"outputHexPreview"] ?: @""];
+            NSMutableDictionary *existing = seenMap[dk];
+            if (!existing) {
+                NSMutableDictionary *copy = [ev mutableCopy];
+                copy[@"repeatCount"] = @1;
+                seenMap[dk] = copy;
+                [deduped addObject:copy];
+            } else {
+                existing[@"repeatCount"] = @([existing[@"repeatCount"] integerValue] + 1);
+                if (llabs([ev[@"deltaMs"] longLongValue]) < llabs([existing[@"deltaMs"] longLongValue])) {
+                    existing[@"seq"] = ev[@"seq"];
+                    existing[@"deltaMs"] = ev[@"deltaMs"];
+                }
+            }
+        }
+        filtered = deduped;
+    }
+    BOOL truncated = filtered.count > (NSUInteger)eventLimit;
+    NSUInteger takeCount = MIN(filtered.count, (NSUInteger)eventLimit);
+    NSMutableArray *outEvents = [NSMutableArray arrayWithCapacity:takeCount];
+    for (NSUInteger i = 0; i < takeCount; i++) {
+        [outEvents addObject:project_event_dict(filtered[i], fields, nil)];
+    }
+
+    NSMutableDictionary *res = [@{
         @"anchor": @{
             @"seq": @(anchor.seq), @"timestampMs": @(anchor.timestampMs), @"threadId": @(anchor.threadId),
             @"method": method, @"url": url, @"headers": headers, @"validatorDecodedHex": validatorHex,
         },
-        @"events": events,
+        @"total_events": @(totalEvents),
+        @"returned_events": @(outEvents.count),
+        @"truncated": @(truncated),
+        @"summary": sortedSummary,
+        @"events": outEvents,
         @"match": matchDict,
-    });
+    } mutableCopy];
+    if (groupMap) {
+        res[@"groups"] = [[groupMap allValues] sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [b[@"count"] compare:a[@"count"]];
+        }];
+    }
+    return tool_ok(res);
 }
 
 // 把格式化调用栈字符串解析成结构化帧, 让 AI 直接拿 address 续接 disassemble_function/symbolicate,
-// 不必自己正则抠地址。每行形如 "[ 0] 0  libSystem.B.dylib  0x... symbol + 44"。
+// 不必自己正则抠地址。同时兼容 DHStackText ("[04] 0x... sub_...+0xac Image + 0x351a32c")
+// 和旧 NSThread.callStackSymbols ("0  libSystem.B.dylib  0x... symbol + 44") 两种格式。
 static NSArray *parse_callstack_frames(NSString *cs) {
     if (![cs isKindOfClass:NSString.class] || cs.length == 0) return @[];
-    static NSRegularExpression *re = nil;
+    static NSRegularExpression *reNative = nil;
+    static NSRegularExpression *reLegacy = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        re = [NSRegularExpression regularExpressionWithPattern:
-              @"\\d+\\s+(\\S+)\\s+(0x[0-9a-fA-F]+)\\s+(.+?)\\s+\\+\\s+(\\d+)" options:0 error:nil];
+        // [04] 0x10645632c sub_106456280+0xac SevenFresh + 0x351a32c
+        // or without symbol: [04] 0x10645632c  SevenFresh + 0x351a32c
+        reNative = [NSRegularExpression regularExpressionWithPattern:
+                    @"^\\[\\s*(\\d+)\\]\\s+(0x[0-9a-fA-F]+)\\s+(?:(.*?)\\+(0x[0-9a-fA-F]+|\\d+)\\s+)?(\\S+)\\s+\\+\\s+(0x[0-9a-fA-F]+|\\d+)"
+                    options:0 error:nil];
+        reLegacy = [NSRegularExpression regularExpressionWithPattern:
+                    @"\\d+\\s+(\\S+)\\s+(0x[0-9a-fA-F]+)\\s+(.+?)\\s+\\+\\s+(\\d+)" options:0 error:nil];
     });
     NSMutableArray *frames = [NSMutableArray array];
     int idx = 0;
     for (NSString *line in [cs componentsSeparatedByString:@"\n"]) {
-        NSTextCheckingResult *m = [re firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+        NSTextCheckingResult *m = [reNative firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+        if (m) {
+            NSString *addr = [line substringWithRange:[m rangeAtIndex:2]];
+            NSRange symR = [m rangeAtIndex:3];
+            NSRange offR = [m rangeAtIndex:4];
+            NSString *sym = (symR.location != NSNotFound) ? [line substringWithRange:symR] : @"";
+            NSString *offStr = (offR.location != NSNotFound) ? [line substringWithRange:offR] : @"0";
+            NSString *img = [line substringWithRange:[m rangeAtIndex:5]];
+            NSString *rva = [line substringWithRange:[m rangeAtIndex:6]];
+            unsigned long long offVal = strtoull(offStr.UTF8String, NULL, 0);
+            [frames addObject:@{
+                @"index":   @(idx++),
+                @"image":   img,
+                @"address": addr,
+                @"symbol":  sym,
+                @"offset":  @(offVal),
+                @"rva":     rva,
+            }];
+            continue;
+        }
+        m = [reLegacy firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
         if (!m) continue;
         [frames addObject:@{
             @"index":   @(idx++),

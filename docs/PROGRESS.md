@@ -1,3 +1,10 @@
+# 2026-12-20 二进制分析/内存读取/事件查询体验与准确性收口（P1-6/7、P2-8/9/11/12、P3-14）
+
+- **P1-6（`disassemble_function` 导入桩与非代码段防护）**：`dh_macho_sections.h` 新增全段/节定位与 stub/code 判别；`analysis.m` 新增 `analysis_disassemble_stub` 并在启发式回退中同时识别 `ret`/`retaa`/`retab` 与开头 8 条内的 `br`/`braa` 桩跳转；`dh_capability_analysis.m` 对 `__stubs`/`__auth_stubs`/`__objc_stubs` 仅返回单桩指令（通常 3 条）并附带解析到的 `stub_target`/`symbol`，对数据段直接拒绝并提示改用 `read_memory`。
+- **P1-7（`symbolicate` 数据段去伪符号）**：`analysis_address_info` 覆盖所有已映射 Mach-O 段，输出 `kind`（`code`/`stub`/`data`/`unknown`）、`segment`、`section`；数据段仅接受精确 `offset==0` 符号，不再返回大偏移 `dladdr_nearest` 伪符号。
+- **P2-8 / P2-9 / P2-11 / P2-12**：`list_loaded_images` 增补 `scope`/`path` 过滤及 `has_more`/`next_offset`；`read_memory` 单次上限提至 256KB 并支持 `encoding="base64"` 与可选 `include_hexdump`；`read_file` 增补 `offset` 与 `base64`/`hex` 分片；`correlate_request` 增补 `summary`、`limit`（默认 100）、`only_matched`、`dedupe`、`group_by`、`fields`；`query_events` 增补 `fields` 投影与 `detail_max_bytes` 截断；`read_app_events`/`get_stats` schema 补齐分类映射与 `byCategory` 口径说明。
+- **验证状态**：本机 Windows 已通过 `tests/capability_domains_test.py`（43/43）与 `tests/analysis_and_events_fixes_20261220_test.py`（13/13）源码与边界检查；Mac 原生编译/夹具（`capability_validation_test.py`、`make deb`）及真机复测待在 Mac/设备侧执行，不以主机源码检查冒充原生编译或真机验收。
+
 # 2026-12-19 describe_args 不再在命中线程枚举全类表
 
 - `hook_method` 的 `describe_args` / `capture_return` 在命中线程调用 `dh_describe_arg`，后者经 `dh_is_runtime_class` → `objc_copyClassList` 校验 isa。`objc_copyClassList` 会 realize 所有类，在 Swift 应用中可能触发单例元数据初始化，在任意后台线程崩溃或死锁（Instagram 459.1 已复现，见 issue [#23](https://github.com/decrypthub/IOSDecryptHub/issues/23)）。

@@ -5,6 +5,8 @@
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
 #include <dlfcn.h>
+#include <time.h>
+#define ANALYSIS_SCAN_TIME_BUDGET_NS (7000ULL * 1000000ULL)
 #include <string.h>
 #include <libgen.h>
 #include <mach-o/dyld.h>
@@ -20,7 +22,8 @@
 #include <os/proc.h>
 #include <TargetConditionals.h>
 
-#define ANALYSIS_MAX_READ   (64 * 1024)          // 单次读内存上限
+#define ANALYSIS_MAX_READ      (64 * 1024)       // 单次反汇编读取上限
+#define ANALYSIS_MAX_MEM_READ  (256 * 1024)      // read_memory 单次读内存上限
 #define ANALYSIS_MAX_SEARCH (256 * 1024 * 1024)  // search_memory 范围上限
 #define ANALYSIS_MAX_XREF_SCAN (48ULL * 1024 * 1024)
 // xref 默认窗口: 之前默认就是上限 48MB, 在 2~3GB 内存设备上单次 calloc 48MB 很容易把宿主顶到
@@ -271,6 +274,20 @@ int analysis_disassemble_at(uint64_t address, size_t size, const char *arch,
     return n;
 }
 
+static int is_ret_mnemonic(const char *m) {
+    if (!m) return 0;
+    return strcmp(m, "ret") == 0 || strcmp(m, "retaa") == 0 ||
+           strcmp(m, "retab") == 0 || strcmp(m, "retaaz") == 0 ||
+           strcmp(m, "retabz") == 0;
+}
+
+static int is_indirect_branch_mnemonic(const char *m) {
+    if (!m) return 0;
+    return strcmp(m, "br") == 0 || strcmp(m, "braa") == 0 ||
+           strcmp(m, "braaz") == 0 || strcmp(m, "brab") == 0 ||
+           strcmp(m, "brabz") == 0;
+}
+
 int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *arch,
                               AnalysisInsn *out, int max_count) {
     if (!out || max_count <= 0) return -1;
@@ -304,13 +321,54 @@ int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *ar
            cs_disasm_iter(handle, &p, &remaining, &cur, insn)) {
         copy_disassembled_insn(handle, cs_a, insn, &out[count]);
         count++;
-        // 函数边界启发式: 遇到 ret 收尾 (arm64 函数以 ret 结束)。
-        if (strcmp(insn->mnemonic, "ret") == 0) break;
+        // 函数边界启发式: 遇到 ret/retaa/retab 收尾; 开头 8 条内遇到 br/braa 视为桩/跳板立即停。
+        if (is_ret_mnemonic(insn->mnemonic)) break;
+        if (count <= 8 && is_indirect_branch_mnemonic(insn->mnemonic)) break;
     }
 
     cs_free(insn, 1);
     cs_close(&handle);
     free(buf);
+    return count;
+}
+
+int analysis_disassemble_stub(uint64_t address, size_t max_bytes, const char *arch,
+                              AnalysisInsn *out, int max_count) {
+    if (!out || max_count <= 0) return -1;
+    if (max_bytes == 0 || max_bytes > 64) max_bytes = 64;
+    if (max_count > 16) max_count = 16;
+
+    uint8_t buf[64];
+    vm_size_t outsize = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(),
+                                         (vm_address_t)address, (vm_size_t)max_bytes,
+                                         (vm_address_t)buf, &outsize);
+    if (kr != KERN_SUCCESS || outsize == 0) return -2;
+
+    cs_arch cs_a; cs_mode cs_m;
+    arch_to_cs(arch, &cs_a, &cs_m);
+    csh handle = 0;
+    if (cs_open(cs_a, cs_m, &handle) != CS_ERR_OK) return -1;
+    if (cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK) {
+        cs_close(&handle);
+        return -1;
+    }
+    cs_insn *insn = cs_malloc(handle);
+    if (!insn) { cs_close(&handle); return -1; }
+
+    int count = 0;
+    const uint8_t *p = buf;
+    size_t remaining = (size_t)outsize;
+    uint64_t cur = address;
+    while (count < max_count && remaining > 0 &&
+           cs_disasm_iter(handle, &p, &remaining, &cur, insn)) {
+        copy_disassembled_insn(handle, cs_a, insn, &out[count]);
+        count++;
+        if (is_indirect_branch_mnemonic(insn->mnemonic) || is_ret_mnemonic(insn->mnemonic)) break;
+    }
+
+    cs_free(insn, 1);
+    cs_close(&handle);
     return count;
 }
 
@@ -365,7 +423,7 @@ int analysis_symbolicate(uint64_t addr, char *out_sym, size_t sym_len,
 int analysis_read_memory(uint64_t addr, size_t size, uint8_t *out_buf, size_t buf_cap) {
     if (!out_buf || size == 0 || buf_cap == 0) return -1;
     if (size > buf_cap) size = buf_cap;
-    if (size > ANALYSIS_MAX_READ) size = ANALYSIS_MAX_READ;
+    if (size > ANALYSIS_MAX_MEM_READ) size = ANALYSIS_MAX_MEM_READ;
     vm_size_t outsize = 0;
     kern_return_t kr = vm_read_overwrite(mach_task_self(),
                                          (vm_address_t)addr, (vm_size_t)size,
@@ -535,7 +593,8 @@ static void loaded_image_metadata(const struct mach_header_64 *mh, intptr_t slid
     }
 }
 
-int analysis_list_loaded_images(const char *query, int include_system,
+int analysis_list_loaded_images(const char *query, const char *path_query,
+                                const char *scope_filter, int include_system,
                                 int offset, int limit,
                                 AnalysisLoadedImage *out, int max_out,
                                 int *out_total) {
@@ -546,6 +605,8 @@ int analysis_list_loaded_images(const char *query, int include_system,
 
     NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
     NSString *q = query && query[0] ? [@(query) lowercaseString] : nil;
+    NSString *pq = path_query && path_query[0] ? [@(path_query) lowercaseString] : nil;
+    BOOL hasScopeFilter = scope_filter && scope_filter[0] && strcmp(scope_filter, "all") != 0;
     uint32_t count = _dyld_image_count();
     int total = 0, added = 0;
     for (uint32_t i = 0; i < count; i++) {
@@ -555,12 +616,19 @@ int analysis_list_loaded_images(const char *query, int include_system,
         if (!mh || mh->magic != MH_MAGIC_64 || !cpath) continue;
         NSString *path = loaded_image_real_path(mh, cpath);
         NSString *name = path.lastPathComponent ?: path;
-        BOOL app = (bundlePath.length && [path hasPrefix:bundlePath]) ||
-                   [path hasPrefix:@"@executable_path/"] || [path hasPrefix:@"@rpath/"];
+        BOOL isIdh = [name isEqualToString:@"decrypt_helper.dylib"];
+        BOOL app = !isIdh && ((bundlePath.length && [path hasPrefix:bundlePath]) ||
+                   [path hasPrefix:@"@executable_path/"] || [path hasPrefix:@"@rpath/"]);
         BOOL system = [path hasPrefix:@"/System/"] || [path hasPrefix:@"/usr/lib/"];
-        if (!include_system && system) continue;
+        const char *scope = app ? "app" : (system ? "system" : "external");
+        if (hasScopeFilter) {
+            if (strcmp(scope, scope_filter) != 0) continue;
+        } else if (!include_system && system) {
+            continue;
+        }
         if (q && [path.lowercaseString rangeOfString:q].location == NSNotFound &&
             [name.lowercaseString rangeOfString:q].location == NSNotFound) continue;
+        if (pq && [path.lowercaseString rangeOfString:pq].location == NSNotFound) continue;
         if (total++ < offset) continue;
         if (added >= limit || added >= max_out) continue;
 
@@ -571,7 +639,7 @@ int analysis_list_loaded_images(const char *query, int include_system,
         o->load_address = (uint64_t)(uintptr_t)mh;
         o->slide = (int64_t)_dyld_get_image_vmaddr_slide(i);
         o->filetype = mh->filetype;
-        strncpy(o->scope, app ? "app" : (system ? "system" : "external"), sizeof(o->scope) - 1);
+        strncpy(o->scope, scope, sizeof(o->scope) - 1);
         strncpy(o->name, name.UTF8String ?: "?", sizeof(o->name) - 1);
         strncpy(o->path, path.UTF8String ?: "?", sizeof(o->path) - 1);
         loaded_image_uuid(mh, o->uuid);
@@ -635,19 +703,31 @@ static int xref_sect_range(const struct mach_header_64 *mh, intptr_t slide,
     return 1;
 }
 
-// 以真实 dyld header + 可执行段范围定位地址所属镜像。不能只信 dladdr 的最近符号，
-// stripped 大镜像里它可能指向数 MB 之外的导出符号。
+// 以真实 dyld header + 全段映射范围定位地址所属镜像与具体段/节（含 __TEXT/__DATA/__DATA_CONST）。
+// 不能只信 dladdr 的最近符号，stripped 大镜像里它可能指向数 MB 之外的导出符号。
 static const struct mach_header_64 *image_containing_address(uint64_t addr,
                                                               intptr_t *slide_out,
                                                               char *name_out, size_t name_len,
-                                                              uint64_t *text_lo, uint64_t *text_hi) {
+                                                              uint64_t *text_lo, uint64_t *text_hi,
+                                                              char *seg_out, size_t seg_len,
+                                                              char *sect_out, size_t sect_len,
+                                                              uint64_t *sect_start_out,
+                                                              uint64_t *sect_end_out,
+                                                              vm_prot_t *seg_prot_out,
+                                                              uint32_t *sect_flags_out,
+                                                              uint32_t *stub_size_out) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const struct mach_header_64 *mh =
             (const struct mach_header_64 *)_dyld_get_image_header(i);
         if (!mh || mh->magic != MH_MAGIC_64) continue;
         intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        if (!dh_macho_contains_exec(mh, slide, addr)) continue;
+        if (!dh_macho_find_address_section(mh, slide, addr,
+                                           seg_out, seg_len, sect_out, sect_len,
+                                           sect_start_out, sect_end_out,
+                                           seg_prot_out, sect_flags_out, stub_size_out)) {
+            continue;
+        }
 
         if (slide_out) *slide_out = slide;
         if (name_out && name_len) {
@@ -910,26 +990,146 @@ static int resolve_func(FuncStartsCache *c, uint64_t addr,
     return resolve_func_bounds(c, addr, start_rt, NULL, start_vm, off);
 }
 
+static int resolve_stub_target_symbol(uint64_t stub_addr, uint64_t *target_out,
+                                      char *sym_out, size_t sym_len) {
+    if (target_out) *target_out = 0;
+    if (sym_out && sym_len) sym_out[0] = '\0';
+    csh h = 0;
+    if (cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &h) != CS_ERR_OK) return 0;
+    if (cs_option(h, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK) { cs_close(&h); return 0; }
+    cs_insn *insn = cs_malloc(h);
+    if (!insn) { cs_close(&h); return 0; }
+    uint64_t slot = 0, raw = 0;
+    int ok = 0;
+    if (decode_stub_slot(h, insn, stub_addr, &slot) && read_ptr(slot, &raw) && raw != 0) {
+        uint64_t stripped = strip_pac(raw);
+        uint64_t roff = 0;
+        if (sym_out && sym_len && name_at(raw, sym_out, sym_len, &roff)) {
+            if (target_out) *target_out = raw;
+            ok = 1;
+        } else if (sym_out && sym_len && name_at(stripped, sym_out, sym_len, &roff)) {
+            if (target_out) *target_out = stripped;
+            ok = 1;
+        } else {
+            if (target_out) *target_out = stripped;
+            ok = 1;
+        }
+    }
+    cs_free(insn, 1);
+    cs_close(&h);
+    return ok;
+}
+
 int analysis_address_info(uint64_t addr, AnalysisAddressInfo *out) {
     if (!addr || !out) return -1;
     memset(out, 0, sizeof(*out));
     strncpy(out->confidence, "none", sizeof(out->confidence) - 1);
+    strncpy(out->address_kind, "unknown", sizeof(out->address_kind) - 1);
 
     uint64_t normalized = addr;
     intptr_t slide = 0;
     uint64_t text_lo = 0, text_hi = 0;
+    vm_prot_t seg_prot = 0;
+    uint32_t sect_flags = 0, stub_sz = 0;
     const struct mach_header_64 *mh = image_containing_address(
-        normalized, &slide, out->image, sizeof(out->image), &text_lo, &text_hi);
+        normalized, &slide, out->image, sizeof(out->image), &text_lo, &text_hi,
+        out->segment, sizeof(out->segment), out->section, sizeof(out->section),
+        &out->section_start, &out->section_end, &seg_prot, &sect_flags, &stub_sz);
     uint64_t stripped = strip_pac(addr);
     if (!mh && stripped != addr) {
         normalized = stripped;
-        mh = image_containing_address(normalized, &slide, out->image, sizeof(out->image),
-                                      &text_lo, &text_hi);
+        mh = image_containing_address(
+            normalized, &slide, out->image, sizeof(out->image), &text_lo, &text_hi,
+            out->segment, sizeof(out->segment), out->section, sizeof(out->section),
+            &out->section_start, &out->section_end, &seg_prot, &sect_flags, &stub_sz);
     }
     out->normalized_address = normalized;
 
     if (mh) {
         out->address_mapped = 1;
+        int is_stub = dh_macho_is_stub_section(out->section, sect_flags);
+        int is_code = !is_stub && (in_range(normalized, text_lo, text_hi) ||
+                                   dh_macho_is_code_section(out->section, sect_flags));
+
+        if (is_stub) {
+            out->is_stub = 1;
+            out->is_code = 1;
+            strncpy(out->address_kind, "stub", sizeof(out->address_kind) - 1);
+            uint32_t entry_sz = stub_sz;
+            if (entry_sz == 0) {
+                if (strcmp(out->section, "__stubs") == 0) entry_sz = 12;
+                else if (strcmp(out->section, "__auth_stubs") == 0) entry_sz = 16;
+                else if (strcmp(out->section, "__objc_stubs") == 0) entry_sz = 32;
+            }
+            uint64_t stub_start = normalized;
+            uint64_t stub_end = (out->section_end > normalized) ?
+                ((out->section_end - normalized < 16) ? out->section_end : normalized + 16) : normalized + 12;
+            if (entry_sz > 0 && out->section_start > 0 && normalized >= out->section_start) {
+                stub_start = out->section_start + ((normalized - out->section_start) / entry_sz) * entry_sz;
+                stub_end = stub_start + entry_sz;
+                if (out->section_end > 0 && stub_end > out->section_end) stub_end = out->section_end;
+            }
+            out->stub_size = (stub_end > stub_start) ? (uint32_t)(stub_end - stub_start) : entry_sz;
+            out->function_start = stub_start;
+            out->function_end = stub_end;
+            out->function_vmaddr = stub_start - (uint64_t)slide;
+            out->function_offset = normalized - stub_start;
+
+            char sname[sizeof(out->symbol)] = {0};
+            uint64_t exact_off = 0, target = 0;
+            if (strcmp(out->section, "__objc_stubs") == 0 &&
+                name_at(stub_start, sname, sizeof(sname), &exact_off) && exact_off == 0) {
+                strncpy(out->symbol, sname, sizeof(out->symbol) - 1);
+                strncpy(out->symbol_source, "dladdr_exact", sizeof(out->symbol_source) - 1);
+                strncpy(out->confidence, "high", sizeof(out->confidence) - 1);
+                out->has_symbol = 1;
+                out->symbol_offset = normalized - stub_start;
+            } else if (resolve_stub_target_symbol(stub_start, &target, sname, sizeof(sname))) {
+                out->stub_target = target;
+                if (sname[0]) {
+                    strncpy(out->symbol, sname, sizeof(out->symbol) - 1);
+                    strncpy(out->symbol_source, "stub_got", sizeof(out->symbol_source) - 1);
+                    strncpy(out->confidence, "high", sizeof(out->confidence) - 1);
+                    out->has_symbol = 1;
+                    out->symbol_offset = 0;
+                } else {
+                    strncpy(out->symbol_source, "stub_unresolved", sizeof(out->symbol_source) - 1);
+                    strncpy(out->confidence, "low", sizeof(out->confidence) - 1);
+                }
+            } else {
+                strncpy(out->symbol_source, "stub", sizeof(out->symbol_source) - 1);
+                strncpy(out->confidence, "none", sizeof(out->confidence) - 1);
+            }
+            return 0;
+        }
+
+        if (!is_code) {
+            // 非代码段（如 __TEXT,__const / __DATA_CONST / __DATA 等只读/数据表）绝不接受
+            // 大偏移 dladdr_nearest 伪符号；仅接受地址精确命中（offset==0）的真实数据符号。
+            out->is_code = 0;
+            strncpy(out->address_kind, "data", sizeof(out->address_kind) - 1);
+            Dl_info dl;
+            memset(&dl, 0, sizeof(dl));
+            if (dladdr((void *)(uintptr_t)normalized, &dl) && dl.dli_saddr && dl.dli_sname) {
+                uint64_t saddr = (uint64_t)(uintptr_t)dl.dli_saddr;
+                const char *s = dl.dli_sname;
+                if (s[0] == '_') s++;
+                if (s[0] && saddr == normalized) {
+                    strncpy(out->symbol, s, sizeof(out->symbol) - 1);
+                    out->symbol_offset = 0;
+                    strncpy(out->symbol_source, "dladdr_exact", sizeof(out->symbol_source) - 1);
+                    strncpy(out->confidence, "high", sizeof(out->confidence) - 1);
+                    out->has_symbol = 1;
+                    return 0;
+                }
+            }
+            strncpy(out->symbol_source, "data_section", sizeof(out->symbol_source) - 1);
+            strncpy(out->confidence, "none", sizeof(out->confidence) - 1);
+            return 0;
+        }
+
+        out->is_code = 1;
+        strncpy(out->address_kind, "code", sizeof(out->address_kind) - 1);
         if (in_range(normalized, text_lo, text_hi)) {
             FuncStartsCache *fc = func_starts_for(mh, slide, text_hi);
             uint64_t start = 0, end = 0, vmaddr = 0, offset = 0;
@@ -956,7 +1156,7 @@ int analysis_address_info(uint64_t addr, AnalysisAddressInfo *out) {
         }
     }
 
-    // 无 FUNCTION_STARTS 或地址不在 __text 时才退回 dladdr。此路径明确标低可信，
+    // 无 FUNCTION_STARTS 的代码段或未落入已枚举镜像时才退回 dladdr。此路径明确标低可信，
     // 调用方不得把 nearest symbol 当作已确认的函数边界。
     Dl_info dl;
     memset(&dl, 0, sizeof(dl));
@@ -1147,9 +1347,29 @@ int analysis_find_xrefs(const char *image_query,
     uint64_t cur = scan.scan_start;
     uint64_t scanned = 0;
     int found = 0;
+    uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
-    while (cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+    while (remaining >= 4) {
+        if (!cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+            code += 4; remaining -= 4; cur += 4;
+            scan.skipped_words++;
+            if ((scan.skipped_words & 4095U) == 0 &&
+                (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+                scan.time_budget_reached = 1; scan.has_more = 1; scan.scan_end = cur;
+                scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+                break;
+            }
+            continue;
+        }
         scanned++;
+        if ((scanned & 4095ULL) == 0 &&
+            (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+            scan.time_budget_reached = 1;
+            scan.has_more = 1;
+            scan.scan_end = cur;
+            scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+            break;
+        }
         if (insn->id != ARM64_INS_BL) continue;
 
         cs_arm64 *a = &insn->detail->arm64;
@@ -1212,6 +1432,7 @@ int analysis_find_xrefs(const char *image_query,
     cs_close(&hs);
     free(snap);
     scan.scanned_insns = scanned;
+    scan.elapsed_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) / 1000000ULL;
     if (out_scan) *out_scan = scan;
     return found;
 }
@@ -1364,9 +1585,30 @@ int analysis_find_string_refs(const char *image_query,
     // 每寄存器缓存最近 ADRP 页; 被写即失效(局部窗口回溯的等价实现)。
     uint64_t reg_page[31]; uint8_t reg_valid[31];
     memset(reg_valid, 0, sizeof(reg_valid));
+    uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
-    while (cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+    while (remaining >= 4) {
+        if (!cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+            code += 4; remaining -= 4; cur += 4;
+            scan.skipped_words++;
+            memset(reg_valid, 0, sizeof(reg_valid));
+            if ((scan.skipped_words & 4095U) == 0 && cur >= scan.scan_start &&
+                (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+                scan.time_budget_reached = 1; scan.has_more = 1; scan.scan_end = cur;
+                scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+                break;
+            }
+            continue;
+        }
         scanned++;
+        if ((scanned & 4095ULL) == 0 && cur >= scan.scan_start &&
+            (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+            scan.time_budget_reached = 1;
+            scan.has_more = 1;
+            scan.scan_end = cur;
+            scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+            break;
+        }
         cs_arm64 *a = &insn->detail->arm64;
 
         if (insn->id == ARM64_INS_ADRP && a->op_count >= 2 &&
@@ -1441,6 +1683,7 @@ int analysis_find_string_refs(const char *image_query,
     cs_close(&h);
     free(snap);
     scan.scanned_insns = scanned;
+    scan.elapsed_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) / 1000000ULL;
     if (out_scan) *out_scan = scan;
     return found;
 }
@@ -1593,9 +1836,32 @@ int analysis_find_selector_refs(const char *image_query,
     memset(reg_valid, 0, sizeof(reg_valid));
     memset(sel_state, 0, sizeof(sel_state));
     memset(msg_state, 0, sizeof(msg_state));
+    uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
-    while (cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+    while (remaining >= 4) {
+        if (!cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+            code += 4; remaining -= 4; cur += 4;
+            scan.skipped_words++;
+            memset(reg_valid, 0, sizeof(reg_valid));
+            memset(sel_state, 0, sizeof(sel_state));
+            memset(msg_state, 0, sizeof(msg_state));
+            if ((scan.skipped_words & 4095U) == 0 && cur >= scan.scan_start &&
+                (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+                scan.time_budget_reached = 1; scan.has_more = 1; scan.scan_end = cur;
+                scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+                break;
+            }
+            continue;
+        }
         scanned++;
+        if ((scanned & 4095ULL) == 0 && cur >= scan.scan_start &&
+            (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+            scan.time_budget_reached = 1;
+            scan.has_more = 1;
+            scan.scan_end = cur;
+            scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+            break;
+        }
         cs_arm64 *a = &insn->detail->arm64;
 
         // ADRP: 设页缓存, 清该寄存器的 selector/msgSend 状态
@@ -1715,6 +1981,7 @@ int analysis_find_selector_refs(const char *image_query,
     cs_close(&h); cs_close(&hs);
     free(snap);
     scan.scanned_insns = scanned;
+    scan.elapsed_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) / 1000000ULL;
     if (out_scan) *out_scan = scan;
     return found;
 }
@@ -1771,9 +2038,29 @@ int analysis_find_function_refs(const char *image_query,
     uint64_t cur = scan.scan_start;
     uint64_t scanned = 0;
     int found = 0;
+    uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
-    while (cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+    while (remaining >= 4) {
+        if (!cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
+            code += 4; remaining -= 4; cur += 4;
+            scan.skipped_words++;
+            if ((scan.skipped_words & 4095U) == 0 &&
+                (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+                scan.time_budget_reached = 1; scan.has_more = 1; scan.scan_end = cur;
+                scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+                break;
+            }
+            continue;
+        }
         scanned++;
+        if ((scanned & 4095ULL) == 0 &&
+            (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
+            scan.time_budget_reached = 1;
+            scan.has_more = 1;
+            scan.scan_end = cur;
+            scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
+            break;
+        }
         if (insn->id != ARM64_INS_BL) continue;
 
         cs_arm64 *a = &insn->detail->arm64;
@@ -1815,6 +2102,7 @@ int analysis_find_function_refs(const char *image_query,
     cs_close(&h);
     free(snap);
     scan.scanned_insns = scanned;
+    scan.elapsed_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) / 1000000ULL;
     if (out_scan) *out_scan = scan;
     return found;
 }

@@ -33,6 +33,10 @@ static const NSUInteger defaultMaxBytes = 2 * 1024 * 1024;
 static const NSTimeInterval defaultRecordSeconds = 300;
 static const NSUInteger maxStoredEventsPerApp = 20000;
 static const NSTimeInterval heartbeatSeconds = 5;
+#ifndef IDH_ALIVE_GRACE_SECONDS
+#define IDH_ALIVE_GRACE_SECONDS 20
+#endif
+static const NSTimeInterval aliveGraceSeconds = IDH_ALIVE_GRACE_SECONDS;
 static const uint64_t maxJSONInteger = 9007199254740991ULL;
 
 static NSString *stringValue(id value, NSUInteger maximum) {
@@ -225,7 +229,13 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSDictionary *entry = _presence[generation];
         pid_t pid = [entry[@"pid"] intValue];
         BOOL exited = pid > 1 && kill(pid, 0) == -1 && errno == ESRCH;
-        BOOL quiet = now - [entry[@"seen"] doubleValue] > heartbeatSeconds;
+        BOOL alive = pid > 1 && !exited;
+        BOOL inFlight = NO;
+        for (IDHForward *fw in _forwards.allValues) {
+            if ([fw.generation isEqualToString:generation]) { inFlight = YES; break; }
+        }
+        NSTimeInterval ttl = alive ? aliveGraceSeconds : heartbeatSeconds;
+        BOOL quiet = (!inFlight || !alive) && (now - [entry[@"seen"] doubleValue] > ttl);
         if (exited || quiet) [stale addObject:generation];
     }
     [_presence removeObjectsForKeys:stale];
@@ -347,11 +357,11 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         return failure(@"scope_or_mode_disabled");
     // Keep the original ordinary-operation serialization, but reserve a
     // separate bounded lane for wait_events so a long poll cannot freeze reads.
-    if (_forwards.count >= 64) return failure(@"busy");
+    if (_forwards.count >= 64) return @{@"ok": @NO, @"error": @"busy", @"retry_after_ms": @500};
     BOOL waiting = [name isEqual:@"wait_events"];
     for (IDHForward *existing in _forwards.allValues)
         if ([existing.generation isEqual:generation] && [existing.name isEqual:@"wait_events"] == waiting)
-            return failure(@"busy");
+            return @{@"ok": @NO, @"error": @"busy", @"retry_after_ms": @500, @"in_flight": existing.name ?: @""};
     NSMutableDictionary *forwarded = [arguments mutableCopy] ?: [NSMutableDictionary new];
     [forwarded removeObjectForKey:@"bundleId"];
     [forwarded removeObjectForKey:@"processGeneration"];
@@ -416,6 +426,11 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     dispatch_sync(queue, ^{
         if (_forwards[call.callID] == call) [_forwards removeObjectForKey:call.callID];
         if (wait == 0 && call.result) {
+            if (call.generation && _presence[call.generation]) {
+                NSMutableDictionary *refreshed = [_presence[call.generation] mutableCopy];
+                refreshed[@"seen"] = @(NSProcessInfo.processInfo.systemUptime);
+                _presence[call.generation] = refreshed;
+            }
             result = call.result;
         } else {
             NSDictionary *entry = call.generation ? _presence[call.generation] : nil;
@@ -445,7 +460,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     // Four long domain calls must never consume all eight Unix workers needed
     // by Agent presence/results. Admission never waits or adds another queue.
     if (dispatch_semaphore_wait(_domainRequests, DISPATCH_TIME_NOW))
-        return IDHDeviceResponse(requestId,IDHCapabilityError(@"busy",@{@"maxInFlight":@4}));
+        return IDHDeviceResponse(requestId,IDHCapabilityError(@"busy",@{@"maxInFlight":@4,@"retry_after_ms":@500}));
     @try {
         NSString *operation=[request isKindOfClass:NSDictionary.class]?request[@"operation"]:nil;
         NSDictionary *response=IDHCapabilityExecuteSafely(operation, ^{

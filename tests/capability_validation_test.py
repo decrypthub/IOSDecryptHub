@@ -96,7 +96,7 @@ static id validValue(NSDictionary *schema){
 }
 int main(void){@autoreleasepool{
  if(PROBE_ONLY){NSDictionary *r=[DHCapabilityDispatcher execute:@"get_diag" arguments:@{@"board":NSNull.null}];NSData *json=[NSJSONSerialization dataWithJSONObject:r options:0 error:NULL];fwrite(json.bytes,1,json.length,stdout);putchar(10);return [r[@"error"][@"code"] isEqual:@"invalid_arguments"]?0:1;}
- NSMutableArray *definitions=[[DHCapabilityDispatcher operations] mutableCopy];[definitions addObjectsFromArray:IDHDeviceOperations()];CHECK(definitions.count==93);
+ NSMutableArray *definitions=[[DHCapabilityDispatcher operations] mutableCopy];[definitions addObjectsFromArray:IDHDeviceOperations()];CHECK(definitions.count==95);
  unsigned invalidCases=0;
  for(NSDictionary *definition in definitions){
   NSDictionary *schema=definition[@"inputSchema"];NSDictionary *valid=validValue(schema);

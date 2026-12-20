@@ -3,7 +3,7 @@
 #import "idh_session_ipc.h"
 #import "../core/dh_app_settings_schema.h"
 
-#define IDH_PRODUCT_CONTRACT_VERSION 3
+#define IDH_PRODUCT_CONTRACT_VERSION 4
 static inline NSDictionary *IDHMakeProductContract(NSString *productVersion, NSString *minimumOSVersion) {
     if (![productVersion isKindOfClass:NSString.class] || !productVersion.length ||
         ![minimumOSVersion isKindOfClass:NSString.class] || !minimumOSVersion.length) return nil;

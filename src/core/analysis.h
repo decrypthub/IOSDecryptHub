@@ -75,18 +75,21 @@ int analysis_disassemble(const uint8_t *code, size_t size, uint64_t address,
 int analysis_disassemble_at(uint64_t address, size_t size, const char *arch,
                             AnalysisInsn *out, int max_count);
 
-// 从 address 反汇编, 遇到 ret 即停 (函数边界启发式), 或达到 max_bytes/max_count。
+// 从 address 反汇编, 遇到 ret/retaa/retab (或开头 8 条内的 br/braa 桩指令) 即停, 或达到 max_bytes/max_count。
 // 内存不可读返回 -2, 参数/反汇编错误返回 -1, 否则返回指令数。max_bytes 截断到 64KB。
 int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *arch,
+                              AnalysisInsn *out, int max_count);
+
+// 反汇编单个导入桩/ObjC 桩: 至多读 64 字节，遇到 br/braa/ret 即停。
+int analysis_disassemble_stub(uint64_t address, size_t max_bytes, const char *arch,
                               AnalysisInsn *out, int max_count);
 
 // ============================================================
 // 符号 / 内存
 // ============================================================
 
-// 地址归属结果。优先以 LC_FUNCTION_STARTS 确定包含函数，只有缺少函数元数据时才
-// 退回 dladdr 的“最近符号”。symbol_source/confidence 让调用方区分精确符号、
-// synthetic sub_<runtime> 与低可信 nearest dladdr，避免把超大偏移误当函数名。
+// 地址归属结果。优先识别 Mach-O 段/节（code/stub/data），代码段再用 LC_FUNCTION_STARTS
+// 确定包含函数；数据段不接受大偏移 dladdr_nearest 伪符号。
 typedef struct {
     uint64_t normalized_address;
     uint64_t function_start;
@@ -94,13 +97,22 @@ typedef struct {
     uint64_t function_vmaddr;
     uint64_t function_offset;
     uint64_t symbol_offset;
+    uint64_t section_start;
+    uint64_t section_end;
+    uint64_t stub_target;         // 导入桩解析出的真实目标地址 (非桩或未绑定为 0)
+    uint32_t stub_size;           // Mach-O 桩条目字节宽度 (非桩为 0)
     char     image[256];
+    char     segment[32];         // 如 "__TEXT", "__DATA_CONST", "__DATA"
+    char     section[32];         // 如 "__text", "__stubs", "__const", "__data"
+    char     address_kind[16];    // "code" | "stub" | "data" | "unknown"
     char     symbol[512];
-    char     symbol_source[32];   // "dladdr_exact" | "lc_function_starts" | "dladdr_nearest" | "image"
+    char     symbol_source[32];   // "dladdr_exact" | "lc_function_starts" | "stub_got" | "stub_unresolved" | "stub" | "data_section" | "dladdr_nearest" | "image"
     char     confidence[16];      // "high" | "low" | "none"
     int      address_mapped;
     int      has_function;
     int      has_symbol;          // 真实符号名；synthetic sub_ 为 0
+    int      is_stub;
+    int      is_code;
 } AnalysisAddressInfo;
 
 // 解析运行时地址的镜像、包含函数与可信符号。PAC 地址会先规范化。
@@ -120,7 +132,7 @@ int analysis_symbolicate(uint64_t addr, char *out_sym, size_t sym_len,
                          uint64_t *out_normalized);
 
 // 安全读内存到 out_buf。返回实际读到的字节数, -2 不可读, -1 参数错误。
-// size 截断到 min(buf_cap, 64KB)。
+// size 截断到 min(buf_cap, 256KB)。
 int analysis_read_memory(uint64_t addr, size_t size, uint8_t *out_buf, size_t buf_cap);
 
 // 在 [addr, addr+length) 内搜索 pattern (plen 字节, 分块读, 跳过不可读页, 处理块边界)。
@@ -167,7 +179,8 @@ typedef struct {
     uint64_t cryptsize;
 } AnalysisLoadedImage;
 
-int analysis_list_loaded_images(const char *query, int include_system,
+int analysis_list_loaded_images(const char *query, const char *path_query,
+                                const char *scope_filter, int include_system,
                                 int offset, int limit,
                                 AnalysisLoadedImage *out, int max_out,
                                 int *out_total);
@@ -186,10 +199,13 @@ typedef struct {
     uint64_t scanned_insns;
     uint32_t unreadable_pages;
     uint32_t partial_pages;
+    uint32_t skipped_words;
     uint32_t warmup_bytes;
     int      has_more;
     int      result_limit_reached;
     int      scan_size_capped;
+    int      time_budget_reached;
+    uint64_t elapsed_ms;
     // 快照分配前的宿主可用内存检查: 不足时拒绝扫描(不分配), 避免把宿主 App 顶到 jetsam 阈值。
     int      insufficient_memory;
     uint64_t available_memory;   // os_proc_available_memory() 读数, 0=未知

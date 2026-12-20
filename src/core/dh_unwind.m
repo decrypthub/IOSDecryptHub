@@ -1,4 +1,5 @@
 #import "dh_unwind.h"
+#import "analysis.h"
 #import "dh_event.h"
 #include <libunwind.h>
 #include <ptrauth.h>
@@ -282,11 +283,21 @@ NSDictionary *DHResolveStack(NSDictionary *stack, BOOL currentGeneration) {
         uint64_t pc=strtoull([frame[@"pc"] UTF8String],NULL,16);
         NSMutableDictionary *f=[frame mutableCopy];if(frame[@"unwindRecipeSlot"]){unsigned slot=[frame[@"unwindRecipeSlot"] unsignedIntValue];if(slot && slot<=atomic_load_explicit(&ruleCount,memory_order_acquire))f[@"unwindRecipeIdentity"]=DHTargetIdentity((void *)(uintptr_t)rules[slot-1].start);}
         f[@"identity"]=DHTargetIdentity((void *)(uintptr_t)pc);
-        Dl_info info={0};int saved=dh_in_hook;dh_in_hook=1;
-        if (dladdr((void *)(uintptr_t)pc,&info) && info.dli_sname) {
-            f[@"symbol"]=@(info.dli_sname);
-            f[@"symbolSource"]=@"dladdr-nearest; not a verified function boundary";
-            f[@"symbolOffset"]=[NSString stringWithFormat:@"0x%llx",pc-(uint64_t)info.dli_saddr];
+        AnalysisAddressInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        int saved=dh_in_hook;dh_in_hook=1;
+        if (analysis_address_info(pc, &ai) == 0 && ai.has_function && ai.symbol[0]) {
+            f[@"symbol"]=@(ai.symbol);
+            f[@"symbolSource"]=@(ai.symbol_source);
+            f[@"symbolOffset"]=[NSString stringWithFormat:@"0x%llx",ai.function_offset];
+            f[@"functionStart"]=[NSString stringWithFormat:@"0x%llx",ai.function_start];
+        } else {
+            Dl_info info={0};
+            if (dladdr((void *)(uintptr_t)pc,&info) && info.dli_sname) {
+                f[@"symbol"]=@(info.dli_sname);
+                f[@"symbolSource"]=@"dladdr-nearest; not a verified function boundary";
+                f[@"symbolOffset"]=[NSString stringWithFormat:@"0x%llx",pc-(uint64_t)info.dli_saddr];
+            }
         }
         dh_in_hook=saved;[frames addObject:f];
     }

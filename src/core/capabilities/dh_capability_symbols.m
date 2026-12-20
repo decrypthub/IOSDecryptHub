@@ -41,11 +41,19 @@ static NSDictionary *tool_list_images(NSDictionary *args) {
     return tool_ok(@{@"count": @(arr.count), @"images": arr});
 }
 
-// list_loaded_images —— 完整 dyld 镜像地图，不按 imports 过滤。
+// list_loaded_images —— 完整 dyld 镜像地图，不按 imports 过滤。支持 scope/path/query 过滤与 offset/limit 分页。
 static NSDictionary *tool_list_loaded_images(NSDictionary *args) {
     NSString *query = [args[@"query"] isKindOfClass:NSString.class] ? args[@"query"] : nil;
+    NSString *pathQuery = [args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : nil;
+    NSString *scope = [args[@"scope"] isKindOfClass:NSString.class] ? args[@"scope"] : nil;
+    if (scope && ![@[@"all", @"app", @"external", @"system"] containsObject:scope]) {
+        return tool_err(@"scope must be one of: all, app, external, system");
+    }
     BOOL includeSystem = ![args[@"include_system"] isKindOfClass:NSNumber.class] ||
                          [args[@"include_system"] boolValue];
+    if (scope && ![scope isEqualToString:@"all"]) {
+        includeSystem = [scope isEqualToString:@"system"];
+    }
     int offset = [args[@"offset"] isKindOfClass:NSNumber.class] ? [args[@"offset"] intValue] : 0;
     int limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] intValue] : 200;
     if (offset < 0) return tool_err(@"offset must be >= 0");
@@ -55,6 +63,8 @@ static NSDictionary *tool_list_loaded_images(NSDictionary *args) {
     if (!rows) return tool_err(@"out of memory");
     int total = 0;
     int n = analysis_list_loaded_images(query.length ? query.UTF8String : NULL,
+                                        pathQuery.length ? pathQuery.UTF8String : NULL,
+                                        scope.length ? scope.UTF8String : NULL,
                                         includeSystem ? 1 : 0, offset, limit,
                                         rows, limit, &total);
     if (n < 0) { free(rows); return tool_err(@"failed to enumerate loaded images"); }
@@ -94,8 +104,12 @@ static NSDictionary *tool_list_loaded_images(NSDictionary *args) {
         }];
     }
     free(rows);
+    BOOL hasMore = (offset + n) < total;
     return tool_ok(@{
-        @"total": @(total), @"offset": @(offset), @"shown": @(n),
+        @"total": @(total), @"offset": @(offset), @"limit": @(limit), @"shown": @(n),
+        @"has_more": hasMore ? @YES : @NO,
+        @"next_offset": hasMore ? (id)@(offset + n) : (id)[NSNull null],
+        @"scope": scope ?: @"all",
         @"include_system": includeSystem ? @YES : @NO, @"images": arr,
     });
 }
@@ -151,13 +165,16 @@ static NSDictionary *tool_symbolicate(NSDictionary *args) {
     uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
     AnalysisAddressInfo info;
     if (analysis_address_info(addr, &info) != 0)
-        return tool_ok(@{@"address": [NSString stringWithFormat:@"0x%llx", addr], @"found": @NO});
+        return tool_ok(@{@"address": [NSString stringWithFormat:@"0x%llx", addr], @"found": @NO, @"kind": @"unknown"});
     BOOL found = info.symbol[0] != '\0';
     NSMutableDictionary *result = [@{
         @"address": [NSString stringWithFormat:@"0x%llx", addr],
         @"normalized_address": [NSString stringWithFormat:@"0x%llx", info.normalized_address],
         @"pointer_normalized": (info.normalized_address != addr) ? @YES : @NO,
         @"address_mapped": info.address_mapped ? @YES : @NO,
+        @"kind": info.address_kind[0] ? @(info.address_kind) : @"unknown",
+        @"segment": info.segment[0] ? (id)@(info.segment) : (id)[NSNull null],
+        @"section": info.section[0] ? (id)@(info.section) : (id)[NSNull null],
         @"found": @(found),
         @"has_symbol": info.has_symbol ? @YES : @NO,
         @"symbol": found ? (id)@(info.symbol) : (id)[NSNull null],
@@ -167,6 +184,14 @@ static NSDictionary *tool_symbolicate(NSDictionary *args) {
         @"display": found ? (id)[NSString stringWithFormat:@"%s+0x%llx", info.symbol, info.symbol_offset] : (id)[NSNull null],
         @"image": info.image[0] ? (id)@(info.image) : (id)[NSNull null],
     } mutableCopy];
+    if (info.is_stub) {
+        result[@"stub_start"] = [NSString stringWithFormat:@"0x%llx", info.function_start];
+        result[@"stub_end"] = [NSString stringWithFormat:@"0x%llx", info.function_end];
+        result[@"stub_size"] = @(info.stub_size);
+        if (info.stub_target) {
+            result[@"stub_target"] = [NSString stringWithFormat:@"0x%llx", info.stub_target];
+        }
+    }
     if (info.has_function) {
         result[@"function_start"] = [NSString stringWithFormat:@"0x%llx", info.function_start];
         result[@"function_end"] = [NSString stringWithFormat:@"0x%llx", info.function_end];

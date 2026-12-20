@@ -75,7 +75,10 @@ static void dh_net_install_ws_for_task(id task);
 @property (assign) uint64_t tid;
 @property (assign) uint64_t captureEpoch;
 @property (strong) DHNetStreamBody *streamBody;
+@property (strong) NSMutableData *respBuffer;
+@property (assign) uint64_t respObservedBytes;
 @property (assign) BOOL completionPaired;
+@property (assign) BOOL delegateEnriched;
 @end
 @implementation DHNetSnap
 @end
@@ -446,6 +449,26 @@ static void dh_net_stream_entry_refresh(id task) {
         DHLogEntry *next = dh_net_make_entry(snap.method, snap.url, snap.headers, body, note, nil, nil, nil, nil, snap.callStack, snap.tsMs, snap.tid);
         if (next) {
             next.eventPayload = @{@"requestBody": payload};
+            [[DHLogStore shared] replaceNetworkEntry:previous with:next];
+            objc_setAssociatedObject(task, kDHNetEntry, next, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+static void dh_net_delegate_chunk_refresh(id task, DHNetSnap *snap, NSData *respData) {
+    if (!task || !snap || !dh_capture_operation_enabled(DH_OP_NETWORK_HTTP) ||
+        snap.captureEpoch != dh_capture_operation_epoch(DH_OP_NETWORK_HTTP)) return;
+    @synchronized (task) {
+        DHLogEntry *previous = objc_getAssociatedObject(task, kDHNetEntry);
+        if (!previous) return;
+        NSURLRequest *cur = [task isKindOfClass:[NSURLSessionTask class]] ? [(NSURLSessionTask *)task currentRequest] : nil;
+        NSDictionary *hdrs = dh_merge_headers(snap.headers, cur.allHTTPHeaderFields);
+        NSData *body = snap.body ?: cur.HTTPBody;
+        if (!body.length) body = objc_getAssociatedObject(cur, kDHSetHTTPBody);
+        DHLogEntry *next = dh_net_make_entry(snap.method, snap.url, hdrs, body, snap.bodyNote,
+                                             respData, [task isKindOfClass:[NSURLSessionTask class]] ? [(NSURLSessionTask *)task response] : nil,
+                                             snap.respNote, nil, snap.callStack, snap.tsMs, snap.tid);
+        if (next) {
             [[DHLogStore shared] replaceNetworkEntry:previous with:next];
             objc_setAssociatedObject(task, kDHNetEntry, next, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }

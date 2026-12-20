@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 
 // ===== 动态 hook (一期: record-only, 观测) =====
 // 解析可选的 capture_memory 配置: 命中瞬间把「指针参数指向的内存」拷进事件 input。
@@ -72,7 +74,7 @@ static NSString *dh_capture_phase_note(BOOL after, int ptrArg, int lenArg, int m
 
 static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NSString **error) {
     dh_thunk_options_default(o);
-    for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod"]) {
+    for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod", @"spill_to_file"]) {
         id value = args[key];
         if (value && (![value isKindOfClass:NSNumber.class] || ([value doubleValue] != 0 && [value doubleValue] != 1))) {
             *error = [key stringByAppendingString:@" must be a boolean"]; return NO;
@@ -81,13 +83,16 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
     o->describe_args = [args[@"describe_args"] boolValue];
     o->capture_return = [args[@"capture_return"] boolValue];
     o->capture_after = [args[@"capture_after"] boolValue];
+    o->spill_to_file = [args[@"spill_to_file"] boolValue];
     id maxDescVal = args[@"describe_max_bytes"] ?: args[@"preview_bytes"];
     if (maxDescVal) {
         double num = [maxDescVal isKindOfClass:NSNumber.class] ? [maxDescVal doubleValue] : NAN;
-        if (!isfinite(num) || floor(num) != num || num < 1 || num > 16384) {
-            *error = @"describe_max_bytes / preview_bytes must be an integer in 1..16384"; return NO;
+        if (!isfinite(num) || floor(num) != num || num < 1 || num > DH_THUNK_DESCRIBE_MAX) {
+            *error = @"describe_max_bytes / preview_bytes must be an integer in 1..65536"; return NO;
         }
         o->describe_max_bytes = (int)num;
+    } else if (o->capture_return) {
+        o->describe_max_bytes = 4096;
     }
     id depthVal = args[@"describe_depth"];
     if (depthVal) {
@@ -96,6 +101,29 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
             *error = @"describe_depth must be an integer in 0..3"; return NO;
         }
         o->describe_depth = (int)num;
+    }
+    id maxHitsVal = args[@"max_hits"];
+    if (maxHitsVal) {
+        double num = [maxHitsVal isKindOfClass:NSNumber.class] ? [maxHitsVal doubleValue] : NAN;
+        if (!isfinite(num) || floor(num) != num || num < 0 || num > (double)DH_THUNK_MAX_HITS_CAP) {
+            *error = @"max_hits must be an integer in 0..1000000 (0 = unlimited, default 10000)"; return NO;
+        }
+        o->max_hits = (uint64_t)num;
+    }
+    id sampleVal = args[@"sample_every"];
+    if (sampleVal) {
+        double num = [sampleVal isKindOfClass:NSNumber.class] ? [sampleVal doubleValue] : NAN;
+        if (!isfinite(num) || floor(num) != num || num < 1 || num > 100000) {
+            *error = @"sample_every must be an integer in 1..100000"; return NO;
+        }
+        o->sample_every = (unsigned int)num;
+    }
+    if (args[@"arg_contains"]) {
+        id ac = args[@"arg_contains"];
+        if (![ac isKindOfClass:NSString.class] || [ac lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(o->arg_contains)) {
+            *error = @"arg_contains must be a string shorter than 128 bytes"; return NO;
+        }
+        strlcpy(o->arg_contains, [ac UTF8String], sizeof(o->arg_contains));
     }
     if (args[@"post_abi"] && ![args[@"post_abi"] isEqual:@"fixed-nonvariadic"]) {
         *error = @"post_abi supports only fixed-nonvariadic"; return NO;
@@ -141,10 +169,12 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
     return YES;
 }
 
-static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner,
-                                     const char *name, uint64_t address, NSString *label) {
+static NSDictionary *dh_install_hook_ex(NSDictionary *args, dh_hook_kind kind, const char *owner,
+                                        const char *name, uint64_t address, NSString *label,
+                                        BOOL riskyTarget, NSDictionary *extraMeta, NSString *warning) {
     dh_hook_options options; NSString *error = nil;
     if (!dh_hook_options_from_args(args, &options, &error)) return tool_err(error);
+    options.risky_target = riskyTarget ? 1 : 0;
     if (kind == DH_HOOK_METHOD && options.abi_declared) return tool_err(@"method ABI comes from runtime; do not override it with a C declaration");
     char reason[512] = {0};
     int slot = dh_thunk_install_configured(kind, owner, name, address, [args[@"classMethod"] boolValue],
@@ -157,12 +187,24 @@ static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, cons
     out[@"kind"] = kind == DH_HOOK_METHOD ? @"method" : kind == DH_HOOK_INLINE ? @"inline" : @"import";
     out[@"capture_return"] = @(options.capture_return); out[@"capture_after"] = @(options.capture_after);
     out[@"capture_multi"] = @(options.capture_multi); out[@"capture_ret_multi"] = @(options.capture_ret_multi);
+    out[@"describe_max_bytes"] = @(options.describe_max_bytes);
+    out[@"spill_to_file"] = @(options.spill_to_file != 0);
+    out[@"max_hits"] = @(options.max_hits);
+    out[@"sample_every"] = @(options.sample_every ?: 1);
+    if (options.arg_contains[0]) out[@"arg_contains"] = @(options.arg_contains);
     if (options.ptr_arg >= 0) {
         out[@"capture"] = dh_capture_echo(options.ptr_arg, options.len_arg, options.max_bytes);
         out[@"capture_phase"] = options.capture_after ? @"leave" : @"entry";
     }
+    if (extraMeta.count) [out addEntriesFromDictionary:extraMeta];
+    if (warning.length) out[@"warning"] = warning;
     out[@"note"] = @"configuration validated before patch publication; v2 events use phase/callId/parentCallId/payload; post supports declared fixed-GPR ABI with bounded stack forwarding, not exception unwinding";
     return tool_ok(out);
+}
+
+static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner,
+                                     const char *name, uint64_t address, NSString *label) {
+    return dh_install_hook_ex(args, kind, owner, name, address, label, NO, nil, nil);
 }
 
 static NSDictionary *tool_hook_import(NSDictionary *args) {
@@ -192,14 +234,189 @@ static BOOL dh_parse_addr_arg(id raw, uint64_t *out) {
     return NO;
 }
 
+static BOOL dh_find_dyld_image(NSString *query, const struct mach_header_64 **hdrOut,
+                               intptr_t *slideOut, NSString **pathOut) {
+    uint32_t count = _dyld_image_count();
+    NSString *needle = query.lowercaseString;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        const char *name = _dyld_get_image_name(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64 || !name) continue;
+        if (!needle.length) {
+            if (hdr->filetype == MH_EXECUTE) {
+                if (hdrOut) *hdrOut = hdr;
+                if (slideOut) *slideOut = _dyld_get_image_vmaddr_slide(i);
+                if (pathOut) *pathOut = @(name);
+                return YES;
+            }
+            continue;
+        }
+        NSString *path = @(name);
+        if ([path.lastPathComponent.lowercaseString isEqualToString:needle] ||
+            [path.lowercaseString rangeOfString:needle].location != NSNotFound) {
+            if (hdrOut) *hdrOut = hdr;
+            if (slideOut) *slideOut = _dyld_get_image_vmaddr_slide(i);
+            if (pathOut) *pathOut = path;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL dh_locate_image_section(uint64_t addr, NSString **imagePathOut, uint64_t *loadBaseOut,
+                                    intptr_t *slideOut, NSString **sectionOut, BOOL *isStubOut) {
+    if (imagePathOut) *imagePathOut = nil;
+    if (loadBaseOut) *loadBaseOut = 0;
+    if (slideOut) *slideOut = 0;
+    if (sectionOut) *sectionOut = nil;
+    if (isStubOut) *isStubOut = NO;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const uint8_t *cmdPtr = (const uint8_t *)(hdr + 1);
+        for (uint32_t ci = 0; ci < hdr->ncmds; ci++) {
+            const struct load_command *lc = (const struct load_command *)cmdPtr;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                uint64_t segStart = seg->vmaddr + (uint64_t)slide;
+                uint64_t segEnd = segStart + seg->vmsize;
+                if (addr >= segStart && addr < segEnd) {
+                    const char *imgName = _dyld_get_image_name(i);
+                    if (imagePathOut) *imagePathOut = imgName ? @(imgName) : @"";
+                    if (loadBaseOut) *loadBaseOut = (uint64_t)(uintptr_t)hdr;
+                    if (slideOut) *slideOut = slide;
+                    const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+                    for (uint32_t si = 0; si < seg->nsects; si++) {
+                        uint64_t sStart = sects[si].addr + (uint64_t)slide;
+                        uint64_t sEnd = sStart + sects[si].size;
+                        if (addr >= sStart && addr < sEnd) {
+                            char segName[17] = {0}, sectName[17] = {0};
+                            memcpy(segName, sects[si].segname, 16);
+                            memcpy(sectName, sects[si].sectname, 16);
+                            if (sectionOut) *sectionOut = [NSString stringWithFormat:@"%s,%s", segName, sectName];
+                            uint32_t stype = sects[si].flags & SECTION_TYPE;
+                            BOOL stub = (stype == S_SYMBOL_STUBS || stype == S_LAZY_SYMBOL_POINTERS ||
+                                         strstr(sectName, "stub") != NULL || strstr(sectName, "Stub") != NULL);
+                            if (isStubOut) *isStubOut = stub;
+                            return YES;
+                        }
+                    }
+                    return YES;
+                }
+            }
+            cmdPtr += lc->cmdsize;
+        }
+    }
+    return NO;
+}
+
 static NSDictionary *tool_hook_inline(NSDictionary *args) {
-    NSString *module = args[@"module"], *symbol = args[@"symbol"], *label = args[@"label"];
+    NSString *module = args[@"module"] ?: args[@"image"];
+    NSString *symbol = args[@"symbol"], *label = args[@"label"];
     for (id value in @[module ?: @"", symbol ?: @"", label ?: @""])
-        if (![value isKindOfClass:NSString.class]) return tool_err(@"module/symbol/label must be strings");
+        if (![value isKindOfClass:NSString.class]) return tool_err(@"module/image/symbol/label must be strings");
+    for (NSString *flag in @[@"allow_mid_function", @"allow_external_image", @"allow_stub"]) {
+        id v = args[flag];
+        if (v && (![v isKindOfClass:NSNumber.class] || ([v doubleValue] != 0 && [v doubleValue] != 1)))
+            return tool_err([flag stringByAppendingString:@" must be a boolean"]);
+    }
+    BOOL allowMid = [args[@"allow_mid_function"] boolValue];
+    BOOL allowExt = [args[@"allow_external_image"] boolValue];
+    BOOL allowStub = [args[@"allow_stub"] boolValue];
+
     uint64_t address = 0;
-    if (args[@"addr"] && !dh_parse_addr_arg(args[@"addr"], &address)) return tool_err(@"invalid address");
-    if (!address && !symbol.length) return tool_err(@"symbol or non-zero address required");
-    return dh_install_hook(args, DH_HOOK_INLINE, module.UTF8String, symbol.UTF8String, address, label);
+    BOOL usedRawAddr = NO;
+    BOOL usedRvaOrVmaddr = NO;
+    if (args[@"rva"] || args[@"vmaddr"]) {
+        uint64_t relVal = 0;
+        BOOL isVmaddr = (args[@"vmaddr"] != nil);
+        if (!dh_parse_addr_arg(isVmaddr ? args[@"vmaddr"] : args[@"rva"], &relVal))
+            return tool_err(isVmaddr ? @"invalid vmaddr" : @"invalid rva");
+        const struct mach_header_64 *hdr = NULL;
+        intptr_t slide = 0;
+        NSString *imgPath = nil;
+        if (!dh_find_dyld_image(module, &hdr, &slide, &imgPath))
+            return tool_err([NSString stringWithFormat:@"image not found for %@: %@", isVmaddr ? @"vmaddr" : @"rva", module ?: @"(main executable)"]);
+        address = isVmaddr ? (uint64_t)((int64_t)relVal + slide) : ((uint64_t)(uintptr_t)hdr + relVal);
+        usedRvaOrVmaddr = YES;
+    } else if (args[@"addr"]) {
+        if (!dh_parse_addr_arg(args[@"addr"], &address)) return tool_err(@"invalid address");
+        usedRawAddr = YES;
+    }
+    if (!address && !symbol.length) return tool_err(@"provide symbol, addr, or rva/vmaddr (+ optional image)");
+
+    uint64_t checkAddr = address;
+    if (!checkAddr && symbol.length) {
+        uint64_t symAddr = 0;
+        if (analysis_resolve_symbol(symbol.UTF8String, &symAddr, NULL, 0) == 0) checkAddr = symAddr;
+    }
+
+    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+    BOOL risky = NO;
+
+    if (checkAddr) {
+        NSString *imgPath = nil, *section = nil;
+        uint64_t loadBase = 0;
+        intptr_t slide = 0;
+        BOOL isStub = NO;
+        BOOL located = dh_locate_image_section(checkAddr, &imgPath, &loadBase, &slide, &section, &isStub);
+        NSString *bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
+        BOOL inAppBundle = located && bundlePath.length > 0 && [imgPath hasPrefix:bundlePath];
+
+        if (isStub && !allowStub) {
+            return tool_err([NSString stringWithFormat:
+                @"refusing to inline-hook dyld stub/trampoline in %@ (%@) at 0x%llx; hook the target implementation or use hook_import instead (or set allow_stub:true)",
+                section ?: @"stub", imgPath.lastPathComponent ?: @"?", checkAddr]);
+        }
+        if (usedRawAddr && !module.length && located && !inAppBundle && !allowExt) {
+            return tool_err([NSString stringWithFormat:
+                @"refusing raw addr 0x%llx: address belongs to external/system image '%@' outside target app bundle (likely stale pre-ASLR address after restart). Use image + rva/vmaddr, or set allow_external_image:true",
+                checkAddr, imgPath.lastPathComponent ?: imgPath ?: @"unknown"]);
+        }
+        if (isStub) {
+            risky = YES;
+            [warnings addObject:[NSString stringWithFormat:@"target 0x%llx is inside stub section %@ (allow_stub:true)", checkAddr, section ?: @"stub"]];
+        }
+
+        AnalysisAddressInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        if (analysis_address_info(checkAddr, &ai) == 0) {
+            if (ai.has_function && ai.function_start && ai.function_start != ai.normalized_address) {
+                uint64_t funcRva = loadBase ? (ai.function_start - loadBase) : 0;
+                if (!allowMid) {
+                    return tool_err([NSString stringWithFormat:
+                        @"refusing mid-function inline hook: 0x%llx is +0x%llx inside %s (function_start=0x%llx, rva=0x%llx). Possible stale ASLR address; pass function_start or image+rva/vmaddr, or set allow_mid_function:true",
+                        checkAddr, ai.function_offset, ai.symbol[0] ? ai.symbol : "function", ai.function_start, funcRva]);
+                }
+                risky = YES;
+                [warnings addObject:[NSString stringWithFormat:@"mid-function inline hook (+0x%llx inside %s)", ai.function_offset, ai.symbol]];
+            }
+            if (usedRawAddr && !ai.has_symbol) {
+                risky = YES;
+                [warnings addObject:@"raw absolute address without exact symbol; address shifts on app restart (ASLR) — prefer image + rva/vmaddr"];
+            }
+            if (ai.function_start) extra[@"function_start"] = [NSString stringWithFormat:@"0x%llx", ai.function_start];
+            if (ai.symbol[0]) extra[@"resolved_symbol"] = @(ai.symbol);
+        } else if (usedRawAddr) {
+            risky = YES;
+            [warnings addObject:@"raw absolute address could not be matched to a known symbol/function start"];
+        }
+
+        if (located) {
+            extra[@"resolved_image"] = imgPath.lastPathComponent ?: imgPath;
+            extra[@"in_app_bundle"] = @(inAppBundle);
+            if (section.length) extra[@"section"] = section;
+            if (loadBase) extra[@"rva"] = [NSString stringWithFormat:@"0x%llx", checkAddr - loadBase];
+            extra[@"vmaddr"] = [NSString stringWithFormat:@"0x%llx", (uint64_t)((int64_t)checkAddr - slide)];
+        }
+        if (usedRvaOrVmaddr) extra[@"address_mode"] = args[@"vmaddr"] ? @"vmaddr" : @"rva";
+    }
+
+    NSString *warnText = warnings.count ? [warnings componentsJoinedByString:@"; "] : nil;
+    return dh_install_hook_ex(args, DH_HOOK_INLINE, module.UTF8String, symbol.UTF8String, address, label, risky, extra, warnText);
 }
 
 // trace_function — QBDI 指令级 trace（一次显式函数调用 + 有界指令记录）。
@@ -263,6 +480,13 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
                      : (info[i].kind == DH_HOOK_INLINE ? @"inline" : @"import"),
             @"name":    info[i].name ? @(info[i].name) : @"",
             @"hits":    @(info[i].hits),
+            @"hits_since_install": @(info[i].hits_since_install),
+            @"max_hits": @(info[i].max_hits),
+            @"sample_every": @(info[i].sample_every ?: 1),
+            @"auto_paused": info[i].auto_paused ? @YES : @NO,
+            @"partial": info[i].auto_paused ? @YES : @NO,
+            @"spill_to_file": info[i].spill_to_file ? @YES : @NO,
+            @"risky_target": info[i].risky_target ? @YES : @NO,
             @"enabled": info[i].enabled ? @YES : @NO,
             @"retired": info[i].retired ? @YES : @NO,
             @"capture_return": info[i].capture_return ? @YES : @NO,
@@ -270,6 +494,9 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
             @"capture_multi":  info[i].capture_multi[0] ? @(info[i].capture_multi) : @"",
             @"capture_ret_multi": info[i].capture_ret_multi[0] ? @(info[i].capture_ret_multi) : @"",
         } mutableCopy];
+        if (info[i].arg_contains[0]) h[@"arg_contains"] = @(info[i].arg_contains);
+        if (info[i].original_imp) h[@"original_imp"] = [NSString stringWithFormat:@"0x%llx", info[i].original_imp];
+        if (info[i].target_address) h[@"target_address"] = [NSString stringWithFormat:@"0x%llx", info[i].target_address];
         if (info[i].kind == DH_HOOK_METHOD) {
             h[@"declared_args"] = @(info[i].method_arg_count);
             h[@"argument_mapping"] = info[i].method_simple_gpr ? @"simple-gpr" : @"unsupported-signature";
@@ -306,22 +533,46 @@ static NSDictionary *tool_unhook(NSDictionary *args) {
     int n = dh_thunk_list(info, DH_THUNK_COUNT);
     const char *kind = "unknown";
     BOOL retired = NO;
+    BOOL riskyTarget = NO;
     for (int i = 0; i < n; i++) {
         if (info[i].slot != slot.intValue) continue;
         kind = info[i].kind == DH_HOOK_METHOD ? "method"
              : (info[i].kind == DH_HOOK_INLINE ? "inline" : "import");
         retired = info[i].retired ? YES : NO;
+        riskyTarget = info[i].risky_target ? YES : NO;
         break;
     }
-    BOOL restored = hard && (strcmp(kind, "inline") == 0 || strcmp(kind, "method") == 0);
-    NSString *note = hard
-        ? (restored
-            ? @"原函数入口/IMP 已恢复；槽位 retired，不再复用。Dobby 蹦床保留以避免在途线程 use-after-free，属于有界泄漏。"
-            : @"hard unhook 对 fishhook import hook 不适用，已保持软停。")
-        : @"recording stopped; the thunk keeps forwarding transparently (slot not reclaimed).";
-    return tool_ok(@{@"slot": slot, @"enabled": @NO, @"hard": hard ? @YES : @NO,
-                     @"kind": @(kind), @"restored": restored ? @YES : @NO,
-                     @"retired": retired ? @YES : @NO, @"note": note});
+    BOOL isInline = (strcmp(kind, "inline") == 0);
+    BOOL isMethod = (strcmp(kind, "method") == 0);
+    BOOL hardSupported = isMethod;
+    BOOL restored = hard && isMethod && retired;
+    BOOL relaunchRequired = !restored;
+    NSString *note = nil;
+    if (isInline) {
+        note = @"Inline hook recording stopped (soft unhook), but original entry bytes are NOT restored without thread quiescence (hard_unhook_supported=false). Call relaunch_app to completely clear the patch.";
+    } else if (isMethod) {
+        note = restored
+            ? @"Original ObjC IMP restored; slot retired."
+            : @"Method hook recording stopped (soft unhook; thunk still forwards). Pass hard:true to restore the original IMP, or relaunch_app to clear.";
+    } else {
+        note = @"Import hook recording stopped (soft unhook; hard_unhook_supported=false). Call relaunch_app to restore original GOT bindings.";
+    }
+    NSMutableDictionary *res = [@{
+        @"slot": slot,
+        @"enabled": @NO,
+        @"hard": hard ? @YES : @NO,
+        @"kind": @(kind),
+        @"hard_unhook_supported": hardSupported ? @YES : @NO,
+        @"restored": restored ? @YES : @NO,
+        @"retired": retired ? @YES : @NO,
+        @"relaunch_required_to_clear": relaunchRequired ? @YES : @NO,
+        @"note": note,
+    } mutableCopy];
+    if (isInline && riskyTarget) {
+        res[@"warning"] = @"WARNING: This inline hook targeted a non-symbol or non-function-start address. Because the inline patch remains in memory after soft unhook, call relaunch_app immediately to restore clean code.";
+        res[@"recommended_action"] = @"relaunch_app";
+    }
+    return tool_ok(res);
 }
 
 

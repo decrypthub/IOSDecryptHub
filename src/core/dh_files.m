@@ -176,8 +176,20 @@ NSDictionary *dh_files_list_dict(NSString *relPath, NSError **err) {
 }
 
 NSDictionary *dh_files_preview_dict(NSString *relPath, NSUInteger limit, NSError **err) {
-    if (limit == 0) limit = 65536;
-    if (limit > 512 * 1024) limit = 512 * 1024;
+    return dh_files_read_dict(relPath, 0, limit, @"auto", err);
+}
+
+NSDictionary *dh_files_read_dict(NSString *relPath, NSUInteger offset, NSUInteger limit,
+                                 NSString *encoding, NSError **err) {
+    NSString *enc = encoding.length ? encoding : @"auto";
+    BOOL rawMode = [enc isEqualToString:@"base64"] || [enc isEqualToString:@"hex"];
+    if (!rawMode && ![enc isEqualToString:@"auto"]) {
+        if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"encoding 仅支持 auto / base64 / hex"}];
+        return nil;
+    }
+    if (limit == 0) limit = rawMode ? 262144 : 65536;
+    NSUInteger maxCap = rawMode ? (256 * 1024) : (512 * 1024);
+    if (limit > maxCap) limit = maxCap;
 
     int saved = dh_in_hook; dh_in_hook = 1;
     NSDictionary *out = nil;
@@ -198,13 +210,40 @@ NSDictionary *dh_files_preview_dict(NSString *relPath, NSUInteger limit, NSError
         unsigned long long total = attrs ? [(NSNumber *)attrs[NSFileSize] unsignedLongLongValue] : 0;
         NSData *data = [NSData dataWithContentsOfFile:abs options:NSDataReadingMappedIfSafe error:err];
         if (!data) return nil;
-        BOOL truncated = data.length > limit;
-        NSData *slice = truncated ? [data subdataWithRange:NSMakeRange(0, limit)] : data;
+        if (offset > data.length) {
+            if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"offset 超过文件长度"}];
+            return nil;
+        }
+        NSUInteger avail = data.length - offset;
+        NSUInteger take = MIN(avail, limit);
+        BOOL truncated = (offset + take) < data.length;
+        NSData *slice = take ? [data subdataWithRange:NSMakeRange(offset, take)] : [NSData data];
+
+        if (rawMode) {
+            NSMutableDictionary *rawOut = [@{
+                @"path":      rel,
+                @"size":      @(total),
+                @"offset":    @(offset),
+                @"bytes":     @(take),
+                @"truncated": @(truncated),
+                @"format":    enc,
+                @"encoding":  enc,
+            } mutableCopy];
+            if ([enc isEqualToString:@"base64"]) {
+                rawOut[@"base64"] = [slice base64EncodedStringWithOptions:0] ?: @"";
+            } else {
+                rawOut[@"hex"] = DHHexFromData(slice);
+            }
+            if (truncated) rawOut[@"next_offset"] = @(offset + take);
+            out = rawOut;
+            return out;
+        }
+
         NSString *name = [rel lastPathComponent];
         NSString *text = nil;
         NSString *format = @"text";
         // 二进制 plist (如 iOS App 的 Info.plist) 自动转成可读 XML 文本预览。
-        if ([[name pathExtension].lowercaseString isEqualToString:@"plist"] &&
+        if (offset == 0 && [[name pathExtension].lowercaseString isEqualToString:@"plist"] &&
             data.length >= 8 && memcmp(data.bytes, "bplist00", 8) == 0) {
             id plistObj = [NSPropertyListSerialization propertyListWithData:data
                                                                     options:NSPropertyListImmutable
@@ -235,13 +274,19 @@ NSDictionary *dh_files_preview_dict(NSString *relPath, NSUInteger limit, NSError
             text = DHHexDumpFromData(slice);
             if (!text.length) text = @"";
         }
-        out = @{
+        NSMutableDictionary *res = [@{
             @"path":      rel,
             @"size":      @(total),
+            @"offset":    @(offset),
+            @"bytes":     @(take),
             @"truncated": @(truncated),
             @"format":    format,
             @"text":      text,
-        };
+        } mutableCopy];
+        if (truncated && ![format isEqualToString:@"plist_xml"]) {
+            res[@"next_offset"] = @(offset + take);
+        }
+        out = res;
     } @finally {
         dh_in_hook = saved;
     }
