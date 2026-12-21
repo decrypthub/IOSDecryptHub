@@ -1,20 +1,18 @@
 # IOSDecryptHub · Jailbreak edition
 
-> Current builds are jailbreak-only: rootless / RootHide. `make` builds the internal rootless Agent; `make deb` builds complete packages. The phone exposes the domain device API; standard MCP belongs to `idh-cli` on the computer. There is no dev/TrollStore product, phone MCP server, embedded full analysis page, or floating UI in this tree. See [native boundaries](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md). Older dated sections are historical, not compatibility build routes.
+> Current builds are jailbreak-only: rootless / RootHide. `make` builds the internal rootless Agent; `make deb` builds complete packages. The phone exposes the domain device API (`idh.device/1`); standard MCP and CLI live in this repository under [`cli/`](cli/README.en.md) (PyPI `ios-decrypt-hub`). There is no dev/TrollStore product, phone MCP server, embedded full analysis page, or floating UI in this tree. See [native boundaries](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md).
 
-An independent jailbreak runtime-analysis project for rootless / RootHide iOS devices. The product is one complete deb containing a persistent daemon, a phone Manager app, an injection loader and the Agent, updated together through an APT repository.
+An AI-Agent-first jailbreak runtime forensics and reverse-engineering toolkit for rootless / RootHide iOS devices (iOS 15+). The device ships as one complete `.deb` containing the persistent `idhjd` daemon, native Manager app, lightweight injection Loader, and in-process Agent, updated together through the signed APT repository at [ios.decrypthub.com](https://ios.decrypthub.com/).
 
-The [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore) is a separate project. Each project maintains its own main branch, versions and releases.
+The [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore) is a separate project. Each project maintains its own `main` branch, versions, and releases.
 
-This is the canonical jailbreak repository under the decrypthub organization. On 2026-11-16, development from IOSDecryptHubJB was consolidated here while retaining the original repository's history, stars, issues, tags and releases. See the [consolidation notes](./docs/REPOSITORY_CONSOLIDATION_2026-11-16.md).
+This is the canonical jailbreak repository under the `decrypthub` organization. On 2026-11-16, development from `IOSDecryptHubJB` was consolidated here (see [consolidation notes](./docs/REPOSITORY_CONSOLIDATION_2026-11-16.md)); on 2026-12-21, `decrypthub/idh-cli` was merged into [`cli/`](cli/README.en.md) with full Git history and a single shared `contracts/idh-device-v1.json`.
 
-The Manager enables or disables injection per app and shows both saved policy and the actual running state. The daemon continues without the Manager UI; the target app follows its ordinary lifecycle. The phone owns storage, bounded analysis, web and MCP services. A PC is optional.
+## Current release & usage
 
-The injected dylib remains an internal build artifact. Users do not download, compile, select or update it separately. Package managers such as Sileo / Zebra perform complete-package updates.
-
-**Source and released packages have different versions.** Main contains 1.28.28 development code, including Inline Hook, QBDI Trace and runtime-operation work; see [Progress](./docs/PROGRESS.md) for validation and limitations. This repository consolidation does not publish a new 1.28.x package. The persistent analysis service, Manager redesign and scope architecture remain roadmap items.
-
-The existing [v1.27.6 complete packages](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v1.27.6) have moved here with identical bytes. The website and APT source remain [ios.decrypthub.com](https://ios.decrypthub.com/), with the same package ID and signing trust. Older releases remain available. Submit jailbreak issues to [this repository](https://github.com/decrypthub/IOSDecryptHub/issues).
+- **Device complete packages ([v2.0.5](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.5))**: Rootless (`iphoneos-arm64`) and RootHide (`iphoneos-arm64e`), `contractVersion: 4`, available via Sileo / Zebra from `https://ios.decrypthub.com/`.
+- **Desktop CLI & MCP gateway ([`ios-decrypt-hub 2.0.3`](https://pypi.org/project/ios-decrypt-hub/2.0.3/))**: install with `uv tool install ios-decrypt-hub` or `pip install -U ios-decrypt-hub`, connect via USB (`idh connect usb`) or opt-in LAN, run `idh doctor`, and attach `idh mcp` to your AI client. See [`cli/QUICKSTART.md`](cli/QUICKSTART.md).
+- **Issues & feedback**: [GitHub Issues](https://github.com/decrypthub/IOSDecryptHub/issues). For TrollStore devices, use [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore).
 
 For a fresh macOS checkout, prepare the iOS analysis libraries before building complete packages (Xcode and network access are required):
 

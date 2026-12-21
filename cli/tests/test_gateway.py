@@ -198,7 +198,8 @@ def test_gateway_instructions_define_agent_workflow_without_semantic_orchestrati
     assert "ask the user" in instructions
     assert "idh_get_tool_schema" in instructions
     assert "same-window co-occurrence" in instructions
-    assert "symbolicate.symbol_source" in instructions
+    assert "symbolicate.kind" in instructions
+    assert "symbol_source" in instructions
     assert "scan.coverage_complete" in instructions
     assert "export_events" in instructions
     assert "cursor.snapshot_until_seq" in instructions
