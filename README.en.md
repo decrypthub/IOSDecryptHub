@@ -1,6 +1,8 @@
 # IOSDecryptHub · Jailbreak edition
 
-> Current builds are jailbreak-only: rootless / RootHide. `make` builds the internal rootless Agent; `make deb` builds complete packages. The phone exposes the domain device API (`idh.device/1`); standard MCP and CLI live in this repository under [`cli/`](cli/README.en.md) (PyPI `ios-decrypt-hub`). There is no dev/TrollStore product, phone MCP server, embedded full analysis page, or floating UI in this tree. See [native boundaries](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md).
+[中文](README.md) | **English**
+
+> Current builds are jailbreak-only: rootless / RootHide. `make` builds the internal rootless Agent; `make deb` builds complete packages. The phone exposes the domain device API (`idh.device/1`); standard MCP and CLI live in this repository under [`cli/`](cli/README.en.md) (PyPI `ios-decrypt-hub`). There is no dev/TrollStore product, phone MCP server, embedded full analysis page, or floating UI in this tree. See [native boundaries](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md). Sibling projects: [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub) · [IOSDecryptHub TrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore).
 
 An AI-Agent-first jailbreak runtime forensics and reverse-engineering toolkit for rootless / RootHide iOS devices (iOS 15+). The device ships as one complete `.deb` containing the persistent `idhjd` daemon, native Manager app, lightweight injection Loader, and in-process Agent, updated together through the signed APT repository at [ios.decrypthub.com](https://ios.decrypthub.com/).
 
