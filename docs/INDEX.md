@@ -10,5 +10,6 @@
 | Manager、scope 与加载 | app/、src/loader.m、[Manager说明](MANAGER_UI.md) |
 | Hook、Trace 与调用流 | [Hook设计](HOOK_AND_TRACE_DESIGN.md)、src/core/、src/trace/ |
 | 完整包与 LAN 监听 | Makefile、build_deb.sh、daemon/idh_http_listener.inc.m、[监听合同与门禁](LISTENER_BOUNDARY.md) |
+| 电脑端 CLI 与 MCP 网关 | [cli/README.md](../cli/README.md)、[cli/docs/INDEX.md](../cli/docs/INDEX.md)、cli/src/idh/ |
 
 独立检出时从本页和 README 定位；聚合库提供精确文件、符号与定向验证。源码存在、主线合并或旧验收记录都不代替当前环境的实测。

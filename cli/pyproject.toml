@@ -24,8 +24,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://ios.decrypthub.com/"
-Repository = "https://github.com/decrypthub/idh-cli"
-Issues = "https://github.com/decrypthub/idh-cli/issues"
+Repository = "https://github.com/decrypthub/IOSDecryptHub"
+Issues = "https://github.com/decrypthub/IOSDecryptHub/issues"
 
 [project.scripts]
 idh = "idh.cli:main"

@@ -16,16 +16,22 @@ metadata = (root / 'pyproject.toml').read_text(encoding='utf-8')
 version = re.search(r'^version\s*=\s*"([^"]+)"', metadata, re.M).group(1)
 if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[\w.-]+)?', version):
     raise SystemExit('Unsupported component version')
-repository = f'decrypthub/{plugin}-cli'
+repository = 'decrypthub/IOSDecryptHub' if plugin == 'idh' else 'decrypthub/AndroidDecryptHub'
 commit = None
 git_dirty = None
 # An exported source directory must never borrow a surrounding/unrelated .git.
+# Allow either a standalone repo root or the canonical in-repo `<repo>/cli` checkout.
 # Git metadata is optional; the exact packaged file manifest is always authoritative.
+git_root_candidates = []
 if (root / '.git').exists():
+    git_root_candidates.append(root.resolve())
+elif root.name == 'cli' and (root.parent / '.git').exists() and (root.parent / 'contracts' / 'idh-device-v1.json').is_file():
+    git_root_candidates.append(root.parent.resolve())
+if git_root_candidates:
     try:
         top = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=root, text=True,
                                       stderr=subprocess.DEVNULL).strip()
-        if pathlib.Path(top).resolve() != root.resolve():
+        if pathlib.Path(top).resolve() not in git_root_candidates:
             raise ValueError('Git root does not match component source')
         observed = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True,
                                            stderr=subprocess.DEVNULL).strip()

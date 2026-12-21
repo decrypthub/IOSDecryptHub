@@ -16,7 +16,7 @@ from .configuration_paths import settings_path, config_path, SETTINGS_PATH_ENV
 SETTINGS_VERSION = 1
 
 DEFAULT_PROMPT_REGISTRY = (
-    "https://raw.githubusercontent.com/decrypthub/idh-cli/main/src/idh/prompts/index.json"
+    "https://raw.githubusercontent.com/decrypthub/IOSDecryptHub/main/cli/src/idh/prompts/index.json"
 )
 
 DEFAULTS: dict[str, Any] = {

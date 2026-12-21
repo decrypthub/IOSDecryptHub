@@ -153,13 +153,13 @@ PYTHONPATH=src python -m pytest tests -q
 
 Windows需用相应的环境变量设置方式。本仓不再包含 Vue/Vite 面板源码或 `panel.html` 打包资源。
 
-架构与团队计划：`docs/ARCHITECTURE_DECOUPLING_2026-11-28.md`。权威领域契约：`contracts/idh-device-v1.json`（与设备仓版本化副本一致）。设备核心/CLI应用服务/MCP适配/前端分别承担职责，不跨仓源码相对导入或共享可写依赖。每个提交附责任、测试层级和未验证项；主机fixture不能当作实机结果。
+架构与团队计划：`docs/ARCHITECTURE_DECOUPLING_2026-11-28.md`。权威领域契约：`../contracts/idh-device-v1.json`（主仓唯一真源，与手机端 `idhjd` 共用）。设备核心/CLI应用服务/MCP适配分别承担职责，不共享可写依赖。每个提交附责任、测试层级和未验证项；主机fixture不能当作实机结果。
 
 ## 自我更新与发布
 
 CLI自更新只更新CLI本身，不绕过系统包管理器安装手机组件。手机与电脑需按匹配合同交付；开发验收使用`--no-auto-update`防止外部版本干扰。默认不自动推 main、发 PyPI/APT/Release 或修改全局安装；对外发布需用户明确授权。
 
-项目：https://github.com/decrypthub/idh-cli
+项目：https://github.com/decrypthub/IOSDecryptHub（`cli/` 目录，原 `decrypthub/idh-cli` 已并入主仓）
 官网：https://ios.decrypthub.com/
 
 ## 当前格式，不做旧产品兼容

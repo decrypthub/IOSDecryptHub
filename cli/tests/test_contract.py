@@ -96,7 +96,12 @@ def test_frozen_device_contract_and_wire_budgets_match_current_client():
     from pathlib import Path
     from idh import __version__
     from idh.device_api import PROTOCOL, DEVICE_PATH, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES
-    contract = json.loads((Path(__file__).parents[1] / "contracts/idh-device-v1.json").read_text(encoding="utf-8"))
+    contract_candidates = [
+        Path(__file__).parents[2] / "contracts/idh-device-v1.json",
+        Path(__file__).parents[1] / "contracts/idh-device-v1.json",
+    ]
+    contract_path = next(p for p in contract_candidates if p.is_file())
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
     assert contract["contract"] == DEVICE_PRODUCT_CONTRACT and contract["cliVersion"] == __version__
     assert contract["protocol"] == PROTOCOL and contract["endpoint"] == "POST " + DEVICE_PATH
     assert contract["bounds"] == {"requestBytes": MAX_REQUEST_BYTES, "responseBytes": MAX_RESPONSE_BYTES}

@@ -8,6 +8,8 @@ class ComponentBuildTest(unittest.TestCase):
    with zipfile.ZipFile(archive) as bundle:
     manifest=json.loads(bundle.read('component.json'))
     self.assertEqual(manifest['runtime'],'python');self.assertEqual(manifest['platform'],'any')
+    self.assertEqual(manifest['source']['repository'],'decrypthub/IOSDecryptHub')
+    self.assertRegex(manifest['source']['commit'] or '',r'^[0-9a-f]{40}$')
     self.assertEqual(set(bundle.namelist()),{'component.json'}|{f['path'] for f in manifest['files']})
     self.assertEqual(manifest['source']['contentSha256'],hashlib.sha256(json.dumps(manifest['files'],sort_keys=True,separators=(',', ':')).encode()).hexdigest())
     for file in manifest['files']:

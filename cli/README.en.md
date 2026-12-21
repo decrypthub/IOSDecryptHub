@@ -50,7 +50,7 @@ CLI and MCP share bounded fixed-sequence archive traversal, cancellation, errors
 
 ## Development
 
-See `docs/ARCHITECTURE_DECOUPLING_2026-11-28.md` and `contracts/idh-device-v1.json`. Run source-scoped Python tests with `PYTHONPATH=src`. The repository no longer contains Vue/Vite panel sources or a bundled `panel.html`. Host fixtures do not establish physical-device acceptance.
+See `docs/ARCHITECTURE_DECOUPLING_2026-11-28.md` and `../contracts/idh-device-v1.json`. Run source-scoped Python tests with `PYTHONPATH=src`. The repository no longer contains Vue/Vite panel sources or a bundled `panel.html`. Host fixtures do not establish physical-device acceptance.
 
 Use `--no-auto-update` during candidate verification. By default it does not publish a Release/APT/PyPI version, push main or modify global installations; external releases require explicit user authorization.
 

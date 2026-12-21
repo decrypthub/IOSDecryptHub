@@ -1,6 +1,6 @@
 # IOSDecryptHub · 越狱版
 
-> 当前构建仅 rootless / RootHide；默认 `make` 构建 rootless 内部 Agent，`make deb` 构建两类完整包。手机只提供领域能力 API，标准 MCP 由电脑 `idh-cli` 提供；本仓不再包含 dev/TrollStore 产品、手机 MCP、进程完整网页或浮窗。构建与领域入口见 [原生边界](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md)。下文带旧版本日期的记录用于追溯，不是兼容构建入口。
+> 当前构建仅 rootless / RootHide；默认 `make` 构建 rootless 内部 Agent，`make deb` 构建两类完整包。手机只提供领域能力 API，标准 MCP 由本仓 [`cli/`](cli/README.md)（PyPI `ios-decrypt-hub`，原 `decrypthub/idh-cli` 已并入主仓）提供；本仓不再包含 dev/TrollStore 产品、手机 MCP、进程完整网页或浮窗。构建与领域入口见 [原生边界](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md)。下文带旧版本日期的记录用于追溯，不是兼容构建入口。
 
 独立的 iOS 越狱运行时分析项目。面向 rootless / RootHide，以一个 deb 整包交付常驻守护程序、手机 Manager UI、注入 Loader 与 Agent 引擎，支持通过 APT 越狱源统一更新。
 
@@ -10,7 +10,7 @@
 
 ## 当前版本与使用
 
-IOSDecryptHub 是一把面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器：手机端以常驻服务 `idhjd` + App 内采集引擎提供加解密审计、Hook、Trace、反汇编、文件、符号与砸壳能力，电脑端通过 `idh-cli` 将全部逆向与分析能力直接交给 AI Agent（标准 MCP + CLI）。
+IOSDecryptHub 是一把面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器：手机端以常驻服务 `idhjd` + App 内采集引擎提供加解密审计、Hook、Trace、反汇编、文件、符号与砸壳能力，电脑端通过本仓 [`cli/`](cli/README.md)（PyPI `ios-decrypt-hub`）将全部逆向与分析能力直接交给 AI Agent（标准 MCP + CLI）。
 
 [v2.0.2 完整包](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.2) 提供 Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）两种架构（iOS 15+）。添加 [签名 APT 源](https://ios.decrypthub.com/) 并在 Sileo 或 Zebra 安装或更新 `IOSDecryptHub`，Manager、Loader、daemon、Agent 与资源随整包同步更新。
 
