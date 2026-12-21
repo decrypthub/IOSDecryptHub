@@ -13,9 +13,9 @@
 ## 本机实跑（仅 host / 结构门禁）
 
 ```powershell
-python X:/Project/github/DecryptHub-all/.worktrees/idh-lan-network-20261128/tests/network_capture_source_test.py
-python X:/Project/github/DecryptHub-all/.worktrees/idh-lan-network-20261128/tests/network_lan_echo_test.py
-& C:/Strawberry/c/bin/gcc.exe -std=c11 -Wall -Wextra -Werror -O2 X:/Project/github/DecryptHub-all/.worktrees/idh-lan-network-20261128/tests/network_stream_state_test.c -o NETWORK_EVIDENCE/network_stream_state_test.exe
+python tests/network_capture_source_test.py
+python tests/network_lan_echo_test.py
+& gcc -std=c11 -Wall -Wextra -Werror -O2 tests/network_stream_state_test.c -o NETWORK_EVIDENCE/network_stream_state_test.exe
 ```
 
 结构门禁只证明接线存在；纯 C 测试执行生产相同状态/有界复制 helper；真实 socket 测试核对 chunked、短分片、固定/大二进制、307 独立请求、WS 多消息/空消息/text/binary/ping/fragment/close/drop。均不能替代 iOS 导入槽或双机验收。

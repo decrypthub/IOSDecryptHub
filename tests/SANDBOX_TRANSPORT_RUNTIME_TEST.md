@@ -60,7 +60,7 @@ root 按**既有批准的诊断签名与 installed-bootstrap 执行路径**签�
 
 ## 真正旧版来源
 
-root 提供原件：`X:/Project/github/DecryptHub-all/IDH/_scratch/idh-closeout-20261128-01/lan-finalization-20261128-01/container-transport-before-staging.m`。
+root 提供原件：`<local-staging>/container-transport-before-staging.m`。
 
 SHA256 `dc432fb9e07c2304f1f34f079c5b260bcb1869b7277165c62b5c8cb55219b967`，6471 B。逐字节副本与相对依赖位于 `network-evidence/transport-runtime/baseline/`。我最先保存的 `idh_container_transport.pre-staging.m` 名字有误，它已是新版；metadata 有显式更正，**不得**当旧反例。
 

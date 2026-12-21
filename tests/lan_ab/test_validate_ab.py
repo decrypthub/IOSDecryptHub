@@ -33,7 +33,7 @@ def fixture():
     for phase, pid in (('A', 1001), ('B', 1002)):
         config = {'schema': 1, 'phase': phase, 'token': 'SYNTHETIC_NO_DEVICE', 'durationSeconds': 15,
             'manifestSHA256': mh, 'componentUUIDs': copy.deepcopy(manifest['componentUUIDs']),
-            'lanURL': 'http://192.168.200.1:12345/READ_ONLY_SYNTHETIC'}
+            'lanURL': 'http://192.168.1.10:12345/READ_ONLY_SYNTHETIC'}
         identity = {'bundleID': 'com.taisuii.cryptotesthost', 'executablePath': BASE, 'home': '/SYNTHETIC/container',
                     'pid': pid, 'uid': 501, 'euid': 501, 'processStart': str(pid) + '.000000', 'diagnosticBuild': True}
         images = [{'path': BASE, 'uuid': MAIN, 'address': '0x100000000'}, {'path': '/SYNTHETIC/IOSDecryptHubLoader.dylib', 'uuid': LOADER, 'address': '0x180000000'}]
@@ -215,7 +215,7 @@ class ABTests(unittest.TestCase):
         self.assert_rejected(lambda a,b,l,*_: l['originalBackup'].update(restoreOnDisposableCopyVerified=False))
 
     def test_input_changed_rejected(self):
-        self.assert_rejected(lambda a,b,*_: b['config'].update(lanURL='http://192.168.200.2/x'), 'identical token/input')
+        self.assert_rejected(lambda a,b,*_: b['config'].update(lanURL='http://192.168.1.20/x'), 'identical token/input')
 
     def test_non_LAN_credential_redirect_targets_rejected(self):
         for url in ['http://example.com/', 'http://127.0.0.1/', 'http://169.254.1.1/', 'http://224.0.0.1/', 'http://root:pw@192.168.1.1/', 'http://192.168.1.1/#fragment', 'file:///tmp/a', 'http://[::1]/', 'http://192.168.1.1:99999/']:

@@ -187,7 +187,7 @@ RootHide本地落盘根因为mobile优先Documents不可写，已用真实I/O选
 
 ## 2026-11-26：进程内工具端口默认只绑回环（1.28.52 之后，未发布）
 
-- 注入进程自带的 HTTP 服务（越狱包 `8089..8108`）原本 bind `0.0.0.0`，还带通配 ACAO，没有任何鉴权，等于把文件、符号、Dump 和事件接口开给同网段任何人。改动前实测：Windows 直连 `http://192.168.200.148:8089/` 返回 200 和完整面板 HTML。
+- 注入进程自带的 HTTP 服务（越狱包 `8089..8108`）原本 bind `0.0.0.0`，还带通配 ACAO，没有任何鉴权，等于把文件、符号、Dump 和事件接口开给同网段任何人。改动前实测：Windows 直连 `http://192.168.1.11:8089/` 返回 200 和完整面板 HTML。
 - 现在越狱变体（`DH_DEVICE_SESSIONS`）跟随 `idhjd` 的口径：默认只绑 `127.0.0.1`，`idhjd` 的 `listen-remote` 标记（`src/session/idh_session_ipc.m` 的 `IDHSessionRemotePath`，不再另写字面量）存在才放开局域网。巨魔版没有守护进程、端口就是产品入口，保持监听局域网不变。
 - 同时删掉通配 ACAO 与 `Allow-Headers: *` 预检：面板由本服务同源吐出，不需要跨源授权；留着它等于给设备上任何网页/WebView 一条跨源读 key/iv/明文的通道。响应里不再有任何 `Access-Control-Allow-*`，同机网页跨源 GET/预检会被浏览器拦掉（本项按代码与同源关系判定，没有做浏览器侧真机复验）。
 - `/api/stats` 和 MCP `get_stats` 增加 `port` / `listen`（`loopback` | `any`）；`port` 才是「服务有没有起来」的判据，`listen` 只表示绑定策略。

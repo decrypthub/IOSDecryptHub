@@ -7,8 +7,8 @@
 # 因此设备侧可以全程无人值守（不需要手点屏幕）。
 #
 # 用法:
-#   ./scripts/device_install.sh --host 192.168.200.162                 # rootless
-#   ./scripts/device_install.sh --host 192.168.200.148 --prefix ""      # roothide（jbroot = /）
+#   ./scripts/device_install.sh --host 192.168.1.10                 # rootless
+#   ./scripts/device_install.sh --host 192.168.1.11 --prefix ""      # roothide（jbroot = /）
 #   ./scripts/device_install.sh --host IP --pkg <deb> --enable --launch
 #
 # 选项:

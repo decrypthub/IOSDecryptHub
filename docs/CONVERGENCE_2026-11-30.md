@@ -23,19 +23,19 @@
 - `refs/heads/fix/idh-unwind-proc-range-abi-20261128`：`b24419f68022dc3016889f37dc3a5ecf632a9fc6`。
 - `refs/heads/main`：`4095347b4841b79d542f63b9e1ccdb5f3e493bd0`。
 - `refs/heads/test/idh-v23-owned-fixture-20261128`：`272dbaa1215542c1fdc94d05b5be90d14cf703b5`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-export-review-20261128`：`b79419fbc3d7bcf3d2bcff1e31c1380e7664dab2`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-clear-recheck-r2-ce06108-20261128`：`5f6164748a7549d47c2a7dbe231c2ec5a9447d3e`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-clear-recheck-r3-71fec629-20261128`：`a6d179a7cd456d6e34a0a62ad77f532ecd9e8f2c`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-clear-recheck-r4-f9528b6-20261128`：`cb461f45823f90c0309e29958032d7f0afc8f694`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-clear-recheck-r5-e3914d28-20261128`：`e342eb9ef4bb6c6e845eb9d0a745948264907da3`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-clear-review-4650572-20261128`：`4650572d901f405bcc45410596a003b24151751b`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-final-corrections-fbad1b7-20261128`：`9753f192a16b184e51e7126ba1a83b1844825cd6`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-independent-ui-abi-review-20261128`：`7fa376ee6d6ec529927afc1a2e318317de1ad221`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-lan-arch-20261128`：`22c34b1e57c258afddaa63272c3fea1a5a7ea6b6`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-lan-final-native-20261128`：`22c34b1e57c258afddaa63272c3fea1a5a7ea6b6`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-lan-network-20261128`：`22c34b1e57c258afddaa63272c3fea1a5a7ea6b6`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-phase30-handlers-20261128`：`a4cda2a8242d2b64455d11ae05de6509980b3fc4`。
-- `detached:X:/Project/github/DecryptHub-all/.worktrees/idh-shared-io-review-20261128`：`ddd62c5e46f2c99cc066e3e2129d256dd97274cc`。
+- `detached:<isolated-worktree>/idh-export-review-20261128`：`b79419fbc3d7bcf3d2bcff1e31c1380e7664dab2`。
+- `detached:<isolated-worktree>/idh-independent-clear-recheck-r2-ce06108-20261128`：`5f6164748a7549d47c2a7dbe231c2ec5a9447d3e`。
+- `detached:<isolated-worktree>/idh-independent-clear-recheck-r3-71fec629-20261128`：`a6d179a7cd456d6e34a0a62ad77f532ecd9e8f2c`。
+- `detached:<isolated-worktree>/idh-independent-clear-recheck-r4-f9528b6-20261128`：`cb461f45823f90c0309e29958032d7f0afc8f694`。
+- `detached:<isolated-worktree>/idh-independent-clear-recheck-r5-e3914d28-20261128`：`e342eb9ef4bb6c6e845eb9d0a745948264907da3`。
+- `detached:<isolated-worktree>/idh-independent-clear-review-4650572-20261128`：`4650572d901f405bcc45410596a003b24151751b`。
+- `detached:<isolated-worktree>/idh-independent-final-corrections-fbad1b7-20261128`：`9753f192a16b184e51e7126ba1a83b1844825cd6`。
+- `detached:<isolated-worktree>/idh-independent-ui-abi-review-20261128`：`7fa376ee6d6ec529927afc1a2e318317de1ad221`。
+- `detached:<isolated-worktree>/idh-lan-arch-20261128`：`22c34b1e57c258afddaa63272c3fea1a5a7ea6b6`。
+- `detached:<isolated-worktree>/idh-lan-final-native-20261128`：`22c34b1e57c258afddaa63272c3fea1a5a7ea6b6`。
+- `detached:<isolated-worktree>/idh-lan-network-20261128`：`22c34b1e57c258afddaa63272c3fea1a5a7ea6b6`。
+- `detached:<isolated-worktree>/idh-phase30-handlers-20261128`：`a4cda2a8242d2b64455d11ae05de6509980b3fc4`。
+- `detached:<isolated-worktree>/idh-shared-io-review-20261128`：`ddd62c5e46f2c99cc066e3e2129d256dd97274cc`。
 
 ## 验证边界
 
