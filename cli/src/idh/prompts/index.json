@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-16T09:45:00Z",
+  "updated_at": "2026-12-21T06:05:00Z",
   "instructions": "instructions.md",
   "skills": [
     {
@@ -22,7 +22,7 @@
       "title": "动态 Hook 与 QBDI 原调用现场 Trace",
       "description": "按导入符号 → ObjC 方法 → Inline Hook → QBDI 现场 Trace 由浅入深安全挂载观测与清理。",
       "file": "skills/dynamic-hook-and-trace.md",
-      "sha256": "49506e302fcc0f9bc04800dea2c00345d5d81360e840d3d71c4576fcfa7c64e8"
+      "sha256": "8968a4f9cf5661fb86bea255d00818fbb1a3d120c0827b37d714952258a9f29f"
     },
     {
       "name": "async-causal-chain",

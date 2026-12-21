@@ -1,3 +1,18 @@
+# 2026-12-21 v2.0.6 & idh-cli 2.0.4 稳定性、安全预检与可观测性收口（#1–#9 两批提交）
+
+- **第一批（commit `b6de191`）**：
+  - **#1 导入桩 `hook_inline` 硬拒绝**：安装前检测 `__stubs`/`__auth_stubs`/`__objc_stubs` 并在占 slot 前拒绝，回显解析出的 `stub_target` 与 `symbol` 引导改用 `hook_import`；同时在 `hook_inline` 安装回执中提示软卸载不还原 16B patch（需重启 App 彻底清空）。
+  - **#2 Agent 层自动补齐 `process_generation`**：`dh_session_agent.m` 对已由外层 `call[@"processGeneration"]` 校验通过的转发请求自动补齐必填内层 `process_generation`；`dh_capability_dispatch.m` 对只读操作误传 `$.process_generation` 明确提示改用 `processGeneration`；文档注明 `idh_list_capabilities`（CLI/MCP）与设备端 `/api/device` `capabilities.list` 的边界。
+  - **#3 `capture_memory` 截断回显与热调**：上限提升至 64KB（默认仍为 256B）；事件 `eventContext` 与 `detail` 显式回显 `captureLogicalLength`/`captureCapturedLength`/`captureTruncated`；`hook_inline` 支持传 `update_slot` 热调已有 slot 的 `capture_max_bytes`。
+  - **#5 mid-function 16B 预检**：`analysis_check_mid_function_patch` 在函数体内安装 inline hook 前反汇编被覆写的 16 字节，遇 PC-relative/分支指令（`cbz`/`cbnz`/`tbz`/`tbnz`/`b`/`b.cond`/`bl`/`adr`/`adrp`/`ldr literal` 等）或函数内存在跳入 `[addr+4, addr+16)` 的分支时直接拒绝并点名冲突指令。
+  - **#9 `fast_read` 独立读通道与并发门限**：daemon（`_domainRequests` 4→8）与 Agent 拆出 `fast_read`（并发 4）、`wait`（并发 1）、`ordinary`（并发 1）三通道，避免重调用期间阻塞 `query_events`/`get_event`/`get_stats` 等只读操作，并在 `busy` 响应回带 `lane`/`queue_depth`/`retry_after_ms`。
+- **第二批（commit `2f0130e`）**：
+  - **#6 `capture_multi` 放开 `x0`–`x28` 与细粒度报错**：入口允许 `x0`–`x28`（禁止 `x29`/`x30` FP/LR），按寄存器越界、长度超限、窗口数超限、语法错误拆出清晰原因。
+  - **#7 ASLR 漂移硬拒绝**：`hook_inline` 增补 `expected_symbol`/`expected_vmaddr`/`image_uuid` 校验并在回执返回当前 `image_uuid`；裸 `addr` 校验不匹配时在占 slot 前硬拒绝。
+  - **#8 Windows JSON 管道默认 ASCII 编码**：`idh` 在 Windows 非 TTY 管道输出自动启用 `ensure_ascii=True`，并保留 `--ensure-ascii` 显式开关。
+  - **#4 文档与预览补全**：`dh_event.m` 为 `payload.memory[]` 等 `hex` 对象附带有界 `asciiPreview`/`utf8Preview`；Schema 与技能文档补齐 `payload.returnValue` 示例与 dyld shared cache 需 `allow_external_image:true` 说明。
+- **验证边界**：Mac Xcode iOS SDK 双架构（Rootless + RootHide）构建、`capability_validation_test.py`（1002 例）、`capability_domains_test.py`（43/43）、`batch1_fixes_20261221_test.py`（9/9）、`batch2_fixes_20261221_test.py`（5/5）、`device_service_test.py`、`offline_app_recovery_test.py` 与 CLI 全量 `pytest`（203/203）全绿；真机回归待用户侧实装验证。
+
 # 2026-12-20 二进制分析/内存读取/事件查询体验与准确性收口（P1-6/7、P2-8/9/11/12、P3-14）
 
 - **P1-6（`disassemble_function` 导入桩与非代码段防护）**：`dh_macho_sections.h` 新增全段/节定位与 stub/code 判别；`analysis.m` 新增 `analysis_disassemble_stub` 并在启发式回退中同时识别 `ret`/`retaa`/`retab` 与开头 8 条内的 `br`/`braa` 桩跳转；`dh_capability_analysis.m` 对 `__stubs`/`__auth_stubs`/`__objc_stubs` 仅返回单桩指令（通常 3 条）并附带解析到的 `stub_target`/`symbol`，对数据段直接拒绝并提示改用 `read_memory`。
