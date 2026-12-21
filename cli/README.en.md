@@ -1,0 +1,59 @@
+# idh
+
+[中文](README.md) | **English**
+
+AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway for IOSDecryptHub. Jailbreak devices expose **idh.device/1** domain capabilities (crypto interception, hooking, tracing, disassembly, files, symbols, and dumping); the CLI hands all reverse-engineering and analysis capabilities directly to desktop agents and AI agents via standard MCP and scriptable CLI commands, without a human-operated desktop browser panel.
+
+## Product positioning
+
+IDH is built as a forensic and reverse-engineering powerhouse designed specifically for AI agents. Starting from PR [#11](https://github.com/decrypthub/idh-cli/pull/11), the desktop component removes the human-operated web panel and converges on MCP + CLI for desktop automation and AI clients (distinct from the runtime Agent injected into an iOS app).
+
+## Release 2.0.1
+
+CLI **2.0.1** matches jailbreak packages **2.0.x** (iOS 15+): product contract 3, IPC 3, device API 1, settings schema 2. Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support remains a separate product path.
+
+- **5-minute quickstart**: see [QUICKSTART.md](QUICKSTART.md) (`idh doctor`, Claude Code / Codex MCP setup, and real AI Agent prompt examples)
+- **7 built-in AI reverse-engineering & forensic skills**: inspect via `idh skills` or MCP `idh_list_skills` / `idh_get_skill` (auto-refreshed every 6h)
+
+The device owns configuration, injection scope, process identities and raw records. Manager uses the same service locally without a PC.
+
+## Install & update
+
+```bash
+uv tool install ios-decrypt-hub
+# or
+pip install --upgrade ios-decrypt-hub
+idh connect usb
+idh doctor
+```
+
+Run `idh doctor --check-update` for one-shot diagnostics, `idh update` to upgrade manually, or rely on the built-in PyPI update check (`idh status --json` also reports cached update availability without extra network latency).
+
+```text
+idh connect usb
+idh connect usb:<UDID>
+idh connect <HOST>:8088
+idh devices --json
+idh tools --target <CONNECTION_ID> --json
+idh call <CONNECTION_ID> get_injection_scope --json
+idh mcp --target <CONNECTION_ID>
+idh export <CONNECTION_ID> --bundle-id <BUNDLE_ID> --output <OUTPUT_JSON>
+```
+
+USB is preferred. LAN requires an explicit Manager setting and trusts the local network; the service has no additional Bearer/account authentication and must not be exposed publicly. The CLI prints device connection and command output only; it does not start a browser panel.
+
+## MCP workflows
+
+The stable CLI tool directory contains `idh_list_processes`, `idh_list_capabilities`, `idh_call_operation`, `idh_process_snapshot`, `idh_export_events`, `idh_list_skills`, and `idh_get_skill`. Discover actual current operation schemas with `detail=full`; bind process operations to the observed bundle and generation. Mutations require explicit confirmation. There is no hidden direct-tool fallback to the old jailbreak MCP service.
+
+CLI and MCP share bounded fixed-sequence archive traversal, cancellation, errors and atomic local-file publication. A retention-limited archive is not complete historical data outside that window. List pause, presentation filters, clearing the view, capture policy and actual archive deletion have distinct meanings. File/symbol/Dump capabilities are not replaced with event export.
+
+## Development
+
+See `docs/ARCHITECTURE_DECOUPLING_2026-11-28.md` and `contracts/idh-device-v1.json`. Run source-scoped Python tests with `PYTHONPATH=src`. The repository no longer contains Vue/Vite panel sources or a bundled `panel.html`. Host fixtures do not establish physical-device acceptance.
+
+Use `--no-auto-update` during candidate verification. By default it does not publish a Release/APT/PyPI version, push main or modify global installations; external releases require explicit user authorization.
+
+## Current formats only
+
+Jailbreak connection IDs use `http://HOST:8088/api/device`; add a current device with `idh connect http://HOST:8088`. Old jailbreak MCP IDs, parameter aliases, unowned display preferences and artifact-ledger formats are not converted or downgraded. The PC ledger accepts schema2 only. Offline rollback evidence is not a runtime compatibility path.

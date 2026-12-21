@@ -1,0 +1,273 @@
+{
+  "noise": {
+    "crypto": {
+      "enabled": true,
+      "patterns": [
+        "MGCopyAnswer",
+        "iPhone"
+      ]
+    },
+    "sys": {
+      "enabled": true,
+      "patterns": []
+    }
+  },
+  "spoof": {
+    "anti_debug": {
+      "on": true
+    },
+    "device": {
+      "device_name": "",
+      "hw_machine": "",
+      "hw_model": "",
+      "idfa": "",
+      "idfv": "",
+      "on": false,
+      "os_version": ""
+    },
+    "jb": {
+      "images": [
+        "decrypt_helper",
+        "IOSDecryptHub",
+        "MobileSubstrate",
+        "SubstrateLoader",
+        "SubstrateInserter",
+        "substrate",
+        "TweakInject",
+        "libhooker",
+        "libsubstitute",
+        "substitute",
+        "ellekit",
+        "RocketBootstrap",
+        "cynject",
+        "libjailbreak",
+        "Cephei",
+        "Choicy",
+        "DynamicLibraries",
+        "CydiaSubstrate",
+        "FlyJB",
+        "xCon",
+        "OTRLocation",
+        "Veency",
+        "AppSyncUnified",
+        "Shadow",
+        "FridaGadget",
+        "frida",
+        "libcycript",
+        "dopamine",
+        "TrollStore",
+        "IPAPatch"
+      ],
+      "on": true,
+      "paths": [
+        "/Applications/Cydia.app",
+        "/Applications/Sileo.app",
+        "/Applications/Zebra.app",
+        "/Applications/Filza.app",
+        "/Applications/WinterBoard.app",
+        "/Applications/SBSettings.app",
+        "/Applications/TrollStore.app",
+        "/Applications/Dopamine.app",
+        "/Application/Cydia.app",
+        "/Application/Sileo.app",
+        "/Application/Dopamine.app",
+        "/var/mobile/.installed_trollstore",
+        "/Library/MobileSubstrate",
+        "/Library/MobileSubstrate/MobileSubstrate.dylib",
+        "/Library/MobileSubstrate/DynamicLibraries",
+        "/System/Library/LaunchDaemons/com.saurik.Cydia.Startup.plist",
+        "/System/Library/LaunchDaemons/com.ikey.bbot.plist",
+        "/usr/sbin/sshd",
+        "/usr/bin/ssh",
+        "/usr/sbin/frida-server",
+        "/usr/bin/cycript",
+        "/usr/local/bin/cycript",
+        "/usr/libexec/cydia",
+        "/usr/libexec/cydia/",
+        "/usr/libexec/sftp-server",
+        "/usr/lib/libjailbreak.dylib",
+        "/bin/bash",
+        "/bin/sh",
+        "/etc/apt",
+        "/private/var/lib/apt",
+        "/private/var/lib/cydia",
+        "/private/var/stash",
+        "/private/var/tmp/cydia.log",
+        "/var/jb",
+        "/var/binpack",
+        "/.cydia_no_stash",
+        "/TweakInject/",
+        "/Applications/FlyJB.app",
+        "/Library/PreferenceBundles/FlyJBPrefs.bundle",
+        "/Library/MobileSubstrate/CydiaSubstrate.dylib",
+        "/Library/MobileSubstrate/DynamicLibraries/Flex.dylib",
+        "/Library/MobileSubstrate/DynamicLibraries/xCon.dylib",
+        "/Library/MobileSubstrate/DynamicLibraries/OTRLocation.dylib",
+        "/etc/ssh/sshd_config",
+        "/private/etc/ssh/sshd_config",
+        "/etc/apt/sources.list.d/electra.list",
+        "/etc/apt/sources.list.d/sileo.sources",
+        "/etc/apt/undecimus/undecimus.list",
+        "/private/var/log/syslog",
+        "/private/var/mobile/Library/SBSettings/Themes",
+        "/jb/",
+        "/jb/amfid_payload.dylib",
+        "/jb/jailbreakd.plist",
+        "/jb/libjailbreak.dylib",
+        "/jb/lzma",
+        "/jb/offsets.plist"
+      ],
+      "schemes": [
+        "cydia",
+        "sileo",
+        "zbra",
+        "filza",
+        "undecimus",
+        "activator",
+        "apt-repo"
+      ]
+    }
+  },
+  "schemaVersion": 2,
+  "logging": {
+    "maxEntries": 2000,
+    "maxFileBytes": 52428800
+  },
+  "capture": {
+    "groups": {
+      "KEYCHAIN": {
+        "enabled": true,
+        "leaves": {
+          "KEYCHAIN_UPDATE": true,
+          "KEYCHAIN_ADD": true,
+          "KEYCHAIN_DELETE": true,
+          "KEYCHAIN_QUERY": true
+        }
+      },
+      "EVP": {
+        "enabled": true,
+        "leaves": {
+          "EVP_ENCRYPT": true,
+          "EVP_DECRYPT": true
+        }
+      },
+      "ENV_PROBE": {
+        "enabled": true,
+        "leaves": {
+          "ENV_PROCESS": true,
+          "ENV_SCHEME": true,
+          "ENV_SYSTEM": true,
+          "ENV_PATH": true,
+          "ENV_VARIABLE": true,
+          "ENV_IMAGE": true
+        }
+      },
+      "NETWORK": {
+        "enabled": true,
+        "leaves": {
+          "NETWORK_WEBKIT": true,
+          "NETWORK_SEND": true,
+          "NETWORK_FRAMEWORK": true,
+          "NETWORK_SOCKET": true,
+          "NETWORK_RECEIVE": true,
+          "NETWORK_DNS": true,
+          "NETWORK_HTTP": true,
+          "NETWORK_TLS_RECEIVE": true,
+          "NETWORK_TLS_SEND": true,
+          "NETWORK_WEBSOCKET": true
+        }
+      },
+      "FILE_UNLINK": {
+        "enabled": true,
+        "leaves": {
+          "FILE_UNLINK": true
+        }
+      },
+      "FILE_WRITE": {
+        "enabled": true,
+        "leaves": {
+          "FILE_WRITE": true
+        }
+      },
+      "SYMMETRIC": {
+        "enabled": true,
+        "leaves": {
+          "SYMMETRIC_ONESHOT": true,
+          "SYMMETRIC_STREAM": true
+        }
+      },
+      "KDF": {
+        "enabled": true,
+        "leaves": {
+          "KDF_PBKDF": true
+        }
+      },
+      "HMAC": {
+        "enabled": true,
+        "leaves": {
+          "HMAC_ONESHOT": true,
+          "HMAC_STREAM": true
+        }
+      },
+      "DIGEST": {
+        "enabled": true,
+        "leaves": {
+          "SHA384": true,
+          "SHA256": true,
+          "MD5": true,
+          "MD2": true,
+          "SHA224": true,
+          "SHA512": true,
+          "MD4": true,
+          "SHA1": true
+        }
+      },
+      "SYS_DLOPEN": {
+        "enabled": true,
+        "leaves": {
+          "SYS_DLOPEN": true
+        }
+      },
+      "ASYMMETRIC": {
+        "enabled": true,
+        "leaves": {
+          "ASYMMETRIC_VERIFY": true,
+          "ASYMMETRIC_SIGN": true,
+          "ASYMMETRIC_DECRYPT": true,
+          "ASYMMETRIC_ENCRYPT": true
+        }
+      },
+      "FILE_OPEN": {
+        "enabled": true,
+        "leaves": {
+          "FILE_OPEN": true
+        }
+      },
+      "FILE_READ": {
+        "enabled": true,
+        "leaves": {
+          "FILE_PREAD": true,
+          "FILE_READ": true
+        }
+      },
+      "FILE_MMAP": {
+        "enabled": true,
+        "leaves": {
+          "FILE_MMAP": true
+        }
+      },
+      "FILE_RENAME": {
+        "enabled": true,
+        "leaves": {
+          "FILE_RENAME": true
+        }
+      },
+      "SYS_DLSYM": {
+        "enabled": true,
+        "leaves": {
+          "SYS_DLSYM": true
+        }
+      }
+    }
+  }
+}

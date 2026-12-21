@@ -1,0 +1,4 @@
+
+# Vite source and packaged single-file UI must not acquire doubled CRLF.
+panel/index.html text eol=lf
+src/idh/panel.html text eol=lf

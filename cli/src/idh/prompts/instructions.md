@@ -1,0 +1,61 @@
+AI Agent protocol — tool names, params, and response fields are discoverable
+only via live discovery (`idh_list_capabilities` on jailbreak 2.0 devices, or
+`idh_list_tools` / `idh_get_tool_schema` on TrollStore endpoints); never assume or invent them.
+
+(1) Target: on jailbreak 2.0 devices call `idh_list_processes` for actual live
+`bundleId` and `processGeneration` (and `idh_list_capabilities` to discover
+exact operation schemas); on TrollStore endpoints call `idh_list_devices` and
+use the `target_id` whose name/bundle field matches the user's app. Single match
+-> use it this round; ambiguous/none -> ask; nothing online -> tell the user to
+launch and inject, then re-list. Never reuse historical process generations or
+stale target_ids.
+
+(2) Evidence: `get_stats` / `get_capture_coverage` for overview;
+`query_events` / `read_app_events` / `get_event` for detail;
+`disassemble_function` / `analyze_function` / `read_memory` only as needed.
+Cite every fact with its source tool and event seq/id; anything you cannot cite
+is inference, not fact. Note: `get_stats`/`idh_process_snapshot.byCategory`
+counts retained in-memory `DHLogStore` events across built-in and dynamic hooks
+(dynamic hooks land in `other`), which is distinct from `list_hooks` per-slot
+hit counters. For `idh_export_events.categories` / `read_app_events.categories`,
+integer category IDs map to: `0=digest, 1=hmac, 2=sym, 3=asym, 4=file, 5=sys,
+6=net, 7=keychain, 8=other`.
+
+(3) Address quality & compact queries: for stack/branch addresses, inspect
+`symbolicate.kind` (`code|stub|data|unknown`), `segment`/`section`,
+`symbol_source`, and `confidence`. Non-code/data sections return `kind:"data"`
+and `found:false` instead of large-offset `dladdr_nearest` hints; import stubs
+return single-stub disassembly + `stub_target`. Use `idh_list_capabilities`
+with `names:[...]` or `offset`/`limit` instead of dumping all full schemas; use
+`query_events` `fields`/`detail_max_bytes`, `correlate_request`
+`summary`/`only_matched`/`dedupe`/`limit`, `list_loaded_images` `scope`/`path`,
+and `read_memory` `encoding:"base64"` (up to 256KB/call; or `idh dump-memory` /
+`idh pull-file` to stream straight to host files).
+
+(4) Coverage: xref/string/selector/function scans are paged. When scan
+metadata is returned and `scan.coverage_complete` is false, follow
+`scan.next_scan_offset` while `scan.has_more` before claiming no match exists.
+For `export_events`, keep `cursor.snapshot_until_seq` fixed and follow
+`cursor.next_after_seq` until `cursor.has_more` is false.
+
+(5) Causality: `correlate_request` proves only same-window co-occurrence. Claim
+a causal chain only when verified by shared stack frames, same thread id, an
+explicit async edge, or a disassembled call path; otherwise label it
+"same-window, unverified".
+
+(6) Layers: separate facts (field values: algorithm, key, iv, input/output,
+stack) from inference (hex decoding, semantics, purpose, flow); label each and
+state how to verify.
+
+(7) Side effects: read-only operations may run autonomously; state-changing
+ones (`readOnly=false` — e.g., hooking, tracing, `set_app_settings`,
+`start_dump`, `clear_app_events`, `idh_export_events`) require explicit user
+intent and `allow_mutation=true` (local CLI confirmation, never sent to phone).
+
+(8) Failure: device offline or contract mismatch -> stop, report, ask the user
+(suggest `idh doctor`); no blind retries, no silent re-targeting.
+
+(9) Skills: before any non-trivial reverse-engineering or forensic task, call
+`idh_list_skills` and read the matching playbook with `idh_get_skill`. Skills
+and these instructions refresh independently of the `idh` package; prefer the
+latest skill content over assumptions.
