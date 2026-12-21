@@ -1,0 +1,117 @@
+name: CLI PyPI & Desktop Component Release
+
+on:
+  push:
+    tags:
+      - 'decrypthub-v*'
+      - 'idh-cli-v*'
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: 'Upload wheel/sdist to PyPI (requires PYPI_API_TOKEN secret)'
+        required: false
+        type: boolean
+        default: false
+      create_github_release:
+        description: 'Create or update GitHub Release decrypthub-v<version>'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dev and packaging tools
+        run: python -m pip install --upgrade pip build twine -e ".[dev]"
+      - name: Verify CLI & contract version alignment
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, re
+          pyproject = pathlib.Path('pyproject.toml').read_text(encoding='utf-8')
+          init_py = pathlib.Path('src/idh/__init__.py').read_text(encoding='utf-8')
+          contract = json.loads(pathlib.Path('../contracts/idh-device-v1.json').read_text(encoding='utf-8'))
+          v_toml = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M).group(1)
+          v_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_py, re.M).group(1)
+          v_contract = contract.get('cliVersion')
+          assert v_toml == v_init == v_contract, (
+              f'Version mismatch: pyproject.toml={v_toml}, __init__.py={v_init}, contract={v_contract}'
+          )
+          if os.environ.get('REF_TYPE') == 'tag':
+              tag = os.environ['REF_NAME']
+              tag_ver = re.sub(r'^(?:decrypthub-|idh-cli-)v', '', tag)
+              assert tag_ver == v_toml, f'Tag {tag} does not match CLI version {v_toml}'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'version={v_toml}\n')
+          print(f'Verified idh CLI version: {v_toml}')
+          PY
+        id: meta
+      - name: Run CLI unit tests (isolated XDG config)
+        run: |
+          XDG_CONFIG_HOME="$(mktemp -d)" PYTHONPATH=src python -m pytest -q
+      - name: Build Python sdist/wheel and validate with twine
+        run: |
+          rm -rf dist
+          python -m build
+          python -m twine check dist/ios_decrypt_hub-*.whl dist/ios_decrypt_hub-*.tar.gz
+      - name: Build Desktop MCP component archive and verify SHA-256
+        run: |
+          python scripts/build_component.py --output dist
+          (cd dist && sha256sum -c "idh-${{ steps.meta.outputs.version }}-any.zip.sha256")
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: idh-cli-release-${{ steps.meta.outputs.version }}
+          path: |
+            cli/dist/ios_decrypt_hub-*.whl
+            cli/dist/ios_decrypt_hub-*.tar.gz
+            cli/dist/idh-*-any.zip
+            cli/dist/idh-*-any.zip.sha256
+      - name: Publish GitHub Release (never override legacy latest tag)
+        if: github.ref_type == 'tag' || inputs.create_github_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.meta.outputs.version }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('decrypthub-v{0}', steps.meta.outputs.version) }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/ios_decrypt_hub-${VER}-py3-none-any.whl"
+            "dist/ios_decrypt_hub-${VER}.tar.gz"
+            "dist/idh-${VER}-any.zip"
+            "dist/idh-${VER}-any.zip.sha256"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "IDH CLI v${VER}" \
+              --generate-notes \
+              --latest=false
+          fi
+      - name: Publish to PyPI (when PYPI_API_TOKEN is configured)
+        if: github.ref_type == 'tag' || inputs.publish_pypi == true
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+          PYTHONUTF8: '1'
+        run: |
+          if [ -z "${TWINE_PASSWORD}" ]; then
+            echo "PYPI_API_TOKEN secret is not set; skipping PyPI upload."
+            exit 0
+          fi
+          python -m twine upload --non-interactive --disable-progress-bar \
+            dist/ios_decrypt_hub-*.whl dist/ios_decrypt_hub-*.tar.gz
