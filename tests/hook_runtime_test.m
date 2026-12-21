@@ -204,7 +204,10 @@ int main(int argc, char **argv) {
         strlcpy(bad.capture_ret_multi, "x2:8", sizeof(bad.capture_ret_multi));
         CHECK(dh_thunk_install_configured(DH_HOOK_METHOD, "IDHRuntimeFixture", "floating:", 0, 0, NULL, &bad, error, sizeof(error)) == -6);
         CHECK(dh_thunk_install_configured(DH_HOOK_IMPORT, NULL, "getpid", 0, 0, NULL, &options, error, sizeof(error)) == -6);
-        CHECK(dh_thunk_validate_capture_multi("x0:8193") != 0);
+        CHECK(dh_thunk_validate_capture_multi("x0:65536") == 0);
+        CHECK(dh_thunk_validate_capture_multi("x0:65537") != 0);
+        CHECK(dh_thunk_validate_capture_multi("x22:64") == 0);
+        CHECK(dh_thunk_validate_capture_multi("x29:64") != 0);
         CHECK(dh_thunk_validate_capture_multi("x0:9999999999999999999") != 0);
         CHECK(dh_thunk_uninstall(sumSlot, 1, error, sizeof(error)) == 0 && sum(f) == baseline);
         int fresh = install(sumSelector, &options); CHECK(fresh != sumSlot);

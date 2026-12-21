@@ -275,6 +275,13 @@ NSDictionary *DHStackDictionary(const DHRawStack *s) {
         @"scope":@"current synchronous native thread; no async/tail-call reconstruction",@"symbolication":@"deferred",
         @"termination":@{@"reason":@(dh_unwind_stop_name(s->stopReason)),@"stepResult":@(s->stepResult),@"pc":[NSString stringWithFormat:@"0x%llx",s->terminalPC],@"sp":[NSString stringWithFormat:@"0x%llx",s->terminalSP],@"fp":[NSString stringWithFormat:@"0x%llx",s->terminalFP],@"procedureStart":[NSString stringWithFormat:@"0x%llx",s->procedureStart],@"procedureEnd":[NSString stringWithFormat:@"0x%llx",s->procedureEnd],@"threadStackLow":[NSString stringWithFormat:@"0x%llx",s->stackLow],@"threadStackHigh":[NSString stringWithFormat:@"0x%llx",s->stackHigh],@"recipeRejection":@(s->recipeRejection<REJECT_COUNT?rejectionNames[s->recipeRejection]:"invalid-record")}};
 }
+// 独立主机单测夹具不链接 Capstone/analysis.m 时回退到 dladdr；完整 dylib 由 analysis.m 提供强符号覆盖。
+__attribute__((weak)) int analysis_address_info(uint64_t addr, AnalysisAddressInfo *out) {
+    (void)addr;
+    (void)out;
+    return -1;
+}
+
 NSDictionary *DHResolveStack(NSDictionary *stack, BOOL currentGeneration) {
     NSMutableDictionary *result=[stack mutableCopy];
     if (!currentGeneration) {result[@"symbolication"]=@"unavailable-for-old-generation";if([stack[@"recoveredSteps"] unsignedIntValue])result[@"recipeMetadata"]=@"unavailable-for-old-generation; slot is scoped to the event processGeneration";return result;}

@@ -66,13 +66,6 @@ static NSDictionary *dh_capture_echo(int ptrArg, int lenArg, int maxBytes) {
     return @{@"ptr_arg": @(ptrArg), @"len_arg": @(lenArg), @"max_bytes": @(maxBytes)};
 }
 
-static NSString *dh_capture_phase_note(BOOL after, int ptrArg, int lenArg, int maxBytes) {
-    return [NSString stringWithFormat:@" capture_memory: x%d, len_arg=%d, cap=%d bytes; %@",
-            ptrArg, lenArg, maxBytes, after
-            ? @"入口不读输出缓冲，返回后按入口指针采集到 output。"
-            : @"入口命中时采集到 input。"];
-}
-
 static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NSString **error) {
     dh_thunk_options_default(o);
     for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod", @"spill_to_file"]) {
