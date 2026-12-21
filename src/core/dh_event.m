@@ -69,6 +69,44 @@ NSDictionary *DHTargetIdentity(const void *address) {
     return out;
 }
 
+static int dh_hex_nibble(unichar c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static void dh_attach_hex_previews(NSMutableDictionary *d, NSString *hex) {
+    NSUInteger byteCount = hex.length / 2;
+    if (byteCount == 0) return;
+    NSUInteger take = MIN(byteCount, (NSUInteger)256);
+    uint8_t buf[256];
+    NSMutableString *ascii = [NSMutableString stringWithCapacity:take];
+    BOOL printableUtf8Candidate = YES;
+    for (NSUInteger i = 0; i < take; i++) {
+        int hi = dh_hex_nibble([hex characterAtIndex:i * 2]);
+        int lo = dh_hex_nibble([hex characterAtIndex:i * 2 + 1]);
+        if (hi < 0 || lo < 0) return;
+        uint8_t b = (uint8_t)((hi << 4) | lo);
+        buf[i] = b;
+        [ascii appendFormat:@"%c", (b >= 0x20 && b <= 0x7e) ? (char)b : '.'];
+        if (b == 0 || (b < 0x20 && b != '\t' && b != '\n' && b != '\r')) {
+            printableUtf8Candidate = NO;
+        }
+    }
+    d[@"asciiPreview"] = byteCount > take ? [ascii stringByAppendingString:@"…"] : ascii;
+    if (printableUtf8Candidate) {
+        NSString *u = nil;
+        for (NSUInteger n = take; n >= (take > 3 ? take - 3 : 1); n--) {
+            u = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
+            if (u) break;
+        }
+        if (u.length) {
+            d[@"utf8Preview"] = byteCount > take ? [u stringByAppendingString:@"…"] : u;
+        }
+    }
+}
+
 static id dh_export_value(id value, NSUInteger cap) {
     if ([value isKindOfClass:NSArray.class]) {
         NSMutableArray *a = [NSMutableArray array];
@@ -81,9 +119,11 @@ static id dh_export_value(id value, NSUInteger cap) {
     NSString *hex = d[@"hex"];
     if ([hex isKindOfClass:NSString.class]) {
         NSUInteger n = MIN(hex.length / 2, cap);
-        d[@"hex"] = [hex substringToIndex:n * 2];
+        NSString *bounded = [hex substringToIndex:n * 2];
+        d[@"hex"] = bounded;
         d[@"exportedLength"] = @(n);
         d[@"exportTruncated"] = @(n * 2 < hex.length);
+        dh_attach_hex_previews(d, bounded);
     }
     return d;
 }

@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <uuid/uuid.h>
 
 // ===== 动态 hook (一期: record-only, 观测) =====
 // 解析可选的 capture_memory 配置: 命中瞬间把「指针参数指向的内存」拷进事件 input。
@@ -296,13 +297,31 @@ static BOOL dh_find_dyld_image(NSString *query, const struct mach_header_64 **hd
     return NO;
 }
 
+static NSString *dh_macho_uuid_string(const struct mach_header_64 *hdr) {
+    if (!hdr || hdr->magic != MH_MAGIC_64 || hdr->sizeofcmds > 1024 * 1024) return nil;
+    const uint8_t *p = (const uint8_t *)(hdr + 1), *end = p + hdr->sizeofcmds;
+    for (uint32_t i = 0; i < hdr->ncmds && p + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < sizeof(*lc) || p + lc->cmdsize > end) break;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            uuid_string_t text = {0};
+            uuid_unparse_lower(((const struct uuid_command *)lc)->uuid, text);
+            return @(text);
+        }
+        p += lc->cmdsize;
+    }
+    return nil;
+}
+
 static BOOL dh_locate_image_section(uint64_t addr, NSString **imagePathOut, uint64_t *loadBaseOut,
-                                    intptr_t *slideOut, NSString **sectionOut, BOOL *isStubOut) {
+                                    intptr_t *slideOut, NSString **sectionOut, BOOL *isStubOut,
+                                    NSString **uuidOut) {
     if (imagePathOut) *imagePathOut = nil;
     if (loadBaseOut) *loadBaseOut = 0;
     if (slideOut) *slideOut = 0;
     if (sectionOut) *sectionOut = nil;
     if (isStubOut) *isStubOut = NO;
+    if (uuidOut) *uuidOut = nil;
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
@@ -320,6 +339,7 @@ static BOOL dh_locate_image_section(uint64_t addr, NSString **imagePathOut, uint
                     if (imagePathOut) *imagePathOut = imgName ? @(imgName) : @"";
                     if (loadBaseOut) *loadBaseOut = (uint64_t)(uintptr_t)hdr;
                     if (slideOut) *slideOut = slide;
+                    if (uuidOut) *uuidOut = dh_macho_uuid_string(hdr);
                     const struct section_64 *sects = (const struct section_64 *)(seg + 1);
                     for (uint32_t si = 0; si < seg->nsects; si++) {
                         uint64_t sStart = sects[si].addr + (uint64_t)slide;
@@ -392,18 +412,63 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
     NSMutableArray<NSString *> *warnings = [NSMutableArray array];
     BOOL risky = NO;
 
+    NSString *expectedSymbol = [args[@"expected_symbol"] isKindOfClass:NSString.class] ? args[@"expected_symbol"] : nil;
+    NSString *expectedUuid = [args[@"image_uuid"] isKindOfClass:NSString.class] ? args[@"image_uuid"] : nil;
+    uint64_t expectedVmaddr = 0;
+    BOOL hasExpectedVmaddr = (args[@"expected_vmaddr"] != nil);
+    if (hasExpectedVmaddr && !dh_parse_addr_arg(args[@"expected_vmaddr"], &expectedVmaddr)) {
+        return tool_err(@"invalid expected_vmaddr");
+    }
+
     if (checkAddr) {
-        NSString *imgPath = nil, *section = nil;
+        NSString *imgPath = nil, *section = nil, *imgUuid = nil;
         uint64_t loadBase = 0;
         intptr_t slide = 0;
         BOOL isStub = NO;
-        BOOL located = dh_locate_image_section(checkAddr, &imgPath, &loadBase, &slide, &section, &isStub);
+        BOOL located = dh_locate_image_section(checkAddr, &imgPath, &loadBase, &slide, &section, &isStub, &imgUuid);
         NSString *bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
         BOOL inAppBundle = located && bundlePath.length > 0 && [imgPath hasPrefix:bundlePath];
 
         AnalysisAddressInfo ai;
         memset(&ai, 0, sizeof(ai));
         BOOL haveAi = (analysis_address_info(checkAddr, &ai) == 0);
+
+        // #7 ASLR / 镜像身份校验：expected_symbol / image_uuid / expected_vmaddr 不匹配或裸 addr 命中其它函数入口时硬拒绝，强制用 image + vmaddr/rva。
+        if (expectedUuid.length) {
+            if (!imgUuid.length || [imgUuid caseInsensitiveCompare:expectedUuid] != NSOrderedSame) {
+                return tool_err([NSString stringWithFormat:
+                    @"refusing inline hook: image_uuid mismatch (expected %@, resolved image '%@' has %@); re-resolve via list_loaded_images",
+                    expectedUuid, imgPath.lastPathComponent ?: @"?", imgUuid ?: @"none"]);
+            }
+        }
+        uint64_t actualVmaddr = located ? (uint64_t)((int64_t)checkAddr - slide) : 0;
+        if (hasExpectedVmaddr && (!located || actualVmaddr != expectedVmaddr)) {
+            return tool_err([NSString stringWithFormat:
+                @"refusing inline hook: expected_vmaddr mismatch (expected 0x%llx, resolved 0x%llx at 0x%llx — ASLR shifted); pass image + vmaddr/rva instead of raw addr",
+                expectedVmaddr, actualVmaddr, checkAddr]);
+        }
+        NSString *wantSym = expectedSymbol.length ? expectedSymbol : (usedRawAddr && symbol.length ? symbol : nil);
+        if (wantSym.length) {
+            NSString *wantNorm = [wantSym hasPrefix:@"_"] ? [wantSym substringFromIndex:1] : wantSym;
+            NSString *gotSym = (haveAi && ai.symbol[0]) ? @(ai.symbol) : nil;
+            NSString *gotNorm = (gotSym && [gotSym hasPrefix:@"_"]) ? [gotSym substringFromIndex:1] : gotSym;
+            if (!gotNorm.length || ![gotNorm isEqualToString:wantNorm]) {
+                return tool_err([NSString stringWithFormat:
+                    @"refusing inline hook: target 0x%llx resolves to '%@' instead of expected_symbol '%@' (likely stale ASLR address after restart); pass image + vmaddr/rva instead of raw addr",
+                    checkAddr, gotSym ?: @"<unsymbolicated>", wantSym]);
+            }
+        }
+        if (usedRawAddr && !expectedSymbol.length && !hasExpectedVmaddr && !expectedUuid.length &&
+            haveAi && ai.has_symbol && ai.symbol[0] && label.length) {
+            NSString *gotSym = @(ai.symbol);
+            NSString *lblNorm = [label hasPrefix:@"_"] ? [label substringFromIndex:1] : label;
+            if (([lblNorm hasPrefix:@"sub_"] || [lblNorm hasPrefix:@"-["] || [lblNorm hasPrefix:@"+["]) &&
+                ![gotSym isEqualToString:lblNorm]) {
+                return tool_err([NSString stringWithFormat:
+                    @"refusing raw addr 0x%llx: address resolves to different function '%@' than label '%@' (possible ASLR shift after restart); pass image + vmaddr/rva",
+                    checkAddr, gotSym, label]);
+            }
+        }
 
         // #1 硬拒绝所有 Mach-O import/ObjC stub：ARM64 __stubs 每项仅 12B，16B inline patch 必然踩坏相邻桩致崩。
         // 拒绝发生在占 slot 之前，绝不留半装状态；同时回显解析出的 stub_target 与 symbol 引导 hook_import。
@@ -463,6 +528,7 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
         if (located) {
             extra[@"resolved_image"] = imgPath.lastPathComponent ?: imgPath;
             extra[@"in_app_bundle"] = @(inAppBundle);
+            if (imgUuid.length) extra[@"image_uuid"] = imgUuid;
             if (section.length) extra[@"section"] = section;
             if (loadBase) extra[@"rva"] = [NSString stringWithFormat:@"0x%llx", checkAddr - loadBase];
             extra[@"vmaddr"] = [NSString stringWithFormat:@"0x%llx", (uint64_t)((int64_t)checkAddr - slide)];

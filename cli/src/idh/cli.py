@@ -74,6 +74,24 @@ def _serve_device_session(endpoint: AppEndpoint) -> int:
     return 0
 
 
+def _use_ensure_ascii(args: argparse.Namespace | None = None) -> bool:
+    if args is not None:
+        explicit = getattr(args, "ensure_ascii", None)
+        if explicit is not None:
+            return bool(explicit)
+    # On Windows non-TTY pipes (e.g. subprocess.run(..., text=True) with CP936/GBK),
+    # pure ASCII JSON (\uXXXX escapes) prevents UnicodeDecodeError while remaining 100% identical to json.loads().
+    try:
+        is_tty = sys.stdout.isatty()
+    except Exception:
+        is_tty = False
+    return sys.platform == "win32" and not is_tty
+
+
+def _print_json(value: object, args: argparse.Namespace | None = None) -> None:
+    print(json.dumps(value, ensure_ascii=_use_ensure_ascii(args), indent=2))
+
+
 def _add_endpoint_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--endpoint",
@@ -97,6 +115,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-update",
         action="store_true",
         help="force an auto-update check for this run",
+    )
+    parser.add_argument(
+        "--ensure-ascii",
+        action="store_true",
+        default=None,
+        help="escape non-ASCII characters in JSON stdout (enabled by default on Windows non-TTY pipes)",
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -144,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--arguments", default="{}", metavar="JSON", help="operation arguments as a JSON object")
     call.add_argument("--allow-mutation", action="store_true", help="allow tools that mutate remote state")
     call.add_argument("--json", action="store_true", help="output the domain result (or independent TrollStore MCP result)")
+    call.add_argument("--ensure-ascii", action="store_true", default=argparse.SUPPRESS, help="escape non-ASCII characters in JSON stdout (auto on Windows pipes)")
     call.add_argument("--bundle-id", help="select an application on the device")
     call.add_argument("--process-generation", help="exact observed process generation")
     call.add_argument("--wait", action="store_true", help="after relaunch_app, wait for the new process generation to register")
@@ -260,7 +285,7 @@ def _run_connect(args: argparse.Namespace) -> int:
         endpoints = load_saved_endpoints()
         data = inventory(endpoints)
         if args.json:
-            print(json.dumps(data, ensure_ascii=False, indent=2))
+            _print_json(data, args)
         else:
             print(f"config: {config_path()}")
             _print_inventory(data)
@@ -307,7 +332,7 @@ def _run_connect(args: argparse.Namespace) -> int:
         "endpoint": probed.as_dict(),
     }
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result, args)
     else:
         state = "connected and saved" if online else "device unreachable, saved anyway"
         duplicate = " (already exists)" if not added else ""
@@ -367,7 +392,7 @@ def _run_reconnect(args: argparse.Namespace) -> int:
         "error": probed.properties.get("error") or (None if online else "unreachable"),
     }
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result, args)
     elif online:
         apps = f"  apps {result['apps']}" if result["apps"] is not None else ""
         moved = f" (moved from {result['moved_from']})" if result["moved_from"] else ""
@@ -396,7 +421,7 @@ def _run_devices(args: argparse.Namespace) -> int:
     if args.json:
         if available:
             data["usb_available"] = available
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        _print_json(data, args)
     else:
         _print_inventory(data)
         for device in available:
@@ -406,7 +431,7 @@ def _run_devices(args: argparse.Namespace) -> int:
 
 def _run_status(args: argparse.Namespace) -> int:
     endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
-    print(json.dumps(status(endpoints, timeout=args.timeout), ensure_ascii=False, indent=2))
+    _print_json(status(endpoints, timeout=args.timeout), args)
     return 0
 
 
@@ -428,7 +453,7 @@ def _run_tools(args: argparse.Namespace) -> int:
             if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
                 raise UsageError("invalid tools/list response")
         if args.json or args.full:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            _print_json(result, args)
         else:
             operations = result.get("operations", result.get("tools", []))
             processes = result.get("processes", [])
@@ -583,11 +608,11 @@ def _run_call(args: argparse.Namespace) -> int:
             value = {"ok": False, "error": {"code": error.code, "message": error.message,
                      **({"details": error.details} if error.details is not None else {})}}
             if args.json:
-                print(json.dumps(value, ensure_ascii=False, indent=2))
+                _print_json(value, args)
             else:
                 print(f"idh: {error.code}: {error.message}", file=sys.stderr)
             return 2 if error.code == "mutation_confirmation_required" else 1
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result, args)
         return 0
     try:
         client = MCPHTTPClient(endpoint)
@@ -611,14 +636,14 @@ def _run_call(args: argparse.Namespace) -> int:
         return 1
     result = response.get("result", {}) if isinstance(response, dict) else {}
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result, args)
     else:
         content = result.get("content", []) if isinstance(result, dict) else []
         texts = [item.get("text") for item in content if isinstance(item, dict) and item.get("text")]
         if texts:
             print("\n".join(texts))
         else:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            _print_json(result, args)
     return 1 if isinstance(result, dict) and result.get("isError") else 0
 
 
@@ -859,7 +884,7 @@ def _run_settings(args: argparse.Namespace) -> int:
         changes["prompt_registry"] = args.prompt_registry.strip()
     settings = update_settings(**changes) if changes else load_settings()
     if args.json:
-        print(json.dumps(settings, ensure_ascii=False, indent=2))
+        _print_json(settings, args)
     else:
         print(f"auto_update: {str(settings['auto_update']).lower()}")
         print(f"update_interval: {int(settings['update_interval'])}")
@@ -879,7 +904,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
         check_update=bool(args.check_update),
     )
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        _print_json(report, args)
     else:
         print(format_doctor_report(report))
     return 0 if report["status"] != "error" else 1
@@ -893,13 +918,13 @@ def _run_skills(args: argparse.Namespace) -> int:
             print(f"idh: unknown skill: {args.name}", file=sys.stderr)
             return 1
         if args.json:
-            print(json.dumps({"name": args.name, "content": body}, ensure_ascii=False, indent=2))
+            _print_json({"name": args.name, "content": body}, args)
         else:
             print(body)
         return 0
     items = store.list_skills()
     if args.json:
-        print(json.dumps({"skills": items, "count": len(items), "updatedAt": store.index().get("updated_at", "")}, ensure_ascii=False, indent=2))
+        _print_json({"skills": items, "count": len(items), "updatedAt": store.index().get("updated_at", "")}, args)
         return 0
     for item in items:
         print(f"{item['name']}  —  {item['title']}")
@@ -931,12 +956,12 @@ def _run_dump_memory(args: argparse.Namespace) -> int:
         )
     except DeviceError as error:
         if args.json:
-            print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}, ensure_ascii=False, indent=2))
+            _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
         else:
             print(f"idh: {error.code}: {error.message}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result, args)
     else:
         print(f"dumped {result['bytes']} byte(s) from {result['address']} to {result['path']} (chunks={result['chunks']}, sha256={result['sha256']})")
     return 0
@@ -964,12 +989,12 @@ def _run_pull_file(args: argparse.Namespace) -> int:
         )
     except DeviceError as error:
         if args.json:
-            print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}, ensure_ascii=False, indent=2))
+            _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
         else:
             print(f"idh: {error.code}: {error.message}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result, args)
     else:
         print(f"pulled {result['bytes']} byte(s) from {result['remotePath']} to {result['path']} (chunks={result['chunks']}, sha256={result['sha256']})")
     return 0

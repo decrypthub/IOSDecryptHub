@@ -180,8 +180,12 @@ void dh_thunk_options_default(dh_hook_options *o) {
     o->sample_every = 1;
 }
 
+static int dh_thunk_validate_capture_multi_detail(const char *spec, int max_reg,
+                                                  const char *field, char *reason, size_t reason_len);
+
 int dh_thunk_validate_options(const dh_hook_options *o, char *err, size_t errsz) {
     const char *failure = NULL;
+    char multiErr[256] = {0};
     if (!o) failure = "hook options required";
     else if (o->ptr_arg < -1 || o->ptr_arg > 8 || o->len_arg < -1 || o->len_arg > 8 ||
              (o->ptr_arg >= 0 && (o->max_bytes < 1 || o->max_bytes > DH_THUNK_CAPTURE_MAX)))
@@ -195,8 +199,8 @@ int dh_thunk_validate_options(const dh_hook_options *o, char *err, size_t errsz)
     else if (o->sample_every > 100000)
         failure = "sample_every must be within 1..100000";
     else if (o->capture_after && o->ptr_arg < 0) failure = "capture_after requires capture_memory";
-    else if (dh_thunk_validate_capture_multi(o->capture_multi)) failure = "capture_multi invalid or outside budget";
-    else if (dh_thunk_validate_capture_ret_multi(o->capture_ret_multi)) failure = "capture_ret_multi accepts only x0/x1 within budget";
+    else if (dh_thunk_validate_capture_multi_detail(o->capture_multi, 28, "capture_multi", multiErr, sizeof(multiErr))) failure = multiErr;
+    else if (dh_thunk_validate_capture_multi_detail(o->capture_ret_multi, 1, "capture_ret_multi", multiErr, sizeof(multiErr))) failure = multiErr;
     else if (o->argument_count > 32) failure = "ABI supports at most 32 fixed arguments";
     else if (o->abi_declared) {
         for (unsigned int i = 0; i < o->argument_count; i++) {
@@ -998,9 +1002,9 @@ static NSDictionary *dh_window(uint64_t pointer, uint64_t requested, int limit,
         @"truncated": @(!deferred && data.length < requested)};
 }
 
-static void dh_add_windows(NSMutableArray *windows, const char *spec, uint64_t *regs,
-                           int budget, NSString *phase, NSMutableString *detail, NSString *prefix) {
-    if (!spec || !spec[0]) return;
+static void dh_add_windows(NSMutableArray *windows, const char *spec, const uint64_t *regs,
+                           int regCount, int budget, NSString *phase, NSMutableString *detail, NSString *prefix) {
+    if (!spec || !spec[0] || !regs || regCount <= 0) return;
     for (NSString *part in [@(spec) componentsSeparatedByString:@","]) {
         NSString *text = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         if (!text.length) continue;
@@ -1008,6 +1012,7 @@ static void dh_add_windows(NSMutableArray *windows, const char *spec, uint64_t *
         NSString *reg = [fields[0] lowercaseString];
         if ([reg hasPrefix:@"x"]) reg = [reg substringFromIndex:1];
         int index = reg.intValue;
+        if (index < 0 || index >= regCount) continue;
         NSUInteger size = fields.count > 1 ? [fields[1] integerValue] : budget > 0 ? budget : 256;
         NSDictionary *win = dh_window(regs[index], size, (int)size, phase,
             [NSString stringWithFormat:@"x%d", index], NO);
@@ -1178,7 +1183,9 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                 }
             }
             e.eventContext = evtCtx;
-            dh_add_windows(memory, o->capture_multi, gpr, o->max_bytes, @"entry", detail, @"win");
+            const uint64_t *entryAllRegs = full ? full->x : gpr;
+            int entryRegCount = full ? 29 : 9;
+            dh_add_windows(memory, o->capture_multi, entryAllRegs, entryRegCount, o->max_bytes, @"entry", detail, @"win");
             e.eventPayload = @{@"rawRegisters": regs, @"arguments": args, @"memory": memory,
                 @"caller": @{@"lr": dh_hex_u64(lr), @"sp": dh_hex_u64(caller_sp)},
                 @"stack":DHStackDictionary(&captureStack),
@@ -1248,7 +1255,7 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
              isTrunc ? @", TRUNCATED" : @""];
         }
         e.eventContext = leaveCtx;
-        dh_add_windows(memory, o->capture_ret_multi, regs, o->max_bytes, @"leave", detail, @"ret");
+        dh_add_windows(memory, o->capture_ret_multi, regs, 2, o->max_bytes, @"leave", detail, @"ret");
         e.eventPayload = @{@"rawRegisters": @{@"x0": dh_hex_u64(regs[0]), @"x1": dh_hex_u64(regs[1])},
             @"returnValue": value, @"memory": memory, @"caller": @{@"lr": dh_hex_u64(real_lr)},
             @"abi": dh_thunk_metadata((int)slot)[@"abi"]};
@@ -1952,36 +1959,97 @@ int dh_thunk_set_capture_after(int slot, int on) {
 // (import 的 GOT 仍指向 thunk 而 orig 被清空 → 下一次调用直接跳 NULL)。
 // 所以改成「分配槽位之前先把参数校验完」, 校验不过就根本不装。
 // 返回 0 = 合法; -1 = 语法错; -2 = 超长。
-int dh_thunk_validate_capture_multi(const char *spec) {
+static int dh_thunk_validate_capture_multi_detail(const char *spec, int max_reg,
+                                                  const char *field, char *reason, size_t reason_len) {
+    if (reason && reason_len) reason[0] = '\0';
     if (!spec || !spec[0]) return 0;
-    if (strnlen(spec, 96) >= 96) return -2;
+    const char *label = field ?: "capture_multi";
+    if (strnlen(spec, 96) >= 96) {
+        if (reason && reason_len)
+            snprintf(reason, reason_len, "%s spec too long (must be shorter than 96 bytes)", label);
+        return -2;
+    }
     const char *p = spec;
-    int tokens = 0;          // 必须至少解析出一个窗口。
-    // 只含分隔符的规格（","、" "、", ,"）在下面会被全部跳过、循环正常结束，
-    // 于是 setter 打开 post 路径却一条窗口都产不出来 —— 永久慢路径 + 空输出。
+    int tokens = 0;
     while (*p) {
         while (*p == ' ' || *p == ',') p++;
         if (!*p) break;
-        if (*p != 'x' && *p != 'X' && !(*p >= '0' && *p <= '9')) return -1;
+        if (*p != 'x' && *p != 'X' && !(*p >= '0' && *p <= '9')) {
+            if (reason && reason_len)
+                snprintf(reason, reason_len, "%s syntax error near '%c': expected comma-separated xN[:bytes]", label, *p);
+            return -1;
+        }
         if (*p == 'x' || *p == 'X') p++;
-        if (!(*p >= '0' && *p <= '8')) return -1;
-        p++;
+        if (!(*p >= '0' && *p <= '9')) {
+            if (reason && reason_len)
+                snprintf(reason, reason_len, "%s syntax error: missing register number after 'x'", label);
+            return -1;
+        }
+        int reg = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            reg = reg * 10 + (*p++ - '0');
+            if (++digits > 3) { reg = 999; break; }
+        }
+        if (reg == 29 || reg == 30) {
+            if (reason && reason_len)
+                snprintf(reason, reason_len, "%s register x%d (FP/LR) cannot be used as a general register; allowed x0..x%d", label, reg, max_reg);
+            return -1;
+        }
+        if (reg < 0 || reg > max_reg) {
+            if (reason && reason_len)
+                snprintf(reason, reason_len, "%s register x%d out of range; allowed x0..x%d", label, reg, max_reg);
+            return -1;
+        }
         if (*p == ':') {
             p++;
-            if (!(*p >= '0' && *p <= '9')) return -1;
+            if (!(*p >= '0' && *p <= '9')) {
+                if (reason && reason_len)
+                    snprintf(reason, reason_len, "%s syntax error: missing byte length after 'x%d:'", label, reg);
+                return -1;
+            }
             unsigned int size = 0;
             while (*p >= '0' && *p <= '9') {
-                if (size > DH_THUNK_CAPTURE_MAX / 10) return -1;
+                if (size > DH_THUNK_CAPTURE_MAX / 10) {
+                    if (reason && reason_len)
+                        snprintf(reason, reason_len, "%s length for x%d exceeds max budget (%d bytes)", label, reg, DH_THUNK_CAPTURE_MAX);
+                    return -1;
+                }
                 size = size * 10 + (unsigned int)(*p++ - '0');
-                if (size > DH_THUNK_CAPTURE_MAX) return -1;
+                if (size > DH_THUNK_CAPTURE_MAX) {
+                    if (reason && reason_len)
+                        snprintf(reason, reason_len, "%s length %u for x%d exceeds max budget (1..%d bytes)", label, size, reg, DH_THUNK_CAPTURE_MAX);
+                    return -1;
+                }
             }
-            if (!size) return -1;
+            if (!size) {
+                if (reason && reason_len)
+                    snprintf(reason, reason_len, "%s length for x%d must be >= 1 byte (1..%d)", label, reg, DH_THUNK_CAPTURE_MAX);
+                return -1;
+            }
         }
-        if (*p && *p != ',' && *p != ' ') return -1;
+        if (*p && *p != ',' && *p != ' ') {
+            if (reason && reason_len)
+                snprintf(reason, reason_len, "%s syntax error near '%c' after x%d: expected ',' or ':bytes'", label, *p, reg);
+            return -1;
+        }
         tokens++;
-        if (tokens > 9) return -1;
+        if (tokens > 9) {
+            if (reason && reason_len)
+                snprintf(reason, reason_len, "%s window count exceeds limit (max 9 windows)", label);
+            return -1;
+        }
     }
-    return tokens > 0 ? 0 : -1;
+    if (tokens == 0) {
+        if (reason && reason_len)
+            snprintf(reason, reason_len, "%s syntax error: no register windows found", label);
+        return -1;
+    }
+    return 0;
+}
+
+int dh_thunk_validate_capture_multi(const char *spec) {
+    return dh_thunk_validate_capture_multi_detail(spec, 28, "capture_multi", NULL, 0);
 }
 
 // 统一重算 post 标记: 三个能力(capture_return / capture_after / capture_ret_multi)

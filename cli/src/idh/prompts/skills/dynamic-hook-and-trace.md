@@ -20,6 +20,11 @@
 
 ## 3. 读取结果与善后清理
 
-1. 用 `wait_events` / `query_events` / `get_call` 读取结构化命中记录，确认入参、返回与 `caller`。
+1. 用 `wait_events` / `query_events` / `get_call` / `get_event` 读取结构化命中记录，确认入参、返回与 `caller`：
+   - **`capture_return` 的 `payload.returnValue` 结构示例**：
+     - 标量/指针返回：`{"value": "0x1", "type": "Q", "requested": true, "available": true}`
+     - ObjC 对象返回：额外包含 `"object": {"class": "NSData", "byteLength": 32, "hex": "...", "truncated": false}`
+   - **`capture_memory` / `capture_multi`**：事件 `detail` 与 `eventContext` 会直接回显 `captureLogicalLength` / `captureCapturedLength` / `captureTruncated`；`get_event` 的 `payload.memory[]` 包含 `hex`、`asciiPreview` 与有效 UTF-8 时的 `utf8Preview`。入口 `capture_multi` 支持 `x0`–`x28`（禁止 `x29`/`x30`）；已装槽位可用 `update_slot` + `capture_memory.max_bytes`（上限 65536）原地热调。
+   - **共享缓存与 ASLR 防护**：对 `libsystem` 等 dyld 共享缓存函数用裸 `addr` 挂 `hook_inline` 需传 `allow_external_image: true`（或直接用 `symbol`）；跨重启优先传 `image` + `vmaddr`/`rva`（或配 `expected_symbol`/`image_uuid` 防 ASLR 错挂）。
 2. `trace_live_read` 拉取原线程 Trace 记录时，同时检查预算截断标志与错误字段，不能把截断样本写成“完整执行路径”。
-3. 分析完成后，主动提示用户是否执行 `unhook` / `trace_live_cancel` 清理临时钩子，保持目标进程干净。
+3. 分析完成后，主动提示用户是否执行 `unhook` / `trace_live_cancel` 清理临时钩子（注意 `hook_inline` 软停仅停止记录、不还原 16 字节入口补丁，彻底清除需 `relaunch_app`）。
