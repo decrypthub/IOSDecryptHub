@@ -147,8 +147,11 @@ int  dh_thunk_set_describe(int slot, int on);
 // 的 input 字段。ptr_arg: x 寄存器索引(import: x0..x8; method: x0=self, x1=_cmd, x2..=参数);
 // len_arg >=0 时从该寄存器读长度, -1 时固定抓 max_bytes。max_bytes 上限 DH_THUNK_CAPTURE_MAX。
 // 传 ptr_arg<0 关闭捕获。拷贝在 hook 命中时完成, 不依赖事后回读(缓冲区可能已释放/复用)。
-#define DH_THUNK_CAPTURE_MAX 8192
+#define DH_THUNK_CAPTURE_MAX 65536
 int  dh_thunk_set_capture(int slot, int ptr_arg, int len_arg, int max_bytes);
+// 热调已安装槽位的只读 capture_memory.max_bytes (不改 patch/ABI/post 路径)。
+// 成功返回原 max_bytes (>0); 失败返回 <0 并写入 err。
+int  dh_thunk_update_capture_max_bytes(int slot, int max_bytes, char *err, size_t errsz);
 
 // 打开某个 hook 的「返回值记录」(默认关闭, 返回 0 成功 / -1 槽位无效):
 // on=1 时该槽位改走 post 路径: 先调原函数, 记录 x0(返回值, 对象会反引用成描述) 后再返回。

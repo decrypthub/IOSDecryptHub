@@ -84,6 +84,12 @@ int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *ar
 int analysis_disassemble_stub(uint64_t address, size_t max_bytes, const char *arch,
                               AnalysisInsn *out, int max_count);
 
+// 函数体内 mid-function inline hook 16B 覆写安全预检:
+// 检查 [addr, addr+16) 是否含 PC-relative/分支指令，以及函数内是否存在分支跳入 (addr, addr+16)。
+// 安全返回 0；冲突返回 -1 并在 reason_out 写入精确冲突指令与地址。
+int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64_t func_end,
+                                      char *reason_out, size_t reason_len);
+
 // ============================================================
 // 符号 / 内存
 // ============================================================

@@ -1153,15 +1153,31 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             e.category = DHCategoryOther;
             e.algorithm = s->kind == DH_HOOK_METHOD ? @"objc-hook" : s->kind == DH_HOOK_INLINE ? @"inline-hook" : @"import-hook";
             e.operation = @(s->name);
-            e.eventContext = dh_function_context(e, (int)slot, call, @"entry");
+            NSMutableDictionary *evtCtx = [dh_function_context(e, (int)slot, call, @"entry") mutableCopy];
             if (o->ptr_arg >= 0) {
-                uint64_t requested = o->len_arg >= 0 ? gpr[o->len_arg] : (uint64_t)o->max_bytes;
-                NSDictionary *window = dh_window(gpr[o->ptr_arg], requested, o->max_bytes,
+                int capMax = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
+                if (capMax < 1 || capMax > DH_THUNK_CAPTURE_MAX) capMax = o->max_bytes;
+                uint64_t requested = o->len_arg >= 0 ? gpr[o->len_arg] : (uint64_t)capMax;
+                NSDictionary *window = dh_window(gpr[o->ptr_arg], requested, capMax,
                     o->capture_after ? @"leave" : @"entry", [NSString stringWithFormat:@"x%d", o->ptr_arg], o->capture_after);
                 [memory addObject:window];
-                if (!o->capture_after) e.input = DHDataFromHex(window[@"hex"]);
-                else [detail appendString:@"output capture deferred until return\n"];
+                NSUInteger capLen = [window[@"capturedLength"] unsignedIntegerValue];
+                BOOL isTrunc = [window[@"truncated"] boolValue];
+                evtCtx[@"captureLogicalLength"] = @(requested);
+                evtCtx[@"captureCapturedLength"] = @(capLen);
+                evtCtx[@"captureTruncated"] = @(isTrunc);
+                if (detail.length && ![detail hasSuffix:@"\n"]) [detail appendString:@"\n"];
+                if (!o->capture_after) {
+                    e.input = DHDataFromHex(window[@"hex"]);
+                    [detail appendFormat:@"capture_memory x%d @%@ captured=%luB / logical_len=%lluB (cap=%dB%@)\n",
+                     o->ptr_arg, window[@"address"] ?: @"0x0", (unsigned long)capLen, requested, capMax,
+                     isTrunc ? @", TRUNCATED" : @""];
+                } else {
+                    [detail appendFormat:@"capture_memory x%d @%@ logical_len=%lluB (deferred until return, cap=%dB)\n",
+                     o->ptr_arg, window[@"address"] ?: @"0x0", requested, capMax];
+                }
             }
+            e.eventContext = evtCtx;
             dh_add_windows(memory, o->capture_multi, gpr, o->max_bytes, @"entry", detail, @"win");
             e.eventPayload = @{@"rawRegisters": regs, @"arguments": args, @"memory": memory,
                 @"caller": @{@"lr": dh_hex_u64(lr), @"sp": dh_hex_u64(caller_sp)},
@@ -1194,7 +1210,6 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
         DHLogEntry *e = [DHLogEntry new]; e.category = DHCategoryOther;
         e.algorithm = s->kind == DH_HOOK_METHOD ? @"objc-hook" : s->kind == DH_HOOK_INLINE ? @"inline-hook" : @"import-hook";
         e.operation = @(s->name);
-        e.eventContext = dh_function_context(e, (int)slot, call, @"leave");
         NSMutableArray *memory = [NSMutableArray array];
         NSMutableDictionary *value = [@{@"type": @(s->return_type), @"requested": @(o->capture_return),
             @"available": @(o->capture_return && s->return_type[0] != 'v')} mutableCopy];
@@ -1214,12 +1229,25 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
                 }
             }
         }
+        NSMutableDictionary *leaveCtx = [dh_function_context(e, (int)slot, call, @"leave") mutableCopy];
         if (o->capture_after) {
-            uint64_t requested = o->len_arg >= 0 ? entry_regs[o->len_arg] : (uint64_t)o->max_bytes;
-            NSDictionary *window = dh_window(entry_regs[o->ptr_arg], requested, o->max_bytes,
+            int capMax = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
+            if (capMax < 1 || capMax > DH_THUNK_CAPTURE_MAX) capMax = o->max_bytes;
+            uint64_t requested = o->len_arg >= 0 ? entry_regs[o->len_arg] : (uint64_t)capMax;
+            NSDictionary *window = dh_window(entry_regs[o->ptr_arg], requested, capMax,
                 @"leave", [NSString stringWithFormat:@"x%d", o->ptr_arg], NO);
             [memory addObject:window]; e.output = DHDataFromHex(window[@"hex"]);
+            NSUInteger capLen = [window[@"capturedLength"] unsignedIntegerValue];
+            BOOL isTrunc = [window[@"truncated"] boolValue];
+            leaveCtx[@"captureLogicalLength"] = @(requested);
+            leaveCtx[@"captureCapturedLength"] = @(capLen);
+            leaveCtx[@"captureTruncated"] = @(isTrunc);
+            if (detail.length && ![detail hasSuffix:@"\n"]) [detail appendString:@"\n"];
+            [detail appendFormat:@"capture_memory(leave) x%d @%@ captured=%luB / logical_len=%lluB (cap=%dB%@)\n",
+             o->ptr_arg, window[@"address"] ?: @"0x0", (unsigned long)capLen, requested, capMax,
+             isTrunc ? @", TRUNCATED" : @""];
         }
+        e.eventContext = leaveCtx;
         dh_add_windows(memory, o->capture_ret_multi, regs, o->max_bytes, @"leave", detail, @"ret");
         e.eventPayload = @{@"rawRegisters": @{@"x0": dh_hex_u64(regs[0]), @"x1": dh_hex_u64(regs[1])},
             @"returnValue": value, @"memory": memory, @"caller": @{@"lr": dh_hex_u64(real_lr)},
@@ -1856,6 +1884,31 @@ int dh_thunk_set_capture(int slot, int ptr_arg, int len_arg, int max_bytes) {   
     atomic_store_explicit(&s->capture_max_bytes, max_bytes, memory_order_relaxed);
     atomic_store_explicit(&s->capture_ptr_arg, ptr_arg, memory_order_release);
     return 0;
+}
+
+int dh_thunk_update_capture_max_bytes(int slot, int max_bytes, char *err, size_t errsz) {
+    if (err && errsz) err[0] = '\0';
+    if (slot < 0 || slot >= DH_THUNK_COUNT) {
+        if (err && errsz) snprintf(err, errsz, "slot %d out of range (0..%d)", slot, DH_THUNK_COUNT - 1);
+        return -1;
+    }
+    if (max_bytes < 1 || max_bytes > DH_THUNK_CAPTURE_MAX) {
+        if (err && errsz) snprintf(err, errsz, "max_bytes %d out of range (1..%d)", max_bytes, DH_THUNK_CAPTURE_MAX);
+        return -2;
+    }
+    dh_slot_t *s = &g_slots[slot];
+    if (!s->used || atomic_load_explicit(&s->retired, memory_order_acquire)) {
+        if (err && errsz) snprintf(err, errsz, "slot %d is not an active hook", slot);
+        return -1;
+    }
+    int ptrArg = atomic_load_explicit(&s->capture_ptr_arg, memory_order_acquire);
+    if (ptrArg < 0) {
+        if (err && errsz) snprintf(err, errsz, "slot %d was installed without capture_memory; cannot hot-adjust max_bytes", slot);
+        return -3;
+    }
+    int prev = atomic_exchange_explicit(&s->capture_max_bytes, max_bytes, memory_order_acq_rel);
+    g_slot_options[slot].max_bytes = max_bytes;
+    return prev > 0 ? prev : 256;
 }
 
 

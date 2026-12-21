@@ -3,8 +3,9 @@ only via live discovery (`idh_list_capabilities` on jailbreak 2.0 devices, or
 `idh_list_tools` / `idh_get_tool_schema` on TrollStore endpoints); never assume or invent them.
 
 (1) Target: on jailbreak 2.0 devices call `idh_list_processes` for actual live
-`bundleId` and `processGeneration` (and `idh_list_capabilities` to discover
-exact operation schemas); on TrollStore endpoints call `idh_list_devices` and
+`bundleId` and `processGeneration` (and `idh_list_capabilities` — a CLI/MCP-only
+tool; raw `/api/device` uses `capabilities.list` — to discover exact operation
+schemas); on TrollStore endpoints call `idh_list_devices` and
 use the `target_id` whose name/bundle field matches the user's app. Single match
 -> use it this round; ambiguous/none -> ask; nothing online -> tell the user to
 launch and inject, then re-list. Never reuse historical process generations or

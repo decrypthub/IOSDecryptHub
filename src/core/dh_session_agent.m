@@ -20,8 +20,10 @@
 static dispatch_source_t syncTimer;
 static dispatch_source_t syncWake;
 static dispatch_queue_t capabilityQueue;
+static dispatch_queue_t fastReadQueue;
 static dispatch_queue_t waitQueue;
 static atomic_bool capabilityInFlight;
+static atomic_int fastReadInFlight;
 static atomic_bool waitInFlight;
 static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
 static atomic_bool recording;
@@ -196,6 +198,42 @@ static void sendCallResult(NSDictionary *call, NSDictionary *result) {
                         @"id": call[@"id"] ?: @"", @"result": result});
 }
 
+static BOOL isFastReadOperation(NSString *name) {
+    static NSSet<NSString *> *fastReads;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fastReads = [NSSet setWithArray:@[
+            @"query_events", @"get_event", @"get_stats", @"list_hooks", @"agent_ping",
+            @"get_capabilities", @"get_diag", @"get_capture_coverage", @"read_memory",
+            @"symbolicate", @"list_loaded_images", @"list_images", @"list_imports",
+            @"get_macho_info", @"get_memory_mapping", @"query_noise", @"get_call",
+            @"dump_status", @"list_files", @"read_file", @"list_keychain_items",
+            @"get_flow_state", @"get_async_tasks", @"get_async_registrations",
+            @"get_flow_diagnostics", @"get_unwind_state", @"get_timer_state",
+            @"get_operation_state", @"get_swift_state", @"get_swift_tasks",
+            @"get_swift_events", @"get_dispatch_entry_state", @"get_control_trace_state",
+            @"get_webkit_probe", @"trace_live_read", @"resolve_symbol",
+        ]];
+    });
+    return [name isKindOfClass:NSString.class] && [fastReads containsObject:name];
+}
+
+static NSDictionary *normalizeForwardedArguments(NSString *name, NSDictionary *rawArgs, NSString *generation) {
+    NSDictionary *args = [rawArgs isKindOfClass:NSDictionary.class] ? rawArgs : @{};
+    if (!name.length || !generation.length || args[@"process_generation"] != nil) return args;
+    for (NSDictionary *def in [DHCapabilityDispatcher operations]) {
+        if (![def[@"name"] isEqualToString:name]) continue;
+        NSArray *req = def[@"inputSchema"][@"required"];
+        if ([req isKindOfClass:NSArray.class] && [req containsObject:@"process_generation"]) {
+            NSMutableDictionary *filled = [args mutableCopy];
+            filled[@"process_generation"] = generation;
+            return filled;
+        }
+        break;
+    }
+    return args;
+}
+
 static void performCall(NSDictionary *call) {
     // A separate execution queue must not inherit the heartbeat thread's TLS.
     // Keep all IPC/serialization quiet; explicit tools set their own scope on
@@ -207,7 +245,9 @@ static void performCall(NSDictionary *call) {
             NSString *generation = call[@"processGeneration"];
             if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()])
                 return IDHCapabilityError(@"stale_generation", nil);
-            NSDictionary *value = [DHCapabilityDispatcher execute:call[@"name"] ?: @"" arguments:call[@"arguments"] ?: @{}];
+            NSString *opName = call[@"name"] ?: @"";
+            NSDictionary *effectiveArgs = normalizeForwardedArguments(opName, call[@"arguments"], generation);
+            NSDictionary *value = [DHCapabilityDispatcher execute:opName arguments:effectiveArgs];
             if (!IDHCapabilityResultIsValid(value)) value = IDHCapabilityError(@"invalid_capability_result", nil);
             NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
             if (!encoded || encoded.length > IDH_SESSION_MAX_TOOL_RESULT_BYTES)
@@ -221,15 +261,39 @@ static void performCall(NSDictionary *call) {
 }
 
 static BOOL enqueueCall(NSDictionary *call) {
-    BOOL waiting = [call[@"name"] isEqual:@"wait_events"];
+    NSString *opName = [call[@"name"] isKindOfClass:NSString.class] ? call[@"name"] : @"";
+    BOOL waiting = [opName isEqual:@"wait_events"];
+    BOOL fastRead = !waiting && isFastReadOperation(opName);
+    if (fastRead) {
+        int cur = atomic_load_explicit(&fastReadInFlight, memory_order_acquire);
+        while (cur < 4) {
+            if (atomic_compare_exchange_weak_explicit(&fastReadInFlight, &cur, cur + 1,
+                                                      memory_order_acq_rel, memory_order_acquire)) {
+                dispatch_async(fastReadQueue, ^{
+                    @autoreleasepool {
+                        @try { performCall(call); }
+                        @finally { atomic_fetch_sub_explicit(&fastReadInFlight, 1, memory_order_release); }
+                    }
+                });
+                return YES;
+            }
+        }
+        sendCallResult(call, IDHCapabilityError(@"busy", @{
+            @"maxInFlight": @4, @"queue_depth": @(cur), @"lane": @"fast_read", @"retry_after_ms": @250}));
+        return NO;
+    }
     dispatch_queue_t queue = waiting ? waitQueue : capabilityQueue;
     atomic_bool *slot = waiting ? &waitInFlight : &capabilityInFlight;
     bool expected = false;
-    // One long-poll slot and one ordinary serial slot, zero queued requests.
-    // A legal 12s wait must not block get_stats or grow an unbounded backlog.
-    // The original dispatcher still owns heavy-tool serialization and TLS.
+    // Three isolated lanes: wait (1), fast_read (4), ordinary/heavy (1).
+    // Slow objc_call / find_xrefs on ordinary never freezes query_events / get_stats on fast_read.
     if (!queue || !atomic_compare_exchange_strong(slot, &expected, true)) {
-        sendCallResult(call, IDHCapabilityError(@"busy", @{@"maxInFlight":@2, @"lane":waiting?@"wait":@"ordinary"}));
+        int totalActive = (atomic_load(&capabilityInFlight) ? 1 : 0)
+                        + (atomic_load(&waitInFlight) ? 1 : 0)
+                        + atomic_load(&fastReadInFlight);
+        sendCallResult(call, IDHCapabilityError(@"busy", @{
+            @"maxInFlight": @1, @"queue_depth": @(totalActive),
+            @"lane": waiting ? @"wait" : @"ordinary", @"retry_after_ms": @500}));
         return NO;
     }
     dispatch_async(queue, ^{
@@ -267,7 +331,11 @@ static BOOL announcePresence(void) {
             } else appSettingsRevision=[revision copy];
         }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
-        if (call) enqueueCall(call);
+        for (int drained = 0; call && drained < 4; drained++) {
+            enqueueCall(call);
+            NSDictionary *nextReply = IDHSessionRequest(presence);
+            call = [nextReply[@"call"] isKindOfClass:NSDictionary.class] ? nextReply[@"call"] : nil;
+        }
         BOOL ready=[reply[@"ok"] boolValue] && [reply[@"scopeEnabled"] boolValue] && settings && [appSettingsRevision isEqual:revision] && [DHAppSettingsRuntimeSnapshot() isEqual:settings];
         if(ready) dh_install_spoof_objc_hooks(); // Safe retry for frameworks loaded after bootstrap.
         return ready;
@@ -299,6 +367,7 @@ BOOL dh_session_agent_start(void) {
     dispatch_queue_t heartbeatQueue = dispatch_queue_create("com.iosdecrypthub.session.heartbeat", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_t deliveryQueue = dispatch_queue_create("com.iosdecrypthub.session.delivery", DISPATCH_QUEUE_SERIAL);
     capabilityQueue = dispatch_queue_create("com.iosdecrypthub.session.capability", DISPATCH_QUEUE_SERIAL);
+    fastReadQueue = dispatch_queue_create("com.iosdecrypthub.session.fastread", DISPATCH_QUEUE_CONCURRENT);
     waitQueue = dispatch_queue_create("com.iosdecrypthub.session.wait", DISPATCH_QUEUE_SERIAL);
     syncWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, deliveryQueue);
     dispatch_source_set_event_handler(syncWake, ^{ drain(); });

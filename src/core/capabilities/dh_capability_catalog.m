@@ -589,11 +589,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径)。语法同 capture_multi。用于「函数返回 (status, buffer)」这种 ABI —— 那块内存在返回后可能立刻被释放, 只能在这里读。结果以 ret xN @addr = N bytes: hex 写进 detail"},
                     @"capture_memory": @{
                         @"type": @"object",
-                        @"description": @"命中瞬间按寄存器参数抓一段内存到事件 input(hex/utf8)。不会事后回读, 因此能在缓冲区释放/复用前拿到 key、IV、明文。标准 crypto hook 全空时, 这是抓静态链接加密库 key 的主要手段: 先用 list_imports 找 mlock/memcpy/read/send 等「指针+长度」导入, 再在此配置。ptr_arg 是 x 寄存器索引(0..8), len_arg 指定哪个寄存器是长度(-1=固定抓 max_bytes), max_bytes 上限 8192。例: mlock 的 key 缓冲 → {ptr_arg:0, len_arg:1, max_bytes:4096}",
+                        @"description": @"命中瞬间按寄存器参数抓一段内存到事件 input(hex/utf8)。事件 detail 与 eventContext 会回显 captureLogicalLength/captureCapturedLength/captureTruncated。ptr_arg 是 x 寄存器索引(0..8), len_arg 指定长度寄存器(-1=固定抓 max_bytes), max_bytes 默认 256 上限 65536（大载荷建议显式 opt-in 或配合 spill_to_file）。已安装槽位可用 update_slot + capture_memory.max_bytes 原地热调上限。",
                         @"properties": @{
                             @"ptr_arg":   @{@"type": @"number", @"description": @"指针参数所在 x 寄存器索引 0..8; 默认 0"},
                             @"len_arg":   @{@"type": @"number", @"description": @"长度参数所在 x 寄存器索引 0..8; -1 表示用 max_bytes 固定长度; 默认 -1"},
-                            @"max_bytes": @{@"type": @"number", @"description": @"单次最多拷贝字节数 1..8192; 默认 256"},
+                            @"max_bytes": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"单次最多拷贝字节数 1..65536; 默认 256"},
                         },
                     },
                 },
@@ -619,11 +619,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径)。语法同 capture_multi。用于「函数返回 (status, buffer)」这种 ABI —— 那块内存在返回后可能立刻被释放, 只能在这里读。结果以 ret xN @addr = N bytes: hex 写进 detail"},
                     @"capture_memory": @{
                         @"type": @"object",
-                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input。x0=self, x1=_cmd, x2..=方法参数。用于 ObjC 方法参数里裸指针+长度的加密缓冲。",
+                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input（x0=self, x1=_cmd, x2..=参数）。事件 detail 与 eventContext 会回显 captureLogicalLength/captureTruncated；已安装槽位可用 update_slot + capture_memory.max_bytes 原地热调。",
                         @"properties": @{
                             @"ptr_arg":   @{@"type": @"number", @"description": @"指针参数所在 x 寄存器索引 0..8; 默认 0"},
                             @"len_arg":   @{@"type": @"number", @"description": @"长度参数所在 x 寄存器索引 0..8; -1 表示用 max_bytes 固定长度; 默认 -1"},
-                            @"max_bytes": @{@"type": @"number", @"description": @"单次最多拷贝字节数 1..8192; 默认 256"},
+                            @"max_bytes": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"单次最多拷贝字节数 1..65536; 默认 256"},
                         },
                     },
                 },
@@ -642,9 +642,9 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"addr":    @{@"type": @"string", @"description": @"Absolute executable address (hex string like \"0x1004a2b30\" or number); validated against app bundle, stubs, and function starts"},
                     @"rva":     @{@"type": @"string", @"description": @"Offset from image load_address (hex or number); ASLR-safe across app restarts"},
                     @"vmaddr":  @{@"type": @"string", @"description": @"Unslid Mach-O vmaddr (hex or number); ASLR-safe across app restarts"},
-                    @"allow_mid_function": @{@"type": @"boolean", @"description": @"Explicitly allow patching inside a function body (default false)"},
-                    @"allow_external_image": @{@"type": @"boolean", @"description": @"Explicitly allow raw addr outside the target app bundle (default false)"},
-                    @"allow_stub": @{@"type": @"boolean", @"description": @"Explicitly allow patching a dyld stub/trampoline section (default false; discouraged)"},
+                    @"allow_mid_function": @{@"type": @"boolean", @"description": @"Allow patching inside a function body (default false). Still pre-checked via Capstone and hard-refused if the overwritten 16B contains PC-relative/branch instructions or is jumped into by intra-function branches."},
+                    @"allow_external_image": @{@"type": @"boolean", @"description": @"Explicitly allow raw addr outside the target app bundle (default false; required when targeting dyld shared-cache/libsystem functions by raw addr)"},
+                    @"allow_stub": @{@"type": @"boolean", @"description": @"Deprecated: Mach-O import/ObjC stubs (__stubs/__auth_stubs/__objc_stubs) are always hard-refused before slot allocation because a 16-byte patch corrupts adjacent 12-byte stubs; use hook_import or stub_target instead"},
                     @"label":   @{@"type": @"string", @"description": @"Display name for list_hooks"},
                     @"describe_args": @{@"type": @"boolean", @"description": @"true 时把前几个参数里像可打印 C 字符串的内容记进事件（与 hook_import 一致）；默认 false",},
                     @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
@@ -656,11 +656,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径)。语法同 capture_multi。用于「函数返回 (status, buffer)」这种 ABI —— 那块内存在返回后可能立刻被释放, 只能在这里读。结果以 ret xN @addr = N bytes: hex 写进 detail"},
                     @"capture_memory": @{
                         @"type": @"object",
-                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input（x0..x8）。",
+                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input（x0..x8）。事件 detail 与 eventContext 会回显 captureLogicalLength/captureCapturedLength/captureTruncated；已安装槽位可用 update_slot + capture_memory.max_bytes 原地热调上限（1..65536，默认 256）。",
                         @"properties": @{
                             @"ptr_arg":   @{@"type": @"number", @"description": @"指针参数所在 x 寄存器索引 0..8；默认 0"},
                             @"len_arg":   @{@"type": @"number", @"description": @"长度参数所在 x 寄存器索引 0..8；-1 表示用 max_bytes 固定长度；默认 -1"},
-                            @"max_bytes": @{@"type": @"number", @"description": @"单次最多拷贝字节数 1..8192；默认 256"},
+                            @"max_bytes": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"单次最多拷贝字节数 1..65536；默认 256"},
                         },
                     },
                 },
@@ -709,6 +709,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             [required addObject:@"process_generation"]; schema[@"required"] = required;
         }
         if ([name hasPrefix:@"hook_"]) {
+            properties[@"update_slot"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @255, @"description": @"Hot-update capture_memory.max_bytes (1..65536) in-place on an already-installed active hook slot without altering its patch or ABI"};
             properties[@"describe_max_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Preview byte cap for NSData/NSString (1..65536; default 1024, or 4096 when capture_return=true; alias preview_bytes)"};
             properties[@"preview_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Alias for describe_max_bytes (1..65536)"};
             properties[@"spill_to_file"] = @{@"type": @"boolean", @"description": @"Spill large captured NSData/NSString payloads to sandbox tmp/idh-captures/<gen>/... and return file_path readable via read_file"};

@@ -372,6 +372,161 @@ int analysis_disassemble_stub(uint64_t address, size_t max_bytes, const char *ar
     return count;
 }
 
+static int is_unsafe_mid_patch_insn(const cs_insn *insn) {
+    if (!insn) return 0;
+    const char *m = insn->mnemonic;
+    if (is_ret_mnemonic(m) || is_indirect_branch_mnemonic(m)) return 1;
+    switch (insn->id) {
+        case ARM64_INS_B:
+        case ARM64_INS_BL:
+        case ARM64_INS_BLR:
+        case ARM64_INS_BLRAA:
+        case ARM64_INS_BLRAAZ:
+        case ARM64_INS_BLRAB:
+        case ARM64_INS_BLRABZ:
+        case ARM64_INS_CBZ:
+        case ARM64_INS_CBNZ:
+        case ARM64_INS_TBZ:
+        case ARM64_INS_TBNZ:
+        case ARM64_INS_ADR:
+        case ARM64_INS_ADRP:
+            return 1;
+        case ARM64_INS_LDR:
+        case ARM64_INS_LDRSW: {
+            // PC-relative literal load: `ldr xN, #imm` (second operand is IMM, not MEM).
+            if (insn->detail) {
+                const cs_arm64 *a = &insn->detail->arm64;
+                if (a->op_count >= 2 && a->operands[1].type == ARM64_OP_IMM) return 1;
+            }
+            return 0;
+        }
+        default:
+            break;
+    }
+    if (m[0] == 'b' && m[1] == '.') return 1;
+    return 0;
+}
+
+static int direct_branch_target(const cs_insn *insn, uint64_t *target_out) {
+    if (!insn || !insn->detail || !target_out) return 0;
+    const cs_arm64 *a = &insn->detail->arm64;
+    int immIdx = -1;
+    switch (insn->id) {
+        case ARM64_INS_B:
+        case ARM64_INS_BL:
+            immIdx = 0;
+            break;
+        case ARM64_INS_CBZ:
+        case ARM64_INS_CBNZ:
+            immIdx = 1;
+            break;
+        case ARM64_INS_TBZ:
+        case ARM64_INS_TBNZ:
+            immIdx = 2;
+            break;
+        default:
+            if (insn->mnemonic[0] == 'b' && insn->mnemonic[1] == '.') immIdx = 0;
+            break;
+    }
+    if (immIdx >= 0 && a->op_count > immIdx && a->operands[immIdx].type == ARM64_OP_IMM) {
+        *target_out = (uint64_t)a->operands[immIdx].imm;
+        return 1;
+    }
+    return 0;
+}
+
+int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64_t func_end,
+                                      char *reason_out, size_t reason_len) {
+    if (reason_out && reason_len) reason_out[0] = '\0';
+    if (!addr || (addr % 4) != 0) {
+        if (reason_out && reason_len) snprintf(reason_out, reason_len, "unaligned mid-function address 0x%llx", addr);
+        return -1;
+    }
+
+    uint8_t win[16] = {0};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(win),
+                          (vm_address_t)win, &got) != KERN_SUCCESS || got < 16) {
+        if (reason_out && reason_len)
+            snprintf(reason_out, reason_len, "cannot read 16-byte inline patch window at 0x%llx", addr);
+        return -1;
+    }
+
+    csh handle = 0;
+    if (cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &handle) != CS_ERR_OK) return 0;
+    if (cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK) { cs_close(&handle); return 0; }
+    cs_insn *insn = cs_malloc(handle);
+    if (!insn) { cs_close(&handle); return 0; }
+
+    const uint8_t *p = win;
+    size_t rem = sizeof(win);
+    uint64_t cur = addr;
+    int decoded = 0;
+    while (rem >= 4 && decoded < 4) {
+        if (!cs_disasm_iter(handle, &p, &rem, &cur, insn)) {
+            if (reason_out && reason_len)
+                snprintf(reason_out, reason_len,
+                         "undecodable instruction at 0x%llx (offset +0x%x) inside 16-byte inline patch window",
+                         cur, (unsigned)(cur - addr));
+            cs_free(insn, 1); cs_close(&handle);
+            return -1;
+        }
+        if (is_unsafe_mid_patch_insn(insn)) {
+            if (reason_out && reason_len)
+                snprintf(reason_out, reason_len,
+                         "overwritten 16-byte window contains unsafe PC-relative/branch instruction '%s %s' at 0x%llx (offset +0x%x); hook function_start or use trace_live_arm",
+                         insn->mnemonic, insn->op_str, insn->address, (unsigned)(insn->address - addr));
+            cs_free(insn, 1); cs_close(&handle);
+            return -1;
+        }
+        decoded++;
+    }
+
+    // 扫描同函数（有界 64KB）内是否有直接分支跳入被覆写的后 12 字节 (addr, addr+16)。
+    if (func_start > 0 && func_end > func_start && addr >= func_start && addr < func_end) {
+        uint64_t scanLo = func_start;
+        uint64_t scanHi = func_end;
+        const uint64_t maxSpan = 64 * 1024;
+        if (scanHi - scanLo > maxSpan) {
+            scanLo = (addr > func_start + maxSpan / 2) ? (addr - maxSpan / 2) : func_start;
+            scanLo &= ~3ULL;
+            scanHi = scanLo + maxSpan;
+            if (scanHi > func_end) scanHi = func_end;
+        }
+        size_t span = (size_t)(scanHi - scanLo);
+        uint8_t *fbuf = malloc(span);
+        if (fbuf) {
+            vm_size_t fgot = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)scanLo, (vm_size_t)span,
+                                  (vm_address_t)fbuf, &fgot) == KERN_SUCCESS && fgot >= 4) {
+                const uint8_t *fp = fbuf;
+                size_t frem = (size_t)fgot;
+                uint64_t fcur = scanLo;
+                while (frem >= 4) {
+                    if (!cs_disasm_iter(handle, &fp, &frem, &fcur, insn)) {
+                        fp += 4; frem -= 4; fcur += 4;
+                        continue;
+                    }
+                    uint64_t tgt = 0;
+                    if (direct_branch_target(insn, &tgt) && tgt > addr && tgt < addr + 16) {
+                        if (reason_out && reason_len)
+                            snprintf(reason_out, reason_len,
+                                     "intra-function branch '%s %s' at 0x%llx targets 0x%llx inside overwritten bytes [0x%llx+4, 0x%llx+16); hook function_start or use trace_live_arm",
+                                     insn->mnemonic, insn->op_str, insn->address, tgt, addr, addr);
+                        free(fbuf); cs_free(insn, 1); cs_close(&handle);
+                        return -1;
+                    }
+                }
+            }
+            free(fbuf);
+        }
+    }
+
+    cs_free(insn, 1);
+    cs_close(&handle);
+    return 0;
+}
+
 // ============================================================
 // 符号 / 内存
 // ============================================================

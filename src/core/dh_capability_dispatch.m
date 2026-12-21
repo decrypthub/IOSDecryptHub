@@ -209,7 +209,13 @@ static NSDictionary *dispatch_tool_guarded(NSString *name, NSDictionary *args) {
             if ([candidate[@"name"] isEqualToString:name]) { definition=candidate; break; }
         if (!definition) return IDHCapabilityError(@"unknown_operation",@{@"operation":name});
         NSDictionary *error=IDHCapabilityArgumentError(arguments,definition[@"inputSchema"]);
-        if (error) return IDHCapabilityError(@"invalid_arguments",error);
+        if (error) {
+            if ([error[@"path"] isEqual:@"$.process_generation"] && [error[@"message"] isEqual:@"unknown argument"]) {
+                error = @{@"path": @"$.process_generation",
+                          @"message": @"unknown argument; use processGeneration (camelCase) for process identity — process_generation is only an optional event-context filter on query_events"};
+            }
+            return IDHCapabilityError(@"invalid_arguments",error);
+        }
         NSDictionary *result=dispatch_tool_guarded(name,arguments);
         return result?:IDHCapabilityError(@"unknown_operation",@{@"operation":name});
     });

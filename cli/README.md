@@ -91,7 +91,7 @@ MCP仅由CLI对外提供。标准客户端读取到固定五个工作流工具�
 | MCP工具 | 用途 |
 |---|---|
 | `idh_list_processes` | 真实在线进程身份；空列表不等同设备离线 |
-| `idh_list_capabilities` | 当前设备/进程能力目录；支持 `names` 精确查、`match`、`offset`/`limit` 分页与 `detail=full` |
+| `idh_list_capabilities` | 当前设备/进程能力目录（仅 CLI/MCP 侧提供；直调设备 `/api/device` 请用 `capabilities.list`）；支持 `names` 精确查、`match`、`offset`/`limit` 分页与 `detail=full` |
 | `idh_call_operation` | 按精确operation和arguments调用；写操作需`allow_mutation=true`（自动同步内层 `process_generation`） |
 | `idh_process_snapshot` | 进程/诊断/完整设置快照，绑定进程代，不声称运行时原子快照 |
 | `idh_export_events` | 共用固定边界归档流程，原子发布本地文件并返回路径/SHA/范围 |

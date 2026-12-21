@@ -198,8 +198,39 @@ static NSDictionary *dh_install_hook_ex(NSDictionary *args, dh_hook_kind kind, c
     }
     if (extraMeta.count) [out addEntriesFromDictionary:extraMeta];
     if (warning.length) out[@"warning"] = warning;
-    out[@"note"] = @"configuration validated before patch publication; v2 events use phase/callId/parentCallId/payload; post supports declared fixed-GPR ABI with bounded stack forwarding, not exception unwinding";
+    out[@"note"] = kind == DH_HOOK_INLINE
+        ? @"configuration validated before patch publication; soft unhook stops recording only and does NOT restore the 16-byte inline patch (call relaunch_app to clear); v2 events use phase/callId/parentCallId/payload"
+        : @"configuration validated before patch publication; v2 events use phase/callId/parentCallId/payload; post supports declared fixed-GPR ABI with bounded stack forwarding, not exception unwinding";
     return tool_ok(out);
+}
+
+static NSDictionary *dh_try_hot_update_capture_max_bytes(NSDictionary *args) {
+    id slotVal = args[@"update_slot"];
+    if (!slotVal) return nil;
+    if (![slotVal isKindOfClass:NSNumber.class] ||
+        [slotVal doubleValue] != floor([slotVal doubleValue]) ||
+        [slotVal doubleValue] < 0 || [slotVal doubleValue] >= DH_THUNK_COUNT) {
+        return tool_err(@"update_slot must be an integer in 0..255");
+    }
+    NSDictionary *cm = [args[@"capture_memory"] isKindOfClass:NSDictionary.class] ? args[@"capture_memory"] : nil;
+    id mbVal = cm[@"max_bytes"];
+    if (![mbVal isKindOfClass:NSNumber.class] ||
+        [mbVal doubleValue] != floor([mbVal doubleValue]) ||
+        [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX) {
+        return tool_err([NSString stringWithFormat:@"update_slot requires capture_memory.max_bytes in 1..%d", DH_THUNK_CAPTURE_MAX]);
+    }
+    int slot = [slotVal intValue];
+    int newMax = [mbVal intValue];
+    char errbuf[256] = {0};
+    int prev = dh_thunk_update_capture_max_bytes(slot, newMax, errbuf, sizeof(errbuf));
+    if (prev < 0) return tool_err(errbuf[0] ? @(errbuf) : @"failed to update capture_memory.max_bytes");
+    return tool_ok(@{
+        @"slot": @(slot),
+        @"updated": @YES,
+        @"previous_max_bytes": @(prev),
+        @"max_bytes": @(newMax),
+        @"note": @"capture_memory.max_bytes updated atomically in-place without modifying the hook patch or ABI",
+    });
 }
 
 static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner,
@@ -208,6 +239,8 @@ static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, cons
 }
 
 static NSDictionary *tool_hook_import(NSDictionary *args) {
+    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args);
+    if (hot) return hot;
     NSString *name = args[@"symbol"], *label = args[@"label"];
     if (![name isKindOfClass:NSString.class] || !name.length) return tool_err(@"symbol required");
     if (label && ![label isKindOfClass:NSString.class]) return tool_err(@"label must be a string");
@@ -313,6 +346,8 @@ static BOOL dh_locate_image_section(uint64_t addr, NSString **imagePathOut, uint
 }
 
 static NSDictionary *tool_hook_inline(NSDictionary *args) {
+    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args);
+    if (hot) return hot;
     NSString *module = args[@"module"] ?: args[@"image"];
     NSString *symbol = args[@"symbol"], *label = args[@"label"];
     for (id value in @[module ?: @"", symbol ?: @"", label ?: @""])
@@ -324,7 +359,7 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
     }
     BOOL allowMid = [args[@"allow_mid_function"] boolValue];
     BOOL allowExt = [args[@"allow_external_image"] boolValue];
-    BOOL allowStub = [args[@"allow_stub"] boolValue];
+    (void)args[@"allow_stub"]; // stub sections are hard-refused before slot allocation to prevent adjacent stub corruption
 
     uint64_t address = 0;
     BOOL usedRawAddr = NO;
@@ -366,30 +401,50 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
         NSString *bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
         BOOL inAppBundle = located && bundlePath.length > 0 && [imgPath hasPrefix:bundlePath];
 
-        if (isStub && !allowStub) {
-            return tool_err([NSString stringWithFormat:
-                @"refusing to inline-hook dyld stub/trampoline in %@ (%@) at 0x%llx; hook the target implementation or use hook_import instead (or set allow_stub:true)",
-                section ?: @"stub", imgPath.lastPathComponent ?: @"?", checkAddr]);
+        AnalysisAddressInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        BOOL haveAi = (analysis_address_info(checkAddr, &ai) == 0);
+
+        // #1 硬拒绝所有 Mach-O import/ObjC stub：ARM64 __stubs 每项仅 12B，16B inline patch 必然踩坏相邻桩致崩。
+        // 拒绝发生在占 slot 之前，绝不留半装状态；同时回显解析出的 stub_target 与 symbol 引导 hook_import。
+        if (isStub || (haveAi && ai.is_stub)) {
+            NSString *secName = section.length ? section
+                : (haveAi && ai.section[0] ? [NSString stringWithFormat:@"%s,%s", ai.segment, ai.section] : @"__stubs");
+            NSMutableString *msg = [NSMutableString stringWithFormat:
+                @"refusing to inline-hook Mach-O stub in %@ (%@) at 0x%llx (16-byte inline patch corrupts adjacent 12-byte stubs and crashes the app; allow_stub is rejected for stubs)",
+                secName, imgPath.lastPathComponent ?: (haveAi && ai.image[0] ? @(ai.image) : @"?"), checkAddr];
+            if (haveAi && ai.symbol[0]) {
+                [msg appendFormat:@". Resolved symbol: '%s' — use hook_import(symbol=\"%s\")", ai.symbol, ai.symbol];
+            }
+            if (haveAi && ai.stub_target) {
+                [msg appendFormat:@"%s stub_target=0x%llx (or hook_inline with addr=\"0x%llx\", allow_external_image=true)",
+                 (haveAi && ai.symbol[0]) ? " or target" : ". Resolved", ai.stub_target, ai.stub_target];
+            } else if (!(haveAi && ai.symbol[0])) {
+                [msg appendString:@". Use hook_import on the imported symbol or hook the real target implementation instead"];
+            }
+            return tool_err(msg);
         }
         if (usedRawAddr && !module.length && located && !inAppBundle && !allowExt) {
             return tool_err([NSString stringWithFormat:
-                @"refusing raw addr 0x%llx: address belongs to external/system image '%@' outside target app bundle (likely stale pre-ASLR address after restart). Use image + rva/vmaddr, or set allow_external_image:true",
+                @"refusing raw addr 0x%llx: address belongs to external/system image '%@' outside target app bundle (likely stale pre-ASLR address after restart). Use image + rva/vmaddr, or set allow_external_image:true (required for dyld shared-cache/libsystem functions)",
                 checkAddr, imgPath.lastPathComponent ?: imgPath ?: @"unknown"]);
         }
-        if (isStub) {
-            risky = YES;
-            [warnings addObject:[NSString stringWithFormat:@"target 0x%llx is inside stub section %@ (allow_stub:true)", checkAddr, section ?: @"stub"]];
-        }
 
-        AnalysisAddressInfo ai;
-        memset(&ai, 0, sizeof(ai));
-        if (analysis_address_info(checkAddr, &ai) == 0) {
+        if (haveAi) {
             if (ai.has_function && ai.function_start && ai.function_start != ai.normalized_address) {
                 uint64_t funcRva = loadBase ? (ai.function_start - loadBase) : 0;
                 if (!allowMid) {
                     return tool_err([NSString stringWithFormat:
                         @"refusing mid-function inline hook: 0x%llx is +0x%llx inside %s (function_start=0x%llx, rva=0x%llx). Possible stale ASLR address; pass function_start or image+rva/vmaddr, or set allow_mid_function:true",
                         checkAddr, ai.function_offset, ai.symbol[0] ? ai.symbol : "function", ai.function_start, funcRva]);
+                }
+                // #5 函数体内 16B Capstone 预检：入口 hook 不受影响；中段若覆写 PC-relative/分支指令或被函数内分支跳入 [addr+4, addr+16) 直接硬拒。
+                char midReason[512] = {0};
+                if (analysis_check_mid_function_patch(checkAddr, ai.function_start, ai.function_end,
+                                                      midReason, sizeof(midReason)) != 0) {
+                    return tool_err([NSString stringWithFormat:
+                        @"refusing unsafe mid-function inline hook at 0x%llx (+0x%llx inside %s, function_start=0x%llx): %s",
+                        checkAddr, ai.function_offset, ai.symbol[0] ? ai.symbol : "function", ai.function_start, midReason]);
                 }
                 risky = YES;
                 [warnings addObject:[NSString stringWithFormat:@"mid-function inline hook (+0x%llx inside %s)", ai.function_offset, ai.symbol]];
@@ -461,6 +516,8 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
 
 // hook_method — 对 ObjC 方法装只读 hook (method_setImplementation swizzle)。同一套 thunk, x0=self x1=_cmd。
 static NSDictionary *tool_hook_method(NSDictionary *args) {
+    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args);
+    if (hot) return hot;
     NSString *cls = args[@"class"], *selector = args[@"selector"];
     if (![cls isKindOfClass:NSString.class] || !cls.length) return tool_err(@"class required");
     if (![selector isKindOfClass:NSString.class] || !selector.length) return tool_err(@"selector required");
