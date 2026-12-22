@@ -17,7 +17,7 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 2.0.6
+VERSION := 2.0.7
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib

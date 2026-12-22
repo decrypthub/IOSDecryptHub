@@ -122,9 +122,10 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"class": @{@"type": @"string", @"description": @"Class name"},
                     @"selector": @{@"type": @"string", @"description": @"Selector, e.g. \"initWithDouble:\" or \"numberWithDouble:\""},
                     @"class_method": @{@"type": @"boolean", @"description": @"true for a +method (default false)"},
-                    @"args": @{@"type": @"array", @"description": @"Argument list (0..6 entries): string, null, number (scalar/double/float), {$intptr:N}, or typed descriptor {type:'int|uint|bool|float|double|pointer|sel|object|handle|data|string|block|null', value/hex/base64/arity/record_callback/label}"},
+                    @"args": @{@"type": @"array", @"description": @"Argument list (0..24 entries): string, null, number (scalar/double/float), {$intptr:N}, or typed descriptor {type:'int|uint|bool|float|double|pointer|sel|object|handle|data|string|block|null', value/hex/base64/arity/record_callback/label}"},
                     @"object": @{@"type": @"string", @"description": @"Live receiver address (hex) or h_... handle id for an instance method"},
                     @"handle": @{@"type": @"string", @"description": @"Retained handle_id returned by a previous retain:true call"},
+                    @"extend_handle": @{@"type": @"string", @"description": @"Optional handle_id to refresh TTL in-place (optional retain_ttl_sec)"},
                     @"retain": @{@"type": @"boolean", @"description": @"true to retain the returned ObjC object in the bounded TTL handle pool and return handle_id"},
                     @"retain_ttl_sec": @{@"type": @"number", @"minimum": @1, @"maximum": @600, @"description": @"Optional handle TTL in seconds (default 300, max 600)"},
                     @"release_handle": @{@"type": @"string", @"description": @"Optional handle_id to release from the handle pool"},
@@ -235,15 +236,16 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"list_imports",
-            @"description": @"List the imported (undefined) symbols of a loaded image — the fishhook-rebindable candidates.",
+            @"description": @"List the imported (undefined) symbols of a loaded image — the fishhook-rebindable candidates. Pass image_index (from list_images) or image (name substring), with optional query and offset/limit paging.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
                     @"image_index": @{@"type": @"number", @"description": @"Image index from list_images (NOT get_macho_info — different index space)"},
+                    @"image": @{@"type": @"string", @"description": @"Optional image name or substring alternative to image_index"},
                     @"query": @{@"type": @"string", @"description": @"Optional substring filter"},
-                    @"limit": @{@"type": @"number", @"description": @"Max symbols returned (default 500)"},
+                    @"offset": @{@"type": @"integer", @"minimum": @0, @"description": @"Paging offset (default 0; follow next_offset while has_more=true)"},
+                    @"limit": @{@"type": @"number", @"description": @"Max symbols returned per page (default 500, max 5000)"},
                 },
-                @"required": @[@"image_index"],
             },
         },
         @{
@@ -609,6 +611,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"class":       @{@"type": @"string", @"description": @"ObjC class name, e.g. \"NSURLSession\""},
                     @"selector":    @{@"type": @"string", @"description": @"Selector, e.g. \"dataTaskWithRequest:completionHandler:\""},
                     @"classMethod": @{@"type": @"boolean", @"description": @"true for a class (+) method; default false (instance -)"},
+                    @"label":       @{@"type": @"string", @"description": @"Optional label appended to the hook name for list_hooks/query_events"},
                     @"describe_args": @{@"type": @"boolean", @"description": @"true 时反引用前几个参数内容(NSData→hex+bytes_address / NSString→文本 / NSArray & NSDictionary 有界展开); 默认 false",},
                     @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 对 NSData/NSString 的预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
                     @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
@@ -679,8 +682,13 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"symbol": @{@"type": @"string", @"description": @"Exported symbol to call/trace, e.g. \"getpid\""},
                     @"addr":   @{@"type": @"string", @"description": @"Absolute code address (hex string or number); alternative to symbol"},
                     @"args":   @{@"type": @"array", @"items": @{@"type": @"number"}, @"description": @"Up to 8 integer/pointer arguments (x0-x7). Numbers or hex strings are accepted."},
-                    @"max_insns": @{@"type": @"number", @"description": @"Recording budget 1..4096; default 256"},
-                    @"max_ms":    @{@"type": @"number", @"description": @"Wall-clock budget 50..10000 ms; default 3000. The first trace in a process pays QBDI JIT warmup (observed >800 ms on a real app), so a small budget can end with stop_reason=time-limit on the first call."},
+                    @"max_insns": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Recording budget 1..65536; default 256"},
+                    @"max_ms":    @{@"type": @"number", @"minimum": @50, @"maximum": @30000, @"description": @"Wall-clock budget 50..30000 ms; default 3000. The first trace in a process pays QBDI JIT warmup (observed >800 ms on a real app), so a small budget can end with stop_reason=time-limit on the first call."},
+                    @"sret_size": @{@"type": @"integer", @"minimum": @0, @"maximum": @65536, @"description": @"Optional ARM64 indirect-return buffer size (bytes) allocated and passed in x8 (sret) for functions returning std::string or large structs; returned as sretHex."},
+                    @"skip_insns": @{@"type": @"integer", @"minimum": @0, @"maximum": @1000000, @"description": @"Optional number of leading instructions to execute without recording before capturing up to max_insns."},
+                    @"start_pc": @{@"type": @"string", @"description": @"Optional hex/numeric PC address; do not record instructions until execution reaches start_pc."},
+                    @"pc_ranges": @{@"type": @"array", @"maxItems": @16, @"description": @"Optional PC address filter ranges [{start, end}]; only instructions inside at least one [start, end) range are recorded.", @"items": @{@"type": @"object", @"required": @[@"start", @"end"], @"properties": @{@"start": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}, @"end": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}}}},
+                    @"record_regs": @{@"type": @"boolean", @"description": @"Include x0..x15 and sp snapshots on each recorded instruction (default false)."},
                 },
             },
         },
@@ -712,7 +720,13 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             [required addObject:@"process_generation"]; schema[@"required"] = required;
         }
         if ([name hasPrefix:@"hook_"]) {
-            properties[@"update_slot"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @255, @"description": @"Hot-update capture_memory.max_bytes (1..65536) in-place on an already-installed active hook slot without altering its patch or ABI"};
+            properties[@"update_slot"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @255, @"description": @"Hot-update observation options in-place on an already-installed active hook slot (capture_memory.max_bytes, describe_args, describe_max_bytes, capture_callstack, capture_multi, sample_every, max_hits, enabled) without altering its patch or ABI"};
+            properties[@"enabled"] = @{@"type": @"boolean", @"description": @"Used with update_slot to re-enable or soft-pause an existing hook slot"};
+            properties[@"capture_callstack"] = @{@"type": @"boolean", @"description": @"Capture synchronous libunwind call stack on hit (default true). Set false for VMP/obfuscated/CFI-less functions to avoid unwinding overhead or malformed frames (direct caller LR is still recorded)."};
+            if ([name isEqualToString:@"hook_import"]) {
+                properties[@"allow_hot_libc"] = @{@"type": @"boolean", @"description": @"Explicitly allow fishhook rebinding of high-frequency core libc imports like memcpy/memmove/memset/strlen (default false; discouraged because it can starve the agent)."};
+                properties[@"image"] = @{@"type": @"string", @"maxLength": @127, @"description": @"Optional Mach-O image name/substring to rebind via rebind_symbols_image instead of global rebind_symbols across all images."};
+            }
             properties[@"describe_max_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Preview byte cap for NSData/NSString (1..65536; default 1024, or 4096 when capture_return=true; alias preview_bytes)"};
             properties[@"preview_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Alias for describe_max_bytes (1..65536)"};
             properties[@"spill_to_file"] = @{@"type": @"boolean", @"description": @"Spill large captured NSData/NSString payloads to sandbox tmp/idh-captures/<gen>/... and return file_path readable via read_file"};
@@ -730,9 +744,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             properties[@"post_abi"] = @{@"type": @"string", @"enum": @[@"fixed-nonvariadic"],
                 @"description": @"Required for post capture: caller confirms fixed nonvariadic prototype; Objective-C metadata alone cannot detect ... methods"};
         }
-        if ([name isEqualToString:@"query_events"]) {
+        if ([name isEqualToString:@"query_events"] || [name isEqualToString:@"wait_events"]) {
             for (NSString *key in @[@"process_generation", @"call_id", @"parent_call_id", @"hook_id", @"phase",@"async_task_id",@"swift_task_id"])
-                properties[key] = @{@"type": @"string", @"description": @"Exact structured event-context filter; legacy records without the field do not match"};
+                properties[key] = @{@"type": @"string", @"description": [key isEqualToString:@"hook_id"]
+                    ? @"Exact structured hookId filter, format '<processGeneration>:hook:<slot>' (from list_hooks)"
+                    : @"Exact structured event-context filter; legacy records without the field do not match"};
         }
         if ([name isEqualToString:@"trace_function"])
             properties[@"buffers"] = @{@"type":@"array",@"maxItems":@8,
@@ -766,13 +782,18 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             @"process_generation": @{@"type": @"string"}, @"include_c_import": @{@"type": @"boolean"},
             @"include_native_backends": @{@"type": @"boolean", @"description": @"Test linked Inline/QBDI using IDH-owned pure fixtures, including packed stack/PAC calls and QBDI instruction budget. Leaves a soft-stopped native patch until target restart."}}}}];
     [tools addObjectsFromArray:@[
-        @{@"name":@"trace_live_arm",@"description":@"Arm one actual next invocation of an enabled Inline hook. Captures all GPR/SIMD/flags and executes the original once under QBDI on its original thread and App stack; no replay or pointer substitution. Requires known normal return; exceptions/longjmp are unsupported. Record budgets stop recording only; they never abort the App call. At most eight retained sessions until restart.",
+        @{@"name":@"trace_live_arm",@"description":@"Arm one actual next invocation of an enabled Inline hook. Captures GPR (and optional SIMD) + flags and executes the original once under QBDI on its original thread and App stack; no replay or pointer substitution. Requires known normal return; exceptions/longjmp are unsupported. Record budgets stop recording only; they never abort the App call. At most eight retained sessions until restart.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"slot",@"normal_return"],@"properties":@{
             @"process_generation":@{@"type":@"string"},@"slot":@{@"type":@"integer",@"minimum":@0,@"maximum":@255},
-            @"normal_return":@{@"type":@"boolean"},@"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@8192},
-            @"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@10000},@"thread_id":@{@"type":@"string"}}}},
+            @"normal_return":@{@"type":@"boolean"},@"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},
+            @"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},@"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@1000000},
+            @"start_pc":@{@"type":@"string",@"description":@"Optional hex/numeric PC; do not record until PC hits start_pc"},
+            @"pc_ranges":@{@"type":@"array",@"maxItems":@16,@"description":@"Optional [{start,end}] ranges; record only instructions inside these ranges",@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
+            @"record_simd":@{@"type":@"boolean",@"description":@"Record q0_q31 SIMD registers per instruction (default true when max_insns<=16384, false above to avoid OOM)"},
+            @"capture_callstack":@{@"type":@"boolean",@"description":@"Capture libunwind call stack at trace entry (default true; set false for VMP/CFI-less functions)"},
+            @"thread_id":@{@"type":@"string"}}}},
         @{@"name":@"trace_live_read",@"description":@"Read pending/completed actual-call trace and bounded instruction pages, entry/exit CPU, original stack bytes, synchronous unwind and recording truncation. Does not execute the target. Native execution outside the target module is counted as opaque transfers.",
-          @"inputSchema":@{@"type":@"object",@"required":@[@"trace_id"],@"properties":@{@"trace_id":@{@"type":@"string"},@"offset":@{@"type":@"integer",@"minimum":@0},@"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@256}}}},
+          @"inputSchema":@{@"type":@"object",@"required":@[@"trace_id"],@"properties":@{@"trace_id":@{@"type":@"string"},@"offset":@{@"type":@"integer",@"minimum":@0},@"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@1024}}}},
         @{@"name":@"trace_live_cancel",@"description":@"Cancel an armed capture before a real call claims it. Never cancels an executing App function. Inline patch remains until target restart.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"trace_id"],@"properties":@{@"process_generation":@{@"type":@"string"},@"trace_id":@{@"type":@"string"}}}},
         @{@"name":@"run_live_selftest",@"description":@"Explicit IDH-owned live-call, exactly-once side effect, packed stack, SIMD, scratch registers, recording budget and unwind fixture tests. No business signing oracle. Restart target afterward.",
@@ -807,7 +828,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         @"native_abi":@{@"type":@"string",@"enum":@[@"darwin-fixed-gpr"]}
     } mutableCopy];
     for(NSDictionary *definition in tools)if([definition[@"name"] isEqual:@"hook_inline"])
-        for(NSString *key in @[@"abi",@"describe_args",@"capture_memory",@"capture_after",@"capture_multi",@"capture_ret_multi"])
+        for(NSString *key in @[@"abi",@"describe_args",@"capture_memory",@"capture_after",@"capture_multi",@"capture_ret_multi",@"capture_callstack"])
             if(definition[@"inputSchema"][@"properties"][key])controlProperties[key]=definition[@"inputSchema"][@"properties"][key];
     NSMutableDictionary *controlABI=[controlProperties[@"abi"] mutableCopy];
     controlABI[@"description"]=@"Known fixed GPR arguments/return. Native-control mode handles standard C++/ObjC exceptions and observed nonlocal jumps; variadic, aggregate, floating and special Swift ABI declarations are unavailable.";
@@ -818,7 +839,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         @{@"name":@"trace_control_arm",@"description":@"Arm the next actual call of a prepared native-control root; never replay or replace arguments. Uses the original thread/stack, standard native C/C++/ObjC boundaries and exact PC/SP continuation ownership. Recording limits never abort the original call. Read with trace_live_read; cancel a pending capture with trace_live_cancel. The original normal-return arm mode remains separate.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"slot"],@"properties":@{
             @"process_generation":@{@"type":@"string"},@"slot":@{@"type":@"integer",@"minimum":@0,@"maximum":@255},
-            @"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@8192},@"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@10000},@"thread_id":@{@"type":@"string"}}}},
+            @"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},@"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},
+            @"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@1000000},
+            @"start_pc":@{@"type":@"string"},
+            @"pc_ranges":@{@"type":@"array",@"maxItems":@16,@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
+            @"record_simd":@{@"type":@"boolean"},@"capture_callstack":@{@"type":@"boolean"},@"thread_id":@{@"type":@"string"}}}},
         @{@"name":@"get_control_trace_state",@"description":@"Read native-control preparation/calibration, retained roots/continuations and the shared eight-session budget. Does not install or execute anything.",@"inputSchema":@{@"type":@"object",@"properties":@{}}},
         @{@"name":@"run_control_selftest",@"description":@"Run owned real native C++/ObjC inside/outside catches, destructor/finally, observed setjmp/longjmp/siglongjmp, mask and 0-to-1 behavior, recursive root, adjacent native calls, retained disabled forwarding, recording budget and cancellation. force_breakpoints:true independently exercises the owned Mach checkpoint backend. Requires a fresh process with eight unused sessions and no async window; restart afterward. Business functions are not called.",@"inputSchema":@{@"type":@"object",@"required":@[@"process_generation"],@"properties":@{@"process_generation":@{@"type":@"string"},@"force_breakpoints":@{@"type":@"boolean"}}}}
     ]];

@@ -68,7 +68,7 @@ static NSDictionary *dh_capture_echo(int ptrArg, int lenArg, int maxBytes) {
 
 static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NSString **error) {
     dh_thunk_options_default(o);
-    for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod", @"spill_to_file"]) {
+    for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod", @"spill_to_file", @"capture_callstack", @"allow_hot_libc"]) {
         id value = args[key];
         if (value && (![value isKindOfClass:NSNumber.class] || ([value doubleValue] != 0 && [value doubleValue] != 1))) {
             *error = [key stringByAppendingString:@" must be a boolean"]; return NO;
@@ -78,6 +78,10 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
     o->capture_return = [args[@"capture_return"] boolValue];
     o->capture_after = [args[@"capture_after"] boolValue];
     o->spill_to_file = [args[@"spill_to_file"] boolValue];
+    if (args[@"capture_callstack"]) {
+        o->disable_callstack = [args[@"capture_callstack"] boolValue] ? 0 : 1;
+    }
+    o->allow_hot_libc = [args[@"allow_hot_libc"] boolValue];
     id maxDescVal = args[@"describe_max_bytes"] ?: args[@"preview_bytes"];
     if (maxDescVal) {
         double num = [maxDescVal isKindOfClass:NSNumber.class] ? [maxDescVal doubleValue] : NAN;
@@ -169,20 +173,29 @@ static NSDictionary *dh_install_hook_ex(NSDictionary *args, dh_hook_kind kind, c
     dh_hook_options options; NSString *error = nil;
     if (!dh_hook_options_from_args(args, &options, &error)) return tool_err(error);
     options.risky_target = riskyTarget ? 1 : 0;
+    if (kind == DH_HOOK_IMPORT && args[@"image"]) {
+        id img = args[@"image"];
+        if (![img isKindOfClass:NSString.class] || ![img length] || [img lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(options.target_image)) {
+            return tool_err(@"image must be a non-empty string shorter than 128 bytes");
+        }
+        strlcpy(options.target_image, [img UTF8String], sizeof(options.target_image));
+    }
     if (kind == DH_HOOK_METHOD && options.abi_declared) return tool_err(@"method ABI comes from runtime; do not override it with a C declaration");
     char reason[512] = {0};
     int slot = dh_thunk_install_configured(kind, owner, name, address, [args[@"classMethod"] boolValue],
         label.UTF8String, &options, reason, sizeof(reason));
     if (slot <= -10) return tool_err([NSString stringWithFormat:@"symbol already hooked at slot %d; immutable configuration was not changed", -slot - 10]);
     if (slot < 0) return tool_err([NSString stringWithFormat:@"hook install rejected (%d): %s", slot,
-        reason[0] ? reason : slot == -5 ? "target already hooked" : slot == -3 ? "method not found" : slot == -2 ? "target/import not found" : "installation unavailable"]);
+        reason[0] ? reason : slot == -5 ? "target already hooked" : slot == -3 ? (kind == DH_HOOK_IMPORT ? "target image not found for rebind_symbols_image" : "method not found") : slot == -2 ? "target/import not found" : "installation unavailable"]);
     NSMutableDictionary *out = [dh_thunk_metadata(slot) mutableCopy];
     out[@"slot"] = @(slot); out[@"enabled"] = @YES;
     out[@"kind"] = kind == DH_HOOK_METHOD ? @"method" : kind == DH_HOOK_INLINE ? @"inline" : @"import";
+    if (options.target_image[0]) out[@"target_image"] = @(options.target_image);
     out[@"capture_return"] = @(options.capture_return); out[@"capture_after"] = @(options.capture_after);
     out[@"capture_multi"] = @(options.capture_multi); out[@"capture_ret_multi"] = @(options.capture_ret_multi);
     out[@"describe_max_bytes"] = @(options.describe_max_bytes);
     out[@"spill_to_file"] = @(options.spill_to_file != 0);
+    out[@"capture_callstack"] = @(options.disable_callstack == 0);
     out[@"max_hits"] = @(options.max_hits);
     out[@"sample_every"] = @(options.sample_every ?: 1);
     if (options.arg_contains[0]) out[@"arg_contains"] = @(options.arg_contains);
@@ -201,30 +214,65 @@ static NSDictionary *dh_install_hook_ex(NSDictionary *args, dh_hook_kind kind, c
 static NSDictionary *dh_try_hot_update_capture_max_bytes(NSDictionary *args) {
     id slotVal = args[@"update_slot"];
     if (!slotVal) return nil;
-    if (![slotVal isKindOfClass:NSNumber.class] ||
-        [slotVal doubleValue] != floor([slotVal doubleValue]) ||
-        [slotVal doubleValue] < 0 || [slotVal doubleValue] >= DH_THUNK_COUNT) {
+    if (![slotVal isKindOfClass:NSNumber.class] || [slotVal doubleValue] != floor([slotVal doubleValue]) ||
+        [slotVal doubleValue] < 0 || [slotVal doubleValue] >= DH_THUNK_COUNT)
         return tool_err(@"update_slot must be an integer in 0..255");
-    }
+    int slot = [slotVal intValue];
     NSDictionary *cm = [args[@"capture_memory"] isKindOfClass:NSDictionary.class] ? args[@"capture_memory"] : nil;
     id mbVal = cm[@"max_bytes"];
-    if (![mbVal isKindOfClass:NSNumber.class] ||
-        [mbVal doubleValue] != floor([mbVal doubleValue]) ||
-        [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX) {
-        return tool_err([NSString stringWithFormat:@"update_slot requires capture_memory.max_bytes in 1..%d", DH_THUNK_CAPTURE_MAX]);
+    BOOL hasExtra = args[@"describe_args"] || args[@"describe_max_bytes"] || args[@"preview_bytes"] ||
+                    args[@"capture_callstack"] || args[@"sample_every"] || args[@"max_hits"] ||
+                    args[@"capture_multi"] || args[@"enabled"];
+    if (!hasExtra) {
+        if (![mbVal isKindOfClass:NSNumber.class] || [mbVal doubleValue] != floor([mbVal doubleValue]) ||
+            [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX)
+            return tool_err([NSString stringWithFormat:@"update_slot requires capture_memory.max_bytes (1..%d) or observation options", DH_THUNK_CAPTURE_MAX]);
+        char errbuf[256] = {0};
+        int prev = dh_thunk_update_capture_max_bytes(slot, [mbVal intValue], errbuf, sizeof(errbuf));
+        if (prev < 0) return tool_err(errbuf[0] ? @(errbuf) : @"failed to update capture_memory.max_bytes");
+        return tool_ok(@{@"slot": @(slot), @"updated": @YES, @"previous_max_bytes": @(prev), @"max_bytes": mbVal,
+                         @"note": @"capture_memory.max_bytes updated atomically in-place without modifying the hook patch or ABI"});
     }
-    int slot = [slotVal intValue];
-    int newMax = [mbVal intValue];
+    dh_hook_hot_update upd; memset(&upd, 0, sizeof(upd));
+    NSMutableArray<NSString *> *fields = [NSMutableArray array];
+    if (mbVal) {
+        if (![mbVal isKindOfClass:NSNumber.class] || [mbVal doubleValue] != floor([mbVal doubleValue]) ||
+            [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX)
+            return tool_err([NSString stringWithFormat:@"capture_memory.max_bytes must be an integer in 1..%d", DH_THUNK_CAPTURE_MAX]);
+        upd.has_max_bytes = 1; upd.max_bytes = [mbVal intValue]; [fields addObject:@"capture_memory.max_bytes"];
+    }
+    if (args[@"describe_args"]) { upd.has_describe_args = 1; upd.describe_args = [args[@"describe_args"] boolValue] ? 1 : 0; [fields addObject:@"describe_args"]; }
+    id dmVal = args[@"describe_max_bytes"] ?: args[@"preview_bytes"];
+    if (dmVal) {
+        if (![dmVal isKindOfClass:NSNumber.class] || [dmVal doubleValue] != floor([dmVal doubleValue]) || [dmVal doubleValue] < 1 || [dmVal doubleValue] > DH_THUNK_DESCRIBE_MAX)
+            return tool_err(@"describe_max_bytes must be an integer in 1..65536");
+        upd.has_describe_max = 1; upd.describe_max_bytes = [dmVal intValue]; [fields addObject:@"describe_max_bytes"];
+    }
+    if (args[@"capture_callstack"]) { upd.has_capture_callstack = 1; upd.capture_callstack = [args[@"capture_callstack"] boolValue] ? 1 : 0; [fields addObject:@"capture_callstack"]; }
+    if (args[@"sample_every"]) {
+        id sv = args[@"sample_every"];
+        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) || [sv doubleValue] < 1 || [sv doubleValue] > 100000)
+            return tool_err(@"sample_every must be an integer in 1..100000");
+        upd.has_sample_every = 1; upd.sample_every = [sv unsignedIntValue]; [fields addObject:@"sample_every"];
+    }
+    if (args[@"max_hits"]) {
+        id mv = args[@"max_hits"];
+        if (![mv isKindOfClass:NSNumber.class] || [mv doubleValue] != floor([mv doubleValue]) || [mv doubleValue] < 0 || [mv doubleValue] > (double)DH_THUNK_MAX_HITS_CAP)
+            return tool_err(@"max_hits must be an integer in 0..1000000");
+        upd.has_max_hits = 1; upd.max_hits = [mv unsignedLongLongValue]; [fields addObject:@"max_hits"];
+    }
+    if (args[@"capture_multi"]) {
+        id cmStr = args[@"capture_multi"];
+        if (![cmStr isKindOfClass:NSString.class] || [cmStr lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(upd.capture_multi))
+            return tool_err(@"capture_multi must be a string shorter than 96 bytes");
+        upd.has_capture_multi = 1; strlcpy(upd.capture_multi, [cmStr UTF8String], sizeof(upd.capture_multi)); [fields addObject:@"capture_multi"];
+    }
+    if (args[@"enabled"]) { upd.has_enabled = 1; upd.enabled = [args[@"enabled"] boolValue] ? 1 : 0; [fields addObject:@"enabled"]; }
     char errbuf[256] = {0};
-    int prev = dh_thunk_update_capture_max_bytes(slot, newMax, errbuf, sizeof(errbuf));
-    if (prev < 0) return tool_err(errbuf[0] ? @(errbuf) : @"failed to update capture_memory.max_bytes");
-    return tool_ok(@{
-        @"slot": @(slot),
-        @"updated": @YES,
-        @"previous_max_bytes": @(prev),
-        @"max_bytes": @(newMax),
-        @"note": @"capture_memory.max_bytes updated atomically in-place without modifying the hook patch or ABI",
-    });
+    if (dh_thunk_hot_update(slot, &upd, errbuf, sizeof(errbuf)) != 0)
+        return tool_err(errbuf[0] ? @(errbuf) : @"failed to hot-update hook slot");
+    return tool_ok(@{@"slot": @(slot), @"updated": @YES, @"updated_fields": fields,
+                     @"note": @"hook observation options updated atomically in-place without modifying the patch or ABI"});
 }
 
 static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner,
@@ -533,6 +581,61 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
     return dh_install_hook_ex(args, DH_HOOK_INLINE, module.UTF8String, symbol.UTF8String, address, label, risky, extra, warnText);
 }
 
+static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_t *startsOut, uint64_t *endsOut, unsigned *countOut, NSString **errorOut) {
+    *startPcOut = 0; *countOut = 0;
+    if (args[@"start_pc"] && (!dh_parse_addr_arg(args[@"start_pc"], startPcOut) || *startPcOut == 0)) {
+        *errorOut = @"start_pc must be a non-zero hex string or integer address"; return NO;
+    }
+    id rawRanges = args[@"pc_ranges"];
+    if (!rawRanges) return YES;
+    if (![rawRanges isKindOfClass:NSArray.class]) { *errorOut = @"pc_ranges must be an array of {start, end} objects"; return NO; }
+    NSArray *arr = rawRanges;
+    if (arr.count > 16) { *errorOut = @"pc_ranges supports at most 16 ranges"; return NO; }
+    for (NSUInteger i = 0; i < arr.count; i++) {
+        id item = arr[i]; uint64_t lo = 0, hi = 0;
+        if (![item isKindOfClass:NSDictionary.class] || !dh_parse_addr_arg(item[@"start"], &lo) || !dh_parse_addr_arg(item[@"end"], &hi) || lo >= hi) {
+            *errorOut = @"each pc_ranges entry requires valid start < end addresses"; return NO;
+        }
+        startsOut[i] = lo; endsOut[i] = hi;
+    }
+    *countOut = (unsigned)arr.count;
+    return YES;
+}
+
+static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) {
+    if (!isControl) {
+        id normal = args[@"normal_return"];
+        if (![normal isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)normal) != CFBooleanGetTypeID() || ![normal boolValue])
+            return tool_err(@"normal_return:true must explicitly assert a known normally returning target");
+    }
+    for (NSString *key in @[@"slot", @"max_insns", @"max_ms", @"skip_insns"])
+        if (args[key] && (![args[key] isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)args[key]) == CFBooleanGetTypeID() || !isfinite([args[key] doubleValue]) || [args[key] doubleValue] != floor([args[key] doubleValue])))
+            return tool_err(@"slot and budgets must be finite integers");
+    unsigned maxInsns = args[@"max_insns"] ? [args[@"max_insns"] unsignedIntValue] : 4096;
+    unsigned maxMs = args[@"max_ms"] ? [args[@"max_ms"] unsignedIntValue] : 5000;
+    uint64_t skipInsns = args[@"skip_insns"] ? [args[@"skip_insns"] unsignedLongLongValue] : 0;
+    if (!args[@"slot"] || [args[@"slot"] doubleValue] < 0 || [args[@"slot"] doubleValue] > 255 ||
+        (args[@"max_insns"] && ([args[@"max_insns"] doubleValue] < 1 || [args[@"max_insns"] doubleValue] > 65536)) ||
+        (args[@"max_ms"] && ([args[@"max_ms"] doubleValue] < 1 || [args[@"max_ms"] doubleValue] > 30000)) ||
+        (args[@"skip_insns"] && ([args[@"skip_insns"] doubleValue] < 0 || [args[@"skip_insns"] doubleValue] > 1000000)))
+        return tool_err(isControl ? @"control slot or budget out of range" : @"slot or live budget out of range");
+    uint64_t target = 0, original = 0, thread = 0;
+    if (!isControl && !dh_thunk_live_target([args[@"slot"] intValue], &target, &original))
+        return tool_err(@"slot must be an enabled Inline hook in this process");
+    if (args[@"thread_id"] && (![args[@"thread_id"] isKindOfClass:NSString.class] || !dh_parse_addr_arg(args[@"thread_id"], &thread)))
+        return tool_err(@"invalid thread_id");
+    BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (maxInsns <= 16384);
+    BOOL captureCS = args[@"capture_callstack"] ? [args[@"capture_callstack"] boolValue] : YES;
+    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}; unsigned rCount = 0; NSString *pcErr = nil;
+    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc/pc_ranges");
+    DHLivePcRange liveRanges[16];
+    for (unsigned ri = 0; ri < rCount; ri++) { liveRanges[ri].start = rStarts[ri]; liveRanges[ri].end = rEnds[ri]; }
+    NSDictionary *r = isControl
+        ? DHLiveControlArmEx([args[@"slot"] intValue], maxInsns, maxMs, thread, skipInsns, recordSimd, captureCS, startPc, rCount ? liveRanges : NULL, rCount)
+        : DHLiveArmEx([args[@"slot"] intValue], target, original, maxInsns, maxMs, thread, skipInsns, recordSimd, captureCS, startPc, rCount ? liveRanges : NULL, rCount);
+    return [r[@"ok"] boolValue] ? tool_ok(r) : tool_err(r[@"error"]);
+}
+
 // trace_function — QBDI 指令级 trace（一次显式函数调用 + 有界指令记录）。
 static NSDictionary *tool_trace_function(NSDictionary *args) {
     NSString *module = [args[@"module"] isKindOfClass:NSString.class] ? args[@"module"] : nil;
@@ -562,11 +665,43 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
     int maxInsns = [args[@"max_insns"] isKindOfClass:NSNumber.class] ? [args[@"max_insns"] intValue] : 256;
     int maxMs = [args[@"max_ms"] isKindOfClass:NSNumber.class] ? [args[@"max_ms"] intValue] : 3000;
     if (maxInsns < 1) maxInsns = 1;
-    if (maxInsns > 4096) maxInsns = 4096;
+    if (maxInsns > 65536) maxInsns = 65536;
     if (maxMs < 50) maxMs = 50;
-    if (maxMs > 10000) maxMs = 10000;
+    if (maxMs > 30000) maxMs = 30000;
+    NSUInteger sretSize = 0;
+    if (args[@"sret_size"]) {
+        id sv = args[@"sret_size"];
+        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) ||
+            [sv doubleValue] < 0 || [sv doubleValue] > 65536) {
+            return tool_err(@"sret_size must be an integer in 0..65536");
+        }
+        sretSize = [sv unsignedIntegerValue];
+    }
+    uint64_t skipInsns = 0;
+    if (args[@"skip_insns"]) {
+        id sk = args[@"skip_insns"];
+        if (![sk isKindOfClass:NSNumber.class] || [sk doubleValue] != floor([sk doubleValue]) ||
+            [sk doubleValue] < 0 || [sk doubleValue] > 1000000) {
+            return tool_err(@"skip_insns must be an integer in 0..1000000");
+        }
+        skipInsns = [sk unsignedLongLongValue];
+    }
+    BOOL recordRegs = [args[@"record_regs"] boolValue];
+    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0};
+    unsigned rCount = 0;
+    NSString *pcErr = nil;
+    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, &pcErr)) {
+        return tool_err(pcErr ?: @"invalid start_pc or pc_ranges");
+    }
+    DHTracePcRange traceRanges[16];
+    for (unsigned ri = 0; ri < rCount; ri++) {
+        traceRanges[ri].start = rStarts[ri];
+        traceRanges[ri].end = rEnds[ri];
+    }
 
-    NSDictionary *res = DHQBDITraceFunctionWithBuffers(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"]);
+    NSDictionary *res = DHQBDITraceFunctionEx(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"],
+                                              sretSize, skipInsns, recordRegs,
+                                              startPc, rCount ? traceRanges : NULL, rCount);
     if (![res[@"ok"] boolValue]) {
         return tool_err(res[@"error"] ?: @"QBDI trace failed");
     }
@@ -580,7 +715,8 @@ static NSDictionary *tool_hook_method(NSDictionary *args) {
     NSString *cls = args[@"class"], *selector = args[@"selector"];
     if (![cls isKindOfClass:NSString.class] || !cls.length) return tool_err(@"class required");
     if (![selector isKindOfClass:NSString.class] || !selector.length) return tool_err(@"selector required");
-    return dh_install_hook(args, DH_HOOK_METHOD, cls.UTF8String, selector.UTF8String, 0, nil);
+    NSString *label = [args[@"label"] isKindOfClass:NSString.class] ? args[@"label"] : nil;
+    return dh_install_hook(args, DH_HOOK_METHOD, cls.UTF8String, selector.UTF8String, 0, label);
 }
 
 // list_hooks — 枚举当前所有动态 hook (含命中次数与启用状态)。
@@ -602,6 +738,7 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
             @"auto_paused": info[i].auto_paused ? @YES : @NO,
             @"partial": info[i].auto_paused ? @YES : @NO,
             @"spill_to_file": info[i].spill_to_file ? @YES : @NO,
+            @"capture_callstack": info[i].capture_callstack ? @YES : @NO,
             @"risky_target": info[i].risky_target ? @YES : @NO,
             @"enabled": info[i].enabled ? @YES : @NO,
             @"retired": info[i].retired ? @YES : @NO,
@@ -709,38 +846,16 @@ NSDictionary *DHCapabilityHooksExecute(NSString *name, NSDictionary *args) {
         NSDictionary *calibration=DHControlEnsureCalibrated();if(![calibration[@"ok"] boolValue])return tool_err(calibration[@"error"]?:@"owned native control calibration failed");
         NSDictionary *prepared=DHLiveControlPrepare(address,&options);return [prepared[@"ok"] boolValue]?tool_ok(prepared):tool_err(prepared[@"error"]);
     }
-    if([name isEqual:@"trace_control_arm"]) {
-        for(NSString *key in @[@"slot",@"max_insns",@"max_ms"])
-            if(args[key] && (![args[key] isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)args[key])==CFBooleanGetTypeID() || !isfinite([args[key] doubleValue]) || [args[key] doubleValue]!=floor([args[key] doubleValue])))return tool_err(@"slot and budgets must be finite integers");
-        if(!args[@"slot"] || [args[@"slot"] doubleValue]<0 || [args[@"slot"] doubleValue]>255 ||
-           (args[@"max_insns"] && ([args[@"max_insns"] doubleValue]<1 || [args[@"max_insns"] doubleValue]>8192)) ||
-           (args[@"max_ms"] && ([args[@"max_ms"] doubleValue]<1 || [args[@"max_ms"] doubleValue]>10000)))return tool_err(@"control slot or budget out of range");
-        uint64_t thread=0;if(args[@"thread_id"] && (![args[@"thread_id"] isKindOfClass:NSString.class] || !dh_parse_addr_arg(args[@"thread_id"],&thread)))return tool_err(@"invalid thread_id");
-        NSDictionary *r=DHLiveControlArm([args[@"slot"] intValue],args[@"max_insns"]?[args[@"max_insns"] unsignedIntValue]:4096,args[@"max_ms"]?[args[@"max_ms"] unsignedIntValue]:5000,thread);
-        return [r[@"ok"] boolValue]?tool_ok(r):tool_err(r[@"error"]);
-    }
-    if ([name isEqualToString:@"trace_live_arm"]) {
-        id normal=args[@"normal_return"];
-        if (![normal isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)normal)!=CFBooleanGetTypeID() || ![normal boolValue])
-            return tool_err(@"normal_return:true must explicitly assert a known normally returning target");
-        for (NSString *key in @[@"slot",@"max_insns",@"max_ms"])
-            if (args[key] && (![args[key] isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)args[key])==CFBooleanGetTypeID() || !isfinite([args[key] doubleValue]) || [args[key] doubleValue]!=floor([args[key] doubleValue])))
-                return tool_err(@"slot and budgets must be finite integers");
-        if ([args[@"slot"] doubleValue]<0 || [args[@"slot"] doubleValue]>255 ||
-            (args[@"max_insns"] && ([args[@"max_insns"] doubleValue]<1 || [args[@"max_insns"] doubleValue]>8192)) ||
-            (args[@"max_ms"] && ([args[@"max_ms"] doubleValue]<1 || [args[@"max_ms"] doubleValue]>10000))) return tool_err(@"slot or live budget out of range");
-        NSInteger slot=[args[@"slot"] integerValue];uint64_t target=0,original=0,thread=0;
-        if (!args[@"slot"] || !dh_thunk_live_target((int)slot,&target,&original)) return tool_err(@"slot must be an enabled Inline hook in this process");
-        if (args[@"thread_id"] && (![args[@"thread_id"] isKindOfClass:NSString.class] || !dh_parse_addr_arg(args[@"thread_id"],&thread))) return tool_err(@"invalid thread_id");
-        NSDictionary *r=DHLiveArm((int)slot,target,original,args[@"max_insns"]?[args[@"max_insns"] unsignedIntValue]:4096,args[@"max_ms"]?[args[@"max_ms"] unsignedIntValue]:5000,thread);
-        return [r[@"ok"] boolValue]?tool_ok(r):tool_err(r[@"error"]);
-    }
+    if([name isEqual:@"trace_control_arm"]) return dh_arm_live_or_control(args, YES);
+    if([name isEqualToString:@"trace_live_arm"]) return dh_arm_live_or_control(args, NO);
     if ([name isEqualToString:@"trace_live_read"] || [name isEqualToString:@"trace_live_cancel"]) {
-        if (![args[@"trace_id"] isKindOfClass:NSString.class]) return tool_err(@"trace_id must be a string");
+        NSString *tid = [args[@"trace_id"] isKindOfClass:NSString.class] ? args[@"trace_id"]
+                      : ([args[@"traceId"] isKindOfClass:NSString.class] ? args[@"traceId"] : nil);
+        if (!tid.length) return tool_err(@"trace_id must be a string");
         for (NSString *key in @[@"offset",@"limit"])
-            if (args[key] && (![args[key] isKindOfClass:NSNumber.class] || !isfinite([args[key] doubleValue]) || [args[key] doubleValue]!=floor([args[key] doubleValue]) || CFGetTypeID((__bridge CFTypeRef)args[key])==CFBooleanGetTypeID() || [args[key] doubleValue]<0 || [args[key] doubleValue]>8192)) return tool_err(@"invalid page bounds");
-        if (args[@"limit"] && ([args[@"limit"] integerValue]<1 || [args[@"limit"] integerValue]>256)) return tool_err(@"limit must be 1..256");
-        NSDictionary *r=[name isEqualToString:@"trace_live_cancel"]?DHLiveCancel(args[@"trace_id"]):DHLiveRead(args[@"trace_id"],[args[@"offset"] unsignedIntValue],args[@"limit"]?[args[@"limit"] unsignedIntValue]:64);
+            if (args[key] && (![args[key] isKindOfClass:NSNumber.class] || !isfinite([args[key] doubleValue]) || [args[key] doubleValue]!=floor([args[key] doubleValue]) || CFGetTypeID((__bridge CFTypeRef)args[key])==CFBooleanGetTypeID() || [args[key] doubleValue]<0 || [args[key] doubleValue]>65536)) return tool_err(@"invalid page bounds");
+        if (args[@"limit"] && ([args[@"limit"] integerValue]<1 || [args[@"limit"] integerValue]>1024)) return tool_err(@"limit must be 1..1024");
+        NSDictionary *r=[name isEqualToString:@"trace_live_cancel"]?DHLiveCancel(tid):DHLiveRead(tid,[args[@"offset"] unsignedIntValue],args[@"limit"]?[args[@"limit"] unsignedIntValue]:64);
         return [r[@"ok"] boolValue]?tool_ok(r):tool_err(r[@"error"]);
     }
     if ([name isEqualToString:@"run_live_selftest"]) return tool_ok(DHLiveBackendSelfTest());

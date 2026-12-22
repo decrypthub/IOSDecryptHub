@@ -17,10 +17,12 @@ from .device_api import DeviceError
 def export_archive_file(application: Any, bundle_id: str, *, output: str | None = None,
                         categories: list[int] | None = None, force: bool = False,
                         query: str = "", after_seq: int = 0, until_seq: int | None = None,
-                        since_ts_ms: int | None = None, until_ts_ms: int | None = None) -> dict[str, Any]:
+                        since_ts_ms: int | None = None, until_ts_ms: int | None = None,
+                        seq_field: str = "archive") -> dict[str, Any]:
     if not isinstance(bundle_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", bundle_id):
         raise DeviceError("invalid_bundle_id", status=400)
     if (type(force) is not bool or not isinstance(query, str) or len(query.encode("utf-8")) > 4096
+            or seq_field not in {"archive", "agent"}
             or type(after_seq) is not int or after_seq < 0
             or any(v is not None and (type(v) is not int or v < 0)
                    for v in [until_seq, since_ts_ms, until_ts_ms])
@@ -38,8 +40,9 @@ def export_archive_file(application: Any, bundle_id: str, *, output: str | None 
     source = {"connectionId": application.client.endpoint.connection_id,
               "address": application.client.endpoint.base_url, "bundleId": bundle_id}
     filters = {"categories": categories, "query": query, "afterSeq": after_seq, "untilSeq": until_seq,
-               "sinceTsMs": since_ts_ms, "untilTsMs": until_ts_ms}
+               "seqField": seq_field, "sinceTsMs": since_ts_ms, "untilTsMs": until_ts_ms}
     count, first, temporary = 0, True, None
+    agent_seq_matches = 0
     written = 0
     expected_digest = hashlib.sha256()
     try:
@@ -63,9 +66,20 @@ def export_archive_file(application: Any, bundle_id: str, *, output: str | None 
             write(json.dumps(header, ensure_ascii=False)[:-1] + ',"events":[')
 
             def page_received(page):
-                nonlocal count, first
+                nonlocal count, first, agent_seq_matches
                 for event in sorted(page["events"], key=lambda item: item["seq"], reverse=True):
-                    sequence = event["seq"]
+                    if seq_field == "agent":
+                        sequence = event.get("agentSeq")
+                        if not isinstance(sequence, int):
+                            sequence = event["seq"]
+                    else:
+                        sequence = event["seq"]
+                        agent_seq = event.get("agentSeq")
+                        if (isinstance(agent_seq, int)
+                                and (after_seq > 0 or until_seq is not None)
+                                and agent_seq > after_seq
+                                and (until_seq is None or agent_seq <= until_seq)):
+                            agent_seq_matches += 1
                     timestamp = event.get("timeMs")
                     if sequence <= after_seq or (until_seq is not None and sequence > until_seq):
                         continue
@@ -98,8 +112,16 @@ def export_archive_file(application: Any, bundle_id: str, *, output: str | None 
                 observed_bytes += len(chunk)
         if observed_bytes != written or digest.digest() != expected_digest.digest():
             raise DeviceError("export_file_changed", "Published file changed before verification; it was not deleted")
-        return {"ok": True, "path": str(destination), "bytes": written, "sha256": digest.hexdigest(),
-                "count": count, "source": source, "filters": filters, "coverage": result["coverage"]}
+        summary: dict[str, Any] = {
+            "ok": True, "path": str(destination), "bytes": written, "sha256": digest.hexdigest(),
+            "count": count, "source": source, "filters": filters, "coverage": result["coverage"],
+        }
+        if count == 0 and seq_field == "archive" and agent_seq_matches > 0:
+            summary["hint"] = (
+                f"0 archive rows matched archive seq range, but {agent_seq_matches} row(s) matched by agentSeq; "
+                "retry with seqField='agent' when filtering with live query_events seq numbers."
+            )
+        return summary
     except FileExistsError as error:
         raise DeviceError("export_output_exists", "Output appeared during export; it was not overwritten", status=409) from error
     except OSError as error:

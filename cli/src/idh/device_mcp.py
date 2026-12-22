@@ -14,38 +14,69 @@ from .prompts import PromptStore
 _CONFIRMATION = {"type": "boolean", "description": "CLI-local confirmation of the user's explicit state-changing request. Not sent to the phone."}
 
 
-def _valid_arguments(value: Any, schema: dict[str, Any]) -> bool:
-    """Validate the deliberately small schemas of our five stable CLI tools."""
+_MCP_PRETTY_THRESHOLD = 4096
+
+
+def _validate_arguments_error(value: Any, schema: dict[str, Any], path: str = "$") -> str | None:
+    """Validate the deliberately small schemas of our stable CLI tools with actionable errors."""
     kind = schema.get("type")
     if kind == "object":
-        if not isinstance(value, dict) or any(k not in value for k in schema.get("required", [])):
-            return False
+        if not isinstance(value, dict):
+            return f"{path}: expected object"
+        missing = [k for k in schema.get("required", []) if k not in value]
+        if missing:
+            return f"{path}: missing required argument(s): {', '.join(missing)}"
         properties = schema.get("properties", {})
-        if schema.get("additionalProperties") is False and set(value) - set(properties):
-            return False
-        return all(k not in properties or _valid_arguments(v, properties[k]) for k, v in value.items())
+        if schema.get("additionalProperties") is False:
+            unknown = sorted(set(value) - set(properties))
+            if unknown:
+                allowed = ", ".join(sorted(properties))
+                return f"{path}: unknown argument(s): {', '.join(unknown)} (allowed: {allowed})"
+        for k, v in value.items():
+            if k in properties:
+                err = _validate_arguments_error(v, properties[k], f"{path}.{k}")
+                if err is not None:
+                    return err
+        return None
     if kind == "array":
-        if not isinstance(value, list) or len(value) < schema.get("minItems", 0):
-            return False
+        if not isinstance(value, list):
+            return f"{path}: expected array"
+        min_items = schema.get("minItems", 0)
+        if len(value) < min_items:
+            return f"{path}: array must have at least {min_items} item(s)"
         if "maxItems" in schema and len(value) > schema["maxItems"]:
-            return False
+            return f"{path}: array must have at most {schema['maxItems']} item(s)"
         if schema.get("uniqueItems") and any(v in value[:i] for i, v in enumerate(value)):
-            return False
-        return all(_valid_arguments(v, schema.get("items", {})) for v in value)
+            return f"{path}: array items must be unique"
+        item_schema = schema.get("items", {})
+        for idx, item in enumerate(value):
+            err = _validate_arguments_error(item, item_schema, f"{path}[{idx}]")
+            if err is not None:
+                return err
+        return None
     if kind == "string" and not isinstance(value, str):
-        return False
+        return f"{path}: expected string"
     if kind == "boolean" and type(value) is not bool:
-        return False
+        return f"{path}: expected boolean"
     if kind == "integer" and type(value) is not int:
-        return False
+        return f"{path}: expected integer"
     if "enum" in schema and value not in schema["enum"]:
-        return False
-    return not (("minimum" in schema and value < schema["minimum"])
-                or ("maximum" in schema and value > schema["maximum"]))
+        return f"{path}: value must be one of {schema['enum']}"
+    if "minimum" in schema and value < schema["minimum"]:
+        return f"{path}: value {value} is below minimum {schema['minimum']}"
+    if "maximum" in schema and value > schema["maximum"]:
+        return f"{path}: value {value} exceeds maximum {schema['maximum']}"
+    return None
+
+
+def _valid_arguments(value: Any, schema: dict[str, Any]) -> bool:
+    return _validate_arguments_error(value, schema) is None
 
 
 def mcp_result(data: dict[str, Any], *, error: bool = False) -> dict[str, Any]:
-    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+    compact = json.dumps(data, ensure_ascii=False)
+    text = json.dumps(data, ensure_ascii=False, indent=2) if len(compact) > _MCP_PRETTY_THRESHOLD else compact
+    return {"content": [{"type": "text", "text": text}],
             "structuredContent": data, "isError": error}
 
 
@@ -117,8 +148,9 @@ class DeviceMCPServer:
                              if t["name"] == name), None)
                 if tool is None:
                     return self._error(identity, -32602, "Unknown CLI tool; use idh_list_capabilities and idh_call_operation")
-                if not _valid_arguments(args, tool["inputSchema"]):
-                    return self._error(identity, -32602, "Invalid tool arguments")
+                validation_error = _validate_arguments_error(args, tool["inputSchema"])
+                if validation_error is not None:
+                    return self._error(identity, -32602, f"Invalid tool arguments: {validation_error}")
                 try:
                     if name == "idh_list_processes":
                         if args:
@@ -258,7 +290,7 @@ class DeviceMCPServer:
                     "section": {"type": "string", "enum": ["process", "diagnostics", "settings"]},
                     "board": {"type": "string", "enum": ["all", "general", "crypto", "file", "sys", "dump"]}}},
              "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}},
-            {"name": "idh_export_events", "description": "Export the selected App's retention-limited stored archive to an atomic local JSON file. Shares fixed-boundary traversal and budgets; returns a path, hash, count and coverage, not unbounded raw data. Requires explicit local-file write confirmation.",
+            {"name": "idh_export_events", "description": "Export the selected App's retention-limited stored archive to an atomic local JSON file. Shares fixed-boundary traversal and budgets; returns a path, hash, count and coverage, not unbounded raw data. Note: afterSeq/untilSeq filter archive row seq by default; pass seqField='agent' when filtering with live query_events seq numbers. Requires explicit local-file write confirmation.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["bundleId", "allow_mutation"], "properties": {
                     "bundleId": {"type": "string"}, "output": {"type": "string"},
@@ -267,6 +299,8 @@ class DeviceMCPServer:
                                    "items": {"type": "integer", "minimum": 0, "maximum": 8}},
                     "force": {"type": "boolean"}, "query": {"type": "string"},
                     "afterSeq": {"type": "integer", "minimum": 0}, "untilSeq": {"type": "integer", "minimum": 0},
+                    "seqField": {"type": "string", "enum": ["archive", "agent"],
+                                 "description": "Sequence space for afterSeq/untilSeq: 'archive' (default stored row seq) or 'agent' (live process agentSeq from query_events)"},
                     "sinceTsMs": {"type": "integer", "minimum": 0}, "untilTsMs": {"type": "integer", "minimum": 0},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},

@@ -247,12 +247,48 @@ static BOOL idh_uiopen(NSString *bundleID, NSString *execName) {
         execl(tool, tool, "--bundleid", bid, (char *)NULL);
         _exit(127);
     }
+    NSDictionary *meta = idh_app_map()[bundleID];
+    NSString *appPath = meta[@"appPath"];
+    NSString *wanted = (appPath.length && execName.length)
+        ? [[appPath stringByAppendingPathComponent:execName] stringByResolvingSymlinksInPath] : nil;
     usleep(300 * 1000);
     for (int i = 0; i < 50; i++) {
         idh_reap_child(pid, 1);
-        if (idh_name_running(execName, idh_running_names())) {
+        pid_t foundPid = 0;
+        if (wanted.length) {
+            int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+            size_t len = 0;
+            if (sysctl(mib, 4, NULL, &len, NULL, 0) == 0 && len > 0) {
+                struct kinfo_proc *procs = malloc(len);
+                if (procs) {
+                    if (sysctl(mib, 4, procs, &len, NULL, 0) == 0) {
+                        for (size_t k = 0; k < len / sizeof(struct kinfo_proc); k++) {
+                            pid_t cand = procs[k].kp_proc.p_pid;
+                            if (cand <= 1 || cand == getpid()) continue;
+                            NSString *path = IDHSessionExecutablePath(cand);
+                            if (path && [[path stringByResolvingSymlinksInPath] isEqualToString:wanted]) {
+                                foundPid = cand;
+                                break;
+                            }
+                        }
+                    }
+                    free(procs);
+                }
+            }
+        } else if (idh_name_running(execName, idh_running_names())) {
             idh_finish_child(pid);
             return YES;
+        }
+        if (foundPid > 1) {
+            // Short post-launch liveness confirmation: reject instant launch crash as false-green.
+            usleep(250 * 1000);
+            if (kill(foundPid, 0) == 0) {
+                NSString *stillPath = IDHSessionExecutablePath(foundPid);
+                if (!wanted.length || (stillPath && [[stillPath stringByResolvingSymlinksInPath] isEqualToString:wanted])) {
+                    idh_finish_child(pid);
+                    return YES;
+                }
+            }
         }
         usleep(100 * 1000);
     }
@@ -300,13 +336,28 @@ NSDictionary *idh_app_control(NSString *bundleID, BOOL relaunch, NSArray<NSNumbe
     }
     if(remaining.count)return @{@"ok":@NO,@"error":@"process_still_running",@"bundleId":bundleID,@"remainingPids":remaining,@"killedPids":killed};
     BOOL relaunched=NO;
+    NSMutableArray *launchedPids=[NSMutableArray new];
     if(relaunch){
         relaunched=idh_uiopen(bundleID,execName);
         if(!relaunched && [meta[@"kind"] isEqual:@"jb"])
             relaunched=idh_spawn_mobile([appPath stringByAppendingPathComponent:execName],execName);
         if(!relaunched)return @{@"ok":@NO,@"error":@"relaunch_failed",@"bundleId":bundleID,@"stopped":@YES,@"killedPids":killed};
+        size_t postLen=0;
+        if(sysctl(mib,4,NULL,&postLen,NULL,0)==0 && postLen){
+            struct kinfo_proc *postProcs=malloc(postLen);
+            if(postProcs){
+                if(sysctl(mib,4,postProcs,&postLen,NULL,0)==0){
+                    for(size_t i=0;i<postLen/sizeof(struct kinfo_proc);i++){
+                        pid_t pid=postProcs[i].kp_proc.p_pid;if(pid<=1 || pid==getpid())continue;
+                        NSString *path=IDHSessionExecutablePath(pid);
+                        if(path && [[path stringByResolvingSymlinksInPath] isEqualToString:wanted])[launchedPids addObject:@(pid)];
+                    }
+                }
+                free(postProcs);
+            }
+        }
     }
-    return @{@"ok":@YES,@"bundleId":bundleID,@"stopped":@YES,@"relaunched":@(relaunched),@"matchedPids":matched,@"killedPids":killed,@"generationFenced":expectedPids?@YES:@NO};
+    return @{@"ok":@YES,@"bundleId":bundleID,@"stopped":@YES,@"relaunched":@(relaunched),@"matchedPids":matched,@"killedPids":killed,@"launchedPids":launchedPids,@"generationFenced":expectedPids?@YES:@NO};
 }
 NSDictionary *idh_app_relaunch(NSString *bundleID) { return idh_app_control(bundleID,YES,nil); }
 

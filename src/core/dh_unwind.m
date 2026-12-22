@@ -162,7 +162,7 @@ failed:
     atomic_fetch_add(&rule->rejected[reason],1);out->recipeRejection=reason;return 0;
 }
 const char *dh_unwind_stop_name(unsigned reason) {
-    static const char *names[]={"legacy-or-unspecified","backend-unavailable","register-error","frame-cycle","procedure-unavailable","step-error","libunwind-metadata-stop","zero-pc","frame-budget","no-caller","encoded-record-truncated","registered-recipe-refused-before-system-step"};
+    static const char *names[]={"legacy-or-unspecified","backend-unavailable","register-error","frame-cycle","procedure-unavailable","step-error","libunwind-metadata-stop","zero-pc","frame-budget","no-caller","encoded-record-truncated","registered-recipe-refused-before-system-step","unsafe-frame-pointer-or-stack","skipped-by-option"};
     return reason<sizeof(names)/sizeof(*names)?names[reason]:"unknown";
 }
 static void stack_bounds(DHRawStack *out) {
@@ -170,6 +170,50 @@ static void stack_bounds(DHRawStack *out) {
     uint64_t length=pthread_get_stacksize_np(pthread_self());
     if(length<=out->stackHigh)out->stackLow=out->stackHigh-length;
 }
+#if defined(__arm64__) || defined(__aarch64__)
+// Guard against system libunwind::UnwindCursor::step() dereferencing invalid
+// FP/CFA pointers (e.g. fp=0 -> reads fp-8 == 0xfffffffffffffff8) on VMP,
+// obfuscated, or hand-written frames lacking valid CFI.
+static int arm64_step_frame_safe(const unw_proc_info_t *info, uint64_t sp, uint64_t fp, const DHRawStack *out) {
+    uint64_t low = out->stackLow, high = out->stackHigh;
+    if (low < high && (sp < low || sp >= high)) return 0;
+    uint64_t probe[3] = {0};
+    if (!safe_read(NULL, sp, &probe[0], sizeof(uint64_t))) return 0;
+    uint32_t fmt = (uint32_t)info->format;
+    uint32_t mode = fmt & 0x0F000000u;
+    if (mode == 0x02000000u) { // UNWIND_ARM64_MODE_FRAMELESS
+        uint64_t stackSize = (uint64_t)((fmt >> 12) & 0xFFFu) * 16ULL;
+        if (stackSize > 0) {
+            if (sp + stackSize < sp) return 0;
+            if (low < high && sp + stackSize > high) return 0;
+            if (stackSize >= 16 && !safe_read(NULL, sp + stackSize - 16, probe, 16)) return 0;
+        }
+        return 1;
+    }
+    if (mode == 0x04000000u) { // UNWIND_ARM64_MODE_FRAME (uses FP chain and [fp - savedRegs .. fp + 16))
+        if (fp < 0x1000ULL || (fp & 7ULL) != 0) return 0;
+        if (low < high && (fp < low || fp + 16 > high)) return 0;
+        if (!safe_read(NULL, fp, probe, 16)) return 0;
+        if (fp >= 8 && (low >= high || fp - 8 >= low)) {
+            if (!safe_read(NULL, fp - 8, probe, 8)) return 0;
+        }
+        return 1;
+    }
+    if (mode == 0x03000000u) { // UNWIND_ARM64_MODE_DWARF (explicit CFI; may use x19/SP CFA instead of FP)
+        return 1;
+    }
+    // Fallback/unknown compact encoding (0): libunwind falls back to FP chain and may read [fp-8].
+    // Refuse obviously corrupt/zero FP.
+    if (fp == 0) return 0;
+    if (fp < 0x1000ULL || (fp & 7ULL) != 0) return 0;
+    if (low < high && (fp < low || fp + 16 > high)) return 0;
+    if (!safe_read(NULL, fp, probe, 16)) return 0;
+    if (fp >= 8 && (low >= high || fp - 8 >= low)) {
+        if (!safe_read(NULL, fp - 8, probe, 8)) return 0;
+    }
+    return 1;
+}
+#endif
 static void walk_cursor(unw_cursor_t *cursor,DHRawStack *out) {
     uint64_t previousPC=0,previousSP=0;
     while (out->count<DH_STACK_MAX) {
@@ -197,6 +241,13 @@ static void walk_cursor(unw_cursor_t *cursor,DHRawStack *out) {
         unw_proc_info_t info;
         if ((out->error=getProcedure(cursor,&info))) {out->stopReason=DH_UNWIND_NO_PROCEDURE;return;}
         out->procedureStart=procedure_address(&info,offsetof(unw_proc_info_t,start_ip));out->procedureEnd=procedure_address(&info,offsetof(unw_proc_info_t,end_ip));
+#if defined(__arm64__) || defined(__aarch64__)
+        if (!arm64_step_frame_safe(&info, sp, out->terminalFP, out)) {
+            out->error = UNW_EBADFRAME;
+            out->stopReason = DH_UNWIND_UNSAFE_FRAME;
+            return;
+        }
+#endif
         int step=stepCursor(cursor);
         out->stepResult=step;
         if (!step) {out->complete=1;out->stopReason=DH_UNWIND_METADATA_STOP;return;}

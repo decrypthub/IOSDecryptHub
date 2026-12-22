@@ -32,6 +32,8 @@ void dh_symtab_image_name(int idx, char *buf, size_t buflen, int *isMain);
 //   cb    为 NULL 时只计数(用于取导入总数)。
 // 返回匹配到的导入符号总数。
 int  dh_symtab_imports(int idx, const char *q, int limit, dh_sym_cb cb, void *ctx);
+// 带 offset 分页的导入符号枚举。
+int  dh_symtab_imports_paged(int idx, const char *q, int offset, int limit, dh_sym_cb cb, void *ctx);
 
 #ifdef __cplusplus
 }

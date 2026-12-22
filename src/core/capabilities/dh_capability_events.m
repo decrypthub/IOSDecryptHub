@@ -19,8 +19,15 @@
 #define DH_VERSION_STR "0.0.0"
 #endif
 
-static NSInteger category_from_string(NSString *c) {
-    if (![c isKindOfClass:NSString.class] || c.length == 0 || [c isEqualToString:@"all"]) return -1;
+static NSInteger category_from_value(id raw) {
+    if ([raw isKindOfClass:NSNumber.class]) {
+        NSInteger n = [(NSNumber *)raw integerValue];
+        if (n >= 0 && n < dh_log_category_count()) return n;
+        return -1;
+    }
+    if (![raw isKindOfClass:NSString.class]) return -1;
+    NSString *c = (NSString *)raw;
+    if (c.length == 0 || [c isEqualToString:@"all"]) return -1;
     for (NSInteger i = 0; i < dh_log_category_count(); i++)
         if ([c isEqualToString:@(dh_log_category_name(i))]) return i;
     // 别名
@@ -30,6 +37,10 @@ static NSInteger category_from_string(NSString *c) {
     if ([c isEqualToString:@"network"])    return DHCategoryNetwork;
     if ([c isEqualToString:@"kc"])         return DHCategoryKeychain;
     return -1;
+}
+
+static NSInteger category_from_string(id c) {
+    return category_from_value(c);
 }
 
 // list_keychain_items —— 直接查看: 进程内枚举本 App 当前有权读到的 Keychain 条目,
@@ -223,6 +234,7 @@ static NSDictionary *tool_wait_events(NSDictionary *args) {
                 if (e.seq <= since) continue;
                 if (e.seq > scannedMax) scannedMax = e.seq;
                 if (op && ![e.operation isEqualToString:op]) continue;
+                if (!event_passes_context(e, args)) continue;
                 if (!event_passes_extra(e, outHexEq, outHexPre, outLen, tid, 0, 0, stackHas)) continue;
                 [hit addObject:e];
                 if (e.seq > returnedMax) returnedMax = e.seq;
@@ -590,7 +602,7 @@ static NSDictionary *tool_get_event(NSDictionary *args) {
     NSNumber *seqN = args[@"seq"];
     if (![seqN isKindOfClass:NSNumber.class]) return tool_err(@"missing 'seq'");
     DHLogEntry *e = [[DHLogStore shared] entryWithSeq:(uint64_t)seqN.unsignedLongLongValue];
-    if (!e) return tool_err([NSString stringWithFormat:@"no event with seq %@", seqN]);
+    if (!e) return tool_err([NSString stringWithFormat:@"no event with seq %@ in live in-memory buffer (it may have rolled out; use read_app_events or idh_export_events to inspect the stored archive)", seqN]);
     return tool_ok(event_detail_with_frames(e, NSUIntegerMax, YES));
 }
 

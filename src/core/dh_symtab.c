@@ -92,17 +92,25 @@ void dh_symtab_image_name(int idx, char *buf, size_t buflen, int *isMain) {
     if (mh && mh->magic == MH_MAGIC_64 && isMain) *isMain = (mh->filetype == MH_EXECUTE) ? 1 : 0;
 }
 
-int dh_symtab_imports(int idx, const char *q, int limit, dh_sym_cb cb, void *ctx) {
+int dh_symtab_imports_paged(int idx, const char *q, int offset, int limit, dh_sym_cb cb, void *ctx) {
     const struct nlist_64 *st = NULL; const char *str = NULL; uint32_t nsyms = 0, strsize = 0;
     if (!image_symtab(idx, &st, &str, &nsyms, &strsize, NULL)) return 0;
+    if (offset < 0) offset = 0;
 
     int matched = 0, called = 0;
     for (uint32_t i = 0; i < nsyms; i++) {
         const char *nm = NULL;
         if (!undef_name(&st[i], str, strsize, &nm)) continue;
         if (q && q[0] && !strstr(nm, q)) continue;
+        if (matched >= offset && cb && (limit <= 0 || called < limit)) {
+            cb(nm, ctx);
+            called++;
+        }
         matched++;
-        if (cb && (limit <= 0 || called < limit)) { cb(nm, ctx); called++; }
     }
     return matched;
+}
+
+int dh_symtab_imports(int idx, const char *q, int limit, dh_sym_cb cb, void *ctx) {
+    return dh_symtab_imports_paged(idx, q, 0, limit, cb, ctx);
 }

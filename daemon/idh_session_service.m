@@ -373,8 +373,39 @@ static NSString *forwardLane(NSString *name) {
     return @"ordinary";
 }
 
+static NSDictionary *normalizeDeviceArguments(NSDictionary *arguments, NSDictionary *properties) {
+    if (![arguments isKindOfClass:NSDictionary.class] || !arguments.count) return arguments;
+    NSMutableDictionary *m = nil;
+    NSArray<NSArray<NSString *> *> *pairs = @[
+        @[@"bundleId", @"bundle_id"],
+        @[@"processGeneration", @"process_generation"],
+        @[@"processGenerations", @"process_generations"],
+    ];
+    for (NSArray<NSString *> *pair in pairs) {
+        NSString *camel = pair[0], *snake = pair[1];
+        BOOL wantsCamel = properties ? (properties[camel] != nil && properties[snake] == nil) : YES;
+        BOOL wantsSnake = properties ? (properties[snake] != nil && properties[camel] == nil) : NO;
+        if (wantsCamel && !arguments[camel] && arguments[snake]) {
+            if (!m) m = [arguments mutableCopy];
+            m[camel] = m[snake];
+            [m removeObjectForKey:snake];
+        } else if (wantsSnake && !arguments[snake] && arguments[camel]) {
+            if (!m) m = [arguments mutableCopy];
+            m[snake] = m[camel];
+            [m removeObjectForKey:camel];
+        }
+    }
+    return m ?: arguments;
+}
+
 - (NSDictionary *)beginForwardLocked:(NSString *)name arguments:(NSDictionary *)arguments {
     if (![name isKindOfClass:NSString.class] || !name.length || name.length > 64) return failure(@"invalid_arguments");
+    if ([arguments isKindOfClass:NSDictionary.class] && !arguments[@"bundleId"] && arguments[@"bundle_id"]) {
+        NSMutableDictionary *norm = [arguments mutableCopy];
+        norm[@"bundleId"] = norm[@"bundle_id"];
+        [norm removeObjectForKey:@"bundle_id"];
+        arguments = norm;
+    }
     NSDictionary *identity = [self processIdentity:arguments];
     if (![identity[@"ok"] boolValue]) return identity;
     NSString *generation = identity[@"processGeneration"];
@@ -522,6 +553,7 @@ static NSString *forwardLane(NSString *name) {
     if(![checked[@"ok"] boolValue])return IDHDeviceResponse(requestId,checked);
     NSString *operation=request[@"operation"];NSDictionary *arguments=request[@"arguments"];
     if([operation isEqual:@"capabilities.list"]) {
+        arguments = normalizeDeviceArguments(arguments, @{@"bundleId": @YES, @"processGeneration": @YES});
         for(NSString *key in arguments)if(![@[@"bundleId",@"processGeneration"] containsObject:key])
             return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_arguments",nil));
         NSMutableArray *operations=[IDHDeviceOperations() mutableCopy];
@@ -554,6 +586,8 @@ static NSString *forwardLane(NSString *name) {
     NSDictionary *definition=nil;
     for(NSDictionary *candidate in IDHDeviceOperations())if([candidate[@"name"] isEqual:operation]){definition=candidate;break;}
     if(definition){
+        NSDictionary *props = [definition[@"inputSchema"] isKindOfClass:NSDictionary.class] ? definition[@"inputSchema"][@"properties"] : nil;
+        arguments = normalizeDeviceArguments(arguments, [props isKindOfClass:NSDictionary.class] ? props : nil);
         NSDictionary *error=IDHCapabilityArgumentError(arguments,definition[@"inputSchema"]);
         if(error)return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_arguments",error));
         __block NSDictionary *result;
@@ -919,8 +953,9 @@ static NSString *forwardLane(NSString *name) {
                 [cats addObject:c];
             }
         }
+        NSString *seqField = [arguments[@"seq_field"] isKindOfClass:NSString.class] ? arguments[@"seq_field"] : @"archive";
         NSDictionary *page = [_store queryEventsForBundle:bundle categories:cats
-                                                    after:after before:before limit:limit.unsignedIntegerValue];
+                                                    after:after before:before seqField:seqField limit:limit.unsignedIntegerValue];
         return page ?: failure(@"storage_error");
     }
     return failure(@"unknown_tool");

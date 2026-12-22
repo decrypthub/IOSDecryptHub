@@ -41,28 +41,97 @@ typedef struct {
     NSMutableArray *insns;
     int             max;
     int             count;
+    uint64_t        skipRemaining;
+    uint64_t        skipped;
+    uint64_t        filtered;
+    uint64_t        startPc;
+    BOOL            startedRecording;
+    DHTracePcRange  pcRanges[16];
+    unsigned        pcRangeCount;
+    BOOL            recordRegs;
     uint64_t        deadline;
     BOOL            truncated;
     const char     *stop;
 } DHTraceCtx;
 
 static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void *data) {
-    (void)gpr; (void)fpr;
+    (void)fpr;
     DHTraceCtx *c = (DHTraceCtx *)data;
     if (c->count >= c->max) {
         c->truncated = YES;
         c->stop = "instruction-limit";
         return QBDI_STOP;
     }
+    uint64_t curPc = gpr ? (uint64_t)gpr->pc : 0;
+    if (c->startPc && !c->startedRecording) {
+        if (curPc == c->startPc) {
+            c->startedRecording = YES;
+        } else {
+            c->filtered++;
+            if ((c->filtered & 0x3FFULL) == 0 && dh_trace_now_ns() > c->deadline) {
+                c->truncated = YES;
+                c->stop = "time-limit";
+                return QBDI_STOP;
+            }
+            return QBDI_CONTINUE;
+        }
+    }
+    if (c->pcRangeCount > 0) {
+        BOOL inRange = NO;
+        for (unsigned ri = 0; ri < c->pcRangeCount; ri++) {
+            if (curPc >= c->pcRanges[ri].start && curPc < c->pcRanges[ri].end) {
+                inRange = YES;
+                break;
+            }
+        }
+        if (!inRange) {
+            c->filtered++;
+            if ((c->filtered & 0x3FFULL) == 0 && dh_trace_now_ns() > c->deadline) {
+                c->truncated = YES;
+                c->stop = "time-limit";
+                return QBDI_STOP;
+            }
+            return QBDI_CONTINUE;
+        }
+    }
+    if (c->skipRemaining > 0) {
+        c->skipRemaining--;
+        c->skipped++;
+        if ((c->skipped & 0x3FFULL) == 0 && dh_trace_now_ns() > c->deadline) {
+            c->truncated = YES;
+            c->stop = "time-limit";
+            return QBDI_STOP;
+        }
+        return QBDI_CONTINUE;
+    }
     const InstAnalysis *a = qbdi_getInstAnalysis(
         vm, (AnalysisType)(QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY));
     if (a) {
-        [c->insns addObject:@{
-            @"pc":       @(a->address),
-            @"size":     @(a->instSize),
-            @"mnemonic": a->mnemonic ? @(a->mnemonic) : @"",
-            @"disasm":   a->disassembly ? @(a->disassembly) : @"",
-        }];
+        if (c->recordRegs && gpr) {
+            uint64_t rv[16] = {
+                gpr->x0, gpr->x1, gpr->x2, gpr->x3, gpr->x4, gpr->x5, gpr->x6, gpr->x7,
+                gpr->x8, gpr->x9, gpr->x10, gpr->x11, gpr->x12, gpr->x13, gpr->x14, gpr->x15
+            };
+            NSMutableArray *regs = [NSMutableArray arrayWithCapacity:16];
+            for (int ri = 0; ri < 16; ri++) {
+                [regs addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rv[ri]]];
+            }
+            [c->insns addObject:@{
+                @"pc":       @(a->address),
+                @"size":     @(a->instSize),
+                @"mnemonic": a->mnemonic ? @(a->mnemonic) : @"",
+                @"disasm":   a->disassembly ? @(a->disassembly) : @"",
+                @"sp":       [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->sp],
+                @"x0_x15":   regs,
+            }];
+        } else {
+            [c->insns addObject:@{
+                @"pc":       @(a->address),
+                @"size":     @(a->instSize),
+                @"mnemonic": a->mnemonic ? @(a->mnemonic) : @"",
+                @"disasm":   a->disassembly ? @(a->disassembly) : @"",
+            }];
+        }
     }
     c->count++;
     if (dh_trace_now_ns() > c->deadline) {
@@ -142,12 +211,27 @@ NSDictionary *DHQBDITraceFunction(NSString *module, NSString *symbol, uint64_t a
 
 NSDictionary *DHQBDITraceFunctionWithBuffers(NSString *module, NSString *symbol, uint64_t addr,
     const uint64_t *args, int argc, int maxInsns, int maxMs, NSArray *buffers) {
+    return DHQBDITraceFunctionEx(module, symbol, addr, args, argc, maxInsns, maxMs, buffers, 0, 0, NO, 0, NULL, 0);
+}
+
+NSDictionary *DHQBDITraceFunctionEx(NSString *module, NSString *symbol, uint64_t addr,
+    const uint64_t *args, int argc, int maxInsns, int maxMs, NSArray *buffers,
+    NSUInteger sretSize, uint64_t skipInsns, BOOL recordRegs,
+    uint64_t startPc, const DHTracePcRange *pcRanges, unsigned pcRangeCount) {
 #if !DH_HAVE_QBDI
-    (void)module; (void)symbol; (void)addr; (void)args; (void)argc; (void)maxInsns; (void)maxMs; (void)buffers;
+    (void)module; (void)symbol; (void)addr; (void)args; (void)argc; (void)maxInsns; (void)maxMs;
+    (void)buffers; (void)sretSize; (void)skipInsns; (void)recordRegs;
+    (void)startPc; (void)pcRanges; (void)pcRangeCount;
     return @{@"ok": @NO,
              @"error": @"QBDI is not linked in this build",
              @"backend": @"unavailable"};
 #else
+    if (sretSize > 65536)
+        return @{@"ok": @NO, @"error": @"sret_size must be within 0..65536"};
+    if (skipInsns > 1000000ULL)
+        return @{@"ok": @NO, @"error": @"skip_insns must be within 0..1000000"};
+    if (pcRangeCount > 16)
+        return @{@"ok": @NO, @"error": @"pc_ranges supports at most 16 ranges"};
     if (argc < 0 || argc > 8 || (argc && !args))
         return @{@"ok": @NO, @"error": @"trace supports at most eight fixed GPR arguments"};
     if (buffers && (![buffers isKindOfClass:NSArray.class] || buffers.count > 8))
@@ -182,9 +266,9 @@ NSDictionary *DHQBDITraceFunctionWithBuffers(NSString *module, NSString *symbol,
         [seen addObject:index];[ownedBuffers addObject:data];[bufferArgs addObject:index];[bufferSizes addObject:@(length)];
     }
     if (maxInsns < 1) maxInsns = 1;
-    if (maxInsns > 8192) maxInsns = 8192;
+    if (maxInsns > 65536) maxInsns = 65536;
     if (maxMs < 50) maxMs = 50;
-    if (maxMs > 10000) maxMs = 10000;
+    if (maxMs > 30000) maxMs = 30000;
 
     NSString *err = nil;
     void *target = dh_trace_resolve(module, symbol, addr, &err);
@@ -213,9 +297,26 @@ NSDictionary *DHQBDITraceFunctionWithBuffers(NSString *module, NSString *symbol,
         return @{@"ok": @NO, @"error": @"qbdi_allocateVirtualStack failed", @"backend": @"qbdi-ios"};
     }
 
+    NSMutableData *sretBuf = sretSize > 0 ? [NSMutableData dataWithLength:sretSize] : nil;
+    if (sretBuf) {
+        gpr->x8 = (rword)(uintptr_t)sretBuf.mutableBytes;
+    }
+
     NSMutableArray *insns = [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(maxInsns, 512)];
-    DHTraceCtx ctx = { insns, maxInsns, 0, dh_trace_now_ns() + (uint64_t)maxMs * 1000000ULL,
-                       NO, "completed" };
+    DHTraceCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.insns = insns;
+    ctx.max = maxInsns;
+    ctx.skipRemaining = skipInsns;
+    ctx.startPc = startPc;
+    ctx.startedRecording = (startPc == 0);
+    if (pcRanges && pcRangeCount > 0) {
+        memcpy(ctx.pcRanges, pcRanges, pcRangeCount * sizeof(DHTracePcRange));
+        ctx.pcRangeCount = pcRangeCount;
+    }
+    ctx.recordRegs = recordRegs;
+    ctx.deadline = dh_trace_now_ns() + (uint64_t)maxMs * 1000000ULL;
+    ctx.stop = "completed";
 
     BOOL instrumented = qbdi_addInstrumentedModuleFromAddr(vm, (rword)(uintptr_t)target);
     uint32_t cbId = QBDI_INVALID_EVENTID;
@@ -268,7 +369,7 @@ NSDictionary *DHQBDITraceFunctionWithBuffers(NSString *module, NSString *symbol,
     if (module.length) targetInfo[@"module"] = module;
     if (symbol.length) targetInfo[@"symbol"] = symbol;
 
-    return @{
+    NSMutableDictionary *result = [@{
         @"ok": @YES,
         @"backend": @"qbdi-ios",
         @"executionMode": @"replay", @"contextComplete": @NO,
@@ -285,12 +386,30 @@ NSDictionary *DHQBDITraceFunctionWithBuffers(NSString *module, NSString *symbol,
         @"retval": [NSString stringWithFormat:@"0x%llx", (unsigned long long)retval],
         @"retval_dec": @(retval),
         @"count": @(ctx.count),
+        @"skipped": @(ctx.skipped),
+        @"filtered": @(ctx.filtered),
+        @"start_pc": startPc ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)startPc] : (id)[NSNull null],
+        @"pc_range_count": @(pcRangeCount),
+        @"record_regs": @(recordRegs ? YES : NO),
         @"truncated": ctx.truncated ? @YES : @NO,
         @"stop_reason": ctx.stop ? @(ctx.stop) : @"completed",
         @"duration_ms": @(elapsedMs),
         @"instructions": insns,
         @"buffers": bufferResults,
         @"warnings": warnings,
-    };
+    } mutableCopy];
+    if (sretBuf) {
+        NSMutableData *sretEnc = [NSMutableData dataWithLength:sretSize * 2];
+        char *sretText = sretEnc.mutableBytes;
+        const uint8_t *sb = sretBuf.bytes;
+        for (NSUInteger j = 0; j < sretSize; j++) {
+            sretText[2 * j] = digits[sb[j] >> 4];
+            sretText[2 * j + 1] = digits[sb[j] & 15];
+        }
+        result[@"sretSize"] = @(sretSize);
+        result[@"sretAddress"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)sretBuf.mutableBytes];
+        result[@"sretHex"] = [[NSString alloc] initWithData:sretEnc encoding:NSASCIIStringEncoding] ?: @"";
+    }
+    return result;
 #endif
 }

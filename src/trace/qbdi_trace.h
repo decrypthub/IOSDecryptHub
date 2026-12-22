@@ -23,6 +23,17 @@ NSDictionary *DHQBDITraceFunction(NSString *module, NSString *symbol, uint64_t a
 // buffers=[{arg:0..7,hex:"..."}]：本次调用拥有的可写副本，退出后释放；无需沿用 App 临时指针。
 NSDictionary *DHQBDITraceFunctionWithBuffers(NSString *module, NSString *symbol, uint64_t addr,
     const uint64_t *args, int argc, int maxInsns, int maxMs, NSArray *buffers);
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} DHTracePcRange;
+
+// 扩展 replay：支持 sretSize（为 ARM64 间接返回寄存器 x8 分配可写缓冲并回传 sretHex）、
+// skipInsns（跳过前导指令再记录）、recordRegs（记录每条指令 GPR 快照）及 startPc/pcRanges 过滤。
+NSDictionary *DHQBDITraceFunctionEx(NSString *module, NSString *symbol, uint64_t addr,
+    const uint64_t *args, int argc, int maxInsns, int maxMs, NSArray *buffers,
+    NSUInteger sretSize, uint64_t skipInsns, BOOL recordRegs,
+    uint64_t startPc, const DHTracePcRange *pcRanges, unsigned pcRangeCount);
 
 // 当前切片是否实际链接 QBDI；arm64e 链接启用 QBDI_PTRAUTH 的独立构建。
 BOOL DHQBDIAvailable(void);

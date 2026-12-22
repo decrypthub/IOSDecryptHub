@@ -244,6 +244,18 @@ def build_parser() -> argparse.ArgumentParser:
     pull_file.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_file chunk (default 262144)")
     pull_file.add_argument("--json", action="store_true", help="output metadata as JSON")
     _add_endpoint_options(pull_file)
+
+    pull_img = subparsers.add_parser("pull-image", help="stream a loaded Mach-O image's __TEXT region to host")
+    pull_img.add_argument("image", nargs="?", default="main", help="loaded image name/substring (default: main executable)")
+    pull_img.add_argument("--output", "-o", required=True, metavar="PATH", help="local output file path")
+    pull_img.add_argument("--size", type=int, help="optional byte length override (defaults to image text_size)")
+    pull_img.add_argument("--force", action="store_true", help="replace an existing output file")
+    pull_img.add_argument("--target", help="device target_id / address")
+    pull_img.add_argument("--bundle-id", help="target App bundle ID")
+    pull_img.add_argument("--process-generation", help="exact observed process generation")
+    pull_img.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_memory chunk (default 262144)")
+    pull_img.add_argument("--json", action="store_true", help="output metadata as JSON")
+    _add_endpoint_options(pull_img)
     return parser
 
 
@@ -714,7 +726,7 @@ def _run_export(args: argparse.Namespace) -> int:
             result = export_archive_file(app, bundle, output=args.output, categories=categories,
                 force=args.force, query=args.query, after_seq=args.after_seq, until_seq=args.until_seq,
                 since_ts_ms=args.since_ts_ms, until_ts_ms=args.until_ts_ms)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            _print_json(result, args)
             return 0
         except DeviceError as error:
             print(f"idh: {error.code}: {error.message}", file=sys.stderr)
@@ -1000,6 +1012,40 @@ def _run_pull_file(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_pull_image(args: argparse.Namespace) -> int:
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    try:
+        endpoint = connections.resolve_device(endpoints, args.target, command="pull-image")
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if endpoint.kind != "device":
+        print("idh: pull-image requires a jailbreak 2.0 device endpoint", file=sys.stderr)
+        return 2
+    try:
+        service = ApplicationService(_device_client(endpoint))
+        result = service.pull_image(
+            args.output,
+            image=args.image,
+            bundle_id=args.bundle_id,
+            generation=args.process_generation,
+            force=args.force,
+            chunk_size=args.chunk_size,
+            size=args.size,
+        )
+    except DeviceError as error:
+        if args.json:
+            _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
+        else:
+            print(f"idh: {error.code}: {error.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        _print_json(result, args)
+    else:
+        print(f"pulled image {result['image']} ({result['bytes']} byte(s) @ {result['address']}) to {result['path']} (chunks={result['chunks']}, sha256={result['sha256']})")
+    return 0
+
+
 def _run_auto_update(args: argparse.Namespace) -> None:
     if getattr(args, "no_auto_update", False):
         return
@@ -1019,7 +1065,7 @@ def _run_auto_update(args: argparse.Namespace) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, OSError):
@@ -1059,6 +1105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_dump_memory(args)
         if args.command == "pull-file":
             return _run_pull_file(args)
+        if args.command == "pull-image":
+            return _run_pull_image(args)
     except ValueError as exc:
         print(f"idh: {exc}", file=sys.stderr)
         return 2

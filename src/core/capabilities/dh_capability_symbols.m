@@ -114,16 +114,35 @@ static NSDictionary *tool_list_loaded_images(NSDictionary *args) {
     });
 }
 
-// list_imports —— 真正遍历某镜像的导入符号
+// list_imports —— 真正遍历某镜像的导入符号（支持 image_index 或 image 名过滤 + offset/limit 分页）
 static NSDictionary *tool_list_imports(NSDictionary *args) {
-    NSNumber *idxNum = args[@"image_index"];
-    if (![idxNum isKindOfClass:NSNumber.class]) return tool_err(@"missing 'image_index'");
-    int idx = idxNum.intValue;
     int total_images = dh_symtab_image_count();
-    if (idx < 0 || idx >= total_images)
-        return tool_err([NSString stringWithFormat:@"image_index out of range (0..%d)", total_images - 1]);
+    int idx = -1;
+    NSNumber *idxNum = args[@"image_index"];
+    NSString *imgQuery = [args[@"image"] isKindOfClass:NSString.class] ? args[@"image"] : nil;
+    if ([idxNum isKindOfClass:NSNumber.class]) {
+        idx = idxNum.intValue;
+        if (idx < 0 || idx >= total_images)
+            return tool_err([NSString stringWithFormat:@"image_index out of range (0..%d)", total_images - 1]);
+    } else if (imgQuery.length > 0) {
+        NSString *lq = imgQuery.lowercaseString;
+        int partialIdx = -1;
+        for (int i = 0; i < total_images; i++) {
+            char nm[256] = {0}; int isMain = 0;
+            dh_symtab_image_name(i, nm, sizeof(nm), &isMain);
+            NSString *name = @(nm);
+            if ([name.lowercaseString isEqualToString:lq]) { idx = i; break; }
+            if (partialIdx < 0 && [name.lowercaseString rangeOfString:lq].location != NSNotFound) partialIdx = i;
+        }
+        if (idx < 0) idx = partialIdx;
+        if (idx < 0) return tool_err([NSString stringWithFormat:@"image not found: %@", imgQuery]);
+    } else {
+        return tool_err(@"missing 'image_index' or 'image'");
+    }
 
     NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? args[@"query"] : nil;
+    int offset = [args[@"offset"] isKindOfClass:NSNumber.class] ? [args[@"offset"] intValue] : 0;
+    if (offset < 0) return tool_err(@"offset must be >= 0");
     int limit = [args[@"limit"] isKindOfClass:NSNumber.class] ? [args[@"limit"] intValue] : 500;
     if (limit <= 0 || limit > 5000) limit = 500;
 
@@ -132,14 +151,19 @@ static NSDictionary *tool_list_imports(NSDictionary *args) {
 
     NSMutableArray *syms = [NSMutableArray array];
     const char *qc = (q.length ? q.UTF8String : NULL);
-    int total = dh_symtab_imports(idx, qc, limit, sym_collect_cb, (__bridge void *)syms);
+    int total = dh_symtab_imports_paged(idx, qc, offset, limit, sym_collect_cb, (__bridge void *)syms);
+    BOOL hasMore = (offset + (int)syms.count) < total;
 
     return tool_ok(@{
         @"image_index": @(idx),
         @"image": @(nm),
         @"main": isMain ? @YES : @NO,
         @"total": @(total),
+        @"offset": @(offset),
+        @"limit": @(limit),
         @"shown": @(syms.count),
+        @"has_more": hasMore ? @YES : @NO,
+        @"next_offset": hasMore ? (id)@(offset + (int)syms.count) : (id)[NSNull null],
         @"symbols": syms,
     });
 }

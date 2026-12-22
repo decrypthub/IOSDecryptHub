@@ -112,9 +112,9 @@ void dh_session_record(DHLogEntry *entry, BOOL update) {
                 summary[@"ivHex"] = DHHexFromData([entry.iv subdataWithRange:NSMakeRange(0, MIN(entry.iv.length, 32))]);
             }
             if (entry.input.length)
-                summary[@"inputHex"] = DHHexFromData([entry.input subdataWithRange:NSMakeRange(0, MIN(entry.input.length, 256))]);
+                summary[@"inputHex"] = DHHexFromData([entry.input subdataWithRange:NSMakeRange(0, MIN(entry.input.length, 4096))]);
             if (entry.output.length)
-                summary[@"outputHex"] = DHHexFromData([entry.output subdataWithRange:NSMakeRange(0, MIN(entry.output.length, 256))]);
+                summary[@"outputHex"] = DHHexFromData([entry.output subdataWithRange:NSMakeRange(0, MIN(entry.output.length, 4096))]);
             [pending addObject:summary];
             queuePeak = MAX(queuePeak, pending.count);
             wake = (pending.count == 1 || pending.count == IDH_SESSION_MAX_BATCH);
@@ -220,18 +220,44 @@ static BOOL isFastReadOperation(NSString *name) {
 
 static NSDictionary *normalizeForwardedArguments(NSString *name, NSDictionary *rawArgs, NSString *generation) {
     NSDictionary *args = [rawArgs isKindOfClass:NSDictionary.class] ? rawArgs : @{};
-    if (!name.length || !generation.length || args[@"process_generation"] != nil) return args;
-    for (NSDictionary *def in [DHCapabilityDispatcher operations]) {
-        if (![def[@"name"] isEqualToString:name]) continue;
-        NSArray *req = def[@"inputSchema"][@"required"];
-        if ([req isKindOfClass:NSArray.class] && [req containsObject:@"process_generation"]) {
-            NSMutableDictionary *filled = [args mutableCopy];
-            filled[@"process_generation"] = generation;
-            return filled;
-        }
-        break;
+    if (!name.length) return args;
+    NSMutableDictionary *filled = nil;
+    // Normalize common snake_case / camelCase aliases so direct /api/device callers
+    // never trip on traceId vs trace_id or integer category IDs (0..8).
+    if (([name isEqualToString:@"trace_live_read"] || [name isEqualToString:@"trace_live_cancel"]) &&
+        args[@"trace_id"] == nil && [args[@"traceId"] isKindOfClass:NSString.class]) {
+        filled = [args mutableCopy];
+        filled[@"trace_id"] = args[@"traceId"];
+        [filled removeObjectForKey:@"traceId"];
     }
-    return args;
+    if (([name isEqualToString:@"query_events"] || [name isEqualToString:@"wait_events"]) &&
+        [args[@"category"] isKindOfClass:NSNumber.class]) {
+        NSInteger cid = [args[@"category"] integerValue];
+        if (cid >= 0 && cid < dh_log_category_count()) {
+            if (!filled) filled = [args mutableCopy];
+            filled[@"category"] = @(dh_log_category_name(cid));
+        }
+    }
+    NSDictionary *current = filled ?: args;
+    if (generation.length) {
+        for (NSDictionary *def in [DHCapabilityDispatcher operations]) {
+            if (![def[@"name"] isEqualToString:name]) continue;
+            NSDictionary *props = def[@"inputSchema"][@"properties"];
+            NSArray *req = def[@"inputSchema"][@"required"];
+            BOOL wantsPG = ([req isKindOfClass:NSArray.class] && [req containsObject:@"process_generation"]) ||
+                           ([props isKindOfClass:NSDictionary.class] && props[@"process_generation"] != nil);
+            if (wantsPG && current[@"process_generation"] == nil) {
+                if (!filled) filled = [current mutableCopy];
+                filled[@"process_generation"] = generation;
+            } else if (!wantsPG && current[@"process_generation"] != nil &&
+                       [current[@"process_generation"] isEqual:generation]) {
+                if (!filled) filled = [current mutableCopy];
+                [filled removeObjectForKey:@"process_generation"];
+            }
+            break;
+        }
+    }
+    return filled ?: args;
 }
 
 static void performCall(NSDictionary *call) {

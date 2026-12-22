@@ -16,16 +16,27 @@ typedef struct {
 DHLiveTransfer *dh_live_claim(uint64_t slot, uint64_t original, const DHCPUContext *entry, uint64_t token);
 DHCPUContext *dh_live_run(DHLiveTransfer *transfer);
 int dh_live_current(void);
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} DHLivePcRange;
 #ifdef __OBJC__
 BOOL DHLiveAvailable(void);
 NSDictionary *DHLiveArm(int slot, uint64_t target, uint64_t original, unsigned maxInstructions,
                        unsigned maxMilliseconds, uint64_t threadID);
+NSDictionary *DHLiveArmEx(int slot, uint64_t target, uint64_t original, unsigned maxInstructions,
+                         unsigned maxMilliseconds, uint64_t threadID, uint64_t skipInsns,
+                         BOOL recordSimd, BOOL captureCallstack,
+                         uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount);
 NSDictionary *DHLiveRead(NSString *traceID, unsigned offset, unsigned limit);
 NSDictionary *DHLiveCancel(NSString *traceID);
 // Separate native-control mode. Ordinary live-next-call keeps its explicit
 // normal-return requirement and the same eight retained-session budget.
 NSDictionary *DHLiveControlPrepare(uint64_t address,const struct dh_hook_options *options);
 NSDictionary *DHLiveControlArm(int slot,unsigned maxInstructions,unsigned maxMilliseconds,uint64_t threadID);
+NSDictionary *DHLiveControlArmEx(int slot,unsigned maxInstructions,unsigned maxMilliseconds,uint64_t threadID,
+                                 uint64_t skipInsns, BOOL recordSimd, BOOL captureCallstack,
+                                 uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount);
 NSDictionary *DHLiveState(void);
 #endif
 #ifdef __cplusplus

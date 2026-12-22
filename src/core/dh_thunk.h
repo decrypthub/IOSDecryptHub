@@ -62,6 +62,9 @@ typedef struct dh_hook_options {
     int describe_args, capture_return, capture_after;
     int describe_max_bytes, describe_depth; // describe_args: NSData/NSString 预览上限(默认 1024; capture_return 默认 4096; 最大 65536) 与容器递归深度(默认 1, 最大 3)
     int spill_to_file; // 1 = 大 payload 落盘到沙盒 tmp/idh-captures/<gen>/... 并在事件返回相对路径
+    int disable_callstack; // 1 = 跳过 libunwind 栈回溯（VMP/无 CFI 函数防崩模式，仅记录 direct caller LR）
+    int allow_hot_libc; // 1 = 显式允许 hook_import 绑定 memcpy/strlen 等高频底层 libc 符号
+    char target_image[128]; // 可选: 仅对匹配的单个/指定 Mach-O 镜像调用 rebind_symbols_image (空=全局 rebind_symbols)
     uint64_t max_hits; // 默认 10000 (0=不限, 上限 1000000); 超限自动软停并标记 partial
     unsigned int sample_every; // 采样步长 (默认 1=每次都记, N=每 N 次记 1 次)
     char arg_contains[128]; // 可选不区分大小写子串过滤(命中参数/detail 才入队)
@@ -107,6 +110,7 @@ typedef struct {
     int          auto_paused;
     int          risky_target;
     int          spill_to_file;
+    int          capture_callstack;
     char         arg_contains[128];
     const char  *name;    // 符号名 / "-[Class sel]"
     int          capture_ptr_arg;   // >=0: 从该寄存器位置的指针参数抓内存; -1: 未开启
@@ -152,6 +156,17 @@ int  dh_thunk_set_capture(int slot, int ptr_arg, int len_arg, int max_bytes);
 // 热调已安装槽位的只读 capture_memory.max_bytes (不改 patch/ABI/post 路径)。
 // 成功返回原 max_bytes (>0); 失败返回 <0 并写入 err。
 int  dh_thunk_update_capture_max_bytes(int slot, int max_bytes, char *err, size_t errsz);
+typedef struct {
+    int has_max_bytes;         int max_bytes;
+    int has_describe_args;     int describe_args;
+    int has_describe_max;      int describe_max_bytes;
+    int has_capture_callstack; int capture_callstack;
+    int has_sample_every;      unsigned int sample_every;
+    int has_max_hits;          uint64_t max_hits;
+    int has_enabled;           int enabled;
+    int has_capture_multi;     char capture_multi[96];
+} dh_hook_hot_update;
+int  dh_thunk_hot_update(int slot, const dh_hook_hot_update *upd, char *err, size_t errsz);
 
 // 打开某个 hook 的「返回值记录」(默认关闭, 返回 0 成功 / -1 槽位无效):
 // on=1 时该槽位改走 post 路径: 先调原函数, 记录 x0(返回值, 对象会反引用成描述) 后再返回。

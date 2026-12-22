@@ -9,8 +9,11 @@
 #import <stdatomic.h>
 #include <mach/mach.h>
 #include <mach/vm_region.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <dlfcn.h>
 #include <string.h>
+#include <strings.h>
 #include <ptrauth.h>
 #import "dh_thunk.h"
 #import "log_store.h"
@@ -67,6 +70,10 @@ typedef struct {
     _Atomic int      retired;         // 已硬卸载: 原代码已恢复, 槽位不再复用
     int              risky_target;    // inline 非符号/非函数起点/外部镜像标记
     _Atomic int      describe_args;   // method hook: 记录时反引用前几个参数内容
+    _Atomic int      describe_max_bytes;
+    _Atomic int      disable_callstack; // 1 = 跳过 libunwind 栈回溯（VMP/无 CFI 帧防崩）
+    _Atomic uint64_t max_hits;
+    _Atomic unsigned int sample_every;
     unsigned int     method_arg_count; // 不含 self/_cmd 的真实声明参数数
     int              method_simple_gpr; // 只对单 GPR 标量/指针签名解释参数位置
     uint8_t          method_object_gprs; // 允许作为 ObjC 对象反引用的 x2..x7 位
@@ -131,6 +138,43 @@ static int dh_unsafe_runtime_symbol(const char *symbol) {
         "malloc_zone_free", "objc_msgSend", "objc_retain", "objc_release", NULL};
     for (unsigned i = 0; names[i]; i++) if (!strcmp(symbol, names[i])) return 1;
     return 0;
+}
+static int dh_hot_libc_symbol(const char *symbol) {
+    if (!symbol) return 0;
+    if (symbol[0] == '_') symbol++;
+    static const char *names[] = {
+        "memcpy", "memmove", "memset", "bzero", "memcmp",
+        "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strlcpy", "strlcat",
+        "pthread_mutex_lock", "pthread_mutex_unlock", "os_unfair_lock_lock", "os_unfair_lock_unlock",
+        NULL
+    };
+    for (unsigned i = 0; names[i]; i++) if (!strcmp(symbol, names[i])) return 1;
+    return 0;
+}
+static BOOL dh_caller_in_self_image(uint64_t lr) {
+    static uint64_t selfStart = 0, selfEnd = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info = {0};
+        if (!dladdr((void *)dh_caller_in_self_image, &info) || !info.dli_fbase) return;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+        if (mh->magic != MH_MAGIC_64) return;
+        const uint8_t *cmd = (const uint8_t *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            const struct load_command *lc = (const struct load_command *)cmd;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+                if (!strncmp(seg->segname, "__TEXT", 6)) {
+                    selfStart = (uint64_t)(uintptr_t)info.dli_fbase;
+                    selfEnd = selfStart + seg->vmsize;
+                    break;
+                }
+            }
+            cmd += lc->cmdsize;
+        }
+    });
+    uint64_t stripped = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)lr, ptrauth_key_return_address);
+    return selfStart && stripped >= selfStart && stripped < selfEnd;
 }
 int dh_thunk_has_import(const char *name) {
     int found=0;pthread_mutex_lock(&g_install_lock);int n=atomic_load(&g_next_slot);
@@ -224,6 +268,12 @@ int dh_thunk_install_configured(dh_hook_kind kind, const char *owner, const char
         if (err && errsz) snprintf(err, errsz, "%s",DHFlowOwnsImport(name)?"scheduler import is owned by bounded async capture; restart before changing ownership":"allocator/runtime hooks are unsafe because the event handler allocates");
         return -6;
     }
+    if (kind == DH_HOOK_IMPORT && !options->allow_hot_libc && dh_hot_libc_symbol(name)) {
+        if (err && errsz) snprintf(err, errsz,
+            "refusing hot core libc import '%s': fishhook rebinding high-frequency memory/string/lock imports can starve or hang the agent. "
+            "Hook the calling function or pass allow_hot_libc:true if strictly necessary.", name ?: "");
+        return -6;
+    }
     int post = options->capture_return || options->capture_after || options->capture_ret_multi[0];
     if (kind == DH_HOOK_METHOD && post && !options->fixed_abi) {
         if (err && errsz) snprintf(err, errsz, "method post ABI requires post_abi=fixed-nonvariadic; runtime metadata does not identify variadic methods");
@@ -250,6 +300,23 @@ int dh_thunk_install_configured(dh_hook_kind kind, const char *owner, const char
         : kind == DH_HOOK_INLINE ? dh_thunk_install_inline(owner, name, address, label, err, errsz)
         : dh_thunk_install_import(name, label);
     g_pending_options = NULL;
+    if (slot >= 0 && kind == DH_HOOK_METHOD && label && label[0]) {
+        snprintf(g_slots[slot].name, sizeof(g_slots[slot].name), "%c[%s %s] (%s)",
+                 classMethod ? '+' : '-', owner ?: "", name ?: "", label);
+    }
+    if (slot == -5 && kind == DH_HOOK_METHOD && err && errsz && !err[0]) {
+        Class cls = objc_getClass(owner);
+        Method m = classMethod ? class_getClassMethod(cls, sel_registerName(name)) : class_getInstanceMethod(cls, sel_registerName(name));
+        int total = atomic_load_explicit(&g_next_slot, memory_order_relaxed);
+        if (total > DH_THUNK_COUNT) total = DH_THUNK_COUNT;
+        for (int i = 0; i < total; i++) {
+            if (g_slots[i].used && g_slots[i].kind == DH_HOOK_METHOD && g_slots[i].method == (void *)m &&
+                !atomic_load_explicit(&g_slots[i].retired, memory_order_relaxed)) {
+                snprintf(err, errsz, "method is already hooked at slot %d; use update_slot=%d or unhook {slot:%d, hard:true}", i, i, i);
+                break;
+            }
+        }
+    }
     return slot;
 }
 
@@ -283,6 +350,10 @@ static void dh_prepare_slot_options(int slot) {
         }
     }
     atomic_store(&s->describe_args, o->describe_args);
+    atomic_store(&s->describe_max_bytes, o->describe_max_bytes ?: 1024);
+    atomic_store(&s->disable_callstack, o->disable_callstack ? 1 : 0);
+    atomic_store(&s->max_hits, o->max_hits);
+    atomic_store(&s->sample_every, o->sample_every ?: 1);
     atomic_store(&s->capture_ptr_arg, o->ptr_arg);
     atomic_store(&s->capture_len_arg, o->len_arg);
     atomic_store(&s->capture_max_bytes, o->max_bytes);
@@ -308,7 +379,8 @@ NSDictionary *dh_thunk_metadata(int slot) {
         @"processGeneration": DHProcessGeneration(), @"targetIdentity": g_slot_targets[slot] ?: @{},
         @"original_imp": g_dh_thunk_orig[slot] ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)ptrauth_strip(g_dh_thunk_orig[slot], ptrauth_key_function_pointer)] : [NSNull null],
         @"target_address": s->target ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)s->target] : (g_dh_thunk_orig[slot] ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)ptrauth_strip(g_dh_thunk_orig[slot], ptrauth_key_function_pointer)] : [NSNull null]),
-        @"configurationImmutable": @YES, @"callStackMode": @"libunwind-context-CFI; deferred-symbolication",
+        @"configurationImmutable": @YES, @"callStackMode": atomic_load(&s->disable_callstack) ? @"skipped-by-option" : @"libunwind-context-CFI; deferred-symbolication",
+        @"capture_callstack": @(!atomic_load(&s->disable_callstack)),
         @"inFlight": [NSString stringWithFormat:@"%llu", atomic_load(&g_slot_inflight[slot])],
         @"nativeControlBoundary":@(boundary),@"captureMode":boundary==DH_CONTROL_ROOT?@"armed-native-control-only":boundary?@"internal-native-continuation":@"continuous-record-only",
         @"controlCheckpointBackend":(boundary==DH_CONTROL_ROOT || boundary==DH_CONTROL_CHECKPOINT)?(physical==(0xd4200000u|(0x4944u<<5))?@"owned-mach-breakpoint":@"owned-near-island"):@"not-applicable",
@@ -677,15 +749,8 @@ int dh_thunk_post_frame(uint64_t pc,uint64_t sp,uint64_t callerSP) {
 // 安全策略(逐层收敛, 任何一层不满足就放弃):
 //   1) 指针必须对齐且 > 4GB;
 //   2) 用 vm_read_overwrite 读 isa —— 不可读地址直接失败, 绝不解引用野指针;
-//   3) isa 必须命中运行时类表(objc_copyClassList 排序后 bsearch);
+//   3) isa 通过 O(1) metaclass->isa 校验（不调用 objc_copyClassList，避免 Swift 元数据崩溃）;
 //   4) 才当作对象访问, 且全程 @try; 文本/字节数都有上限, 不产生大对象。
-static Class *gDHKnownClasses = NULL;
-static unsigned gDHKnownClassCount = 0;
-
-static int dh_class_cmp(const void *pa, const void *pb) {
-    Class a = *(const Class *)pa, b = *(const Class *)pb;
-    return (a < b) ? -1 : ((a > b) ? 1 : 0);
-}
 
 // 参数内存快照: 命中时把 [ptr, ptr+len) 拷贝到事件 input。
 // 为什么必须在 handler 里拷贝: 调用返回后原缓冲区可能立刻被释放/复用(实测 CryptoSwift
@@ -708,19 +773,74 @@ static NSData *dh_capture_at(uint64_t addr, size_t want) {
     return data;
 }
 
+static uint64_t dh_strip_isa_pointer(uint64_t isa) {
+    uint64_t stripped = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isa, ptrauth_key_asda);
+    if (stripped != isa && stripped >= 0x100000000ULL && (stripped & 7ULL) == 0) return stripped;
+    stripped = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isa, ptrauth_key_asia);
+    if (stripped != isa && stripped >= 0x100000000ULL && (stripped & 7ULL) == 0) return stripped;
+    // Standard ARM64 Darwin non-pointer ISA mask (bits 3..35 / 3..47)
+    uint64_t m36 = (isa & 0x0000000FFFFFFFFFULL) & ~7ULL;
+    if (m36 >= 0x100000000ULL) return m36;
+    uint64_t m48 = (isa & 0x0000FFFFFFFFFFFFULL) & ~7ULL;
+    if (m48 >= 0x100000000ULL) return m48;
+    return (isa & ~7ULL);
+}
+
+static BOOL dh_vm_read_u64(uint64_t addr, uint64_t *out) {
+    if (addr < 0x100000000ULL || (addr & 7ULL) != 0) return NO;
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(uint64_t),
+                             (mach_vm_address_t)out, &got) == KERN_SUCCESS && got == sizeof(uint64_t);
+}
+
 static BOOL dh_is_runtime_class(Class c) {
+    // O(1) safe class validation without objc_copyClassList():
+    // calling objc_copyClassList() forces realizeAllClasses() which crashes Swift apps
+    // inside swift_getSingletonMetadata / MetadataCacheEntryBase::doInitialization.
+    // Every live Objective-C / Swift class satisfies: cls->isa = metaclass, and
+    // metaclass->isa == NSObject's metaclass (or self-loop root metaclass for non-NSObject roots).
+    if (!c) return NO;
+    uint64_t cand = (uint64_t)(uintptr_t)ptrauth_strip((void *)c, ptrauth_key_asda);
+    if (cand < 0x100000000ULL || (cand & 7ULL) != 0) return NO;
+    static uint64_t gRootMeta = 0;
+    static uint64_t gNSObjectAddr = 0;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        unsigned n = 0;
-        Class *all = objc_copyClassList(&n);
-        if (all) {
-            qsort(all, n, sizeof(Class), dh_class_cmp);
-            gDHKnownClasses = all;
-            gDHKnownClassCount = n;
-        }
+        Class rootCls = [NSObject class];
+        Class rootMeta = object_getClass((id)rootCls);
+        gNSObjectAddr = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootCls, ptrauth_key_asda);
+        gRootMeta = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootMeta, ptrauth_key_asda);
     });
-    if (!gDHKnownClasses || !c) return NO;
-    return bsearch(&c, gDHKnownClasses, gDHKnownClassCount, sizeof(Class), dh_class_cmp) != NULL;
+    if (!gRootMeta) return NO;
+    if (cand == gNSObjectAddr || cand == gRootMeta) return YES;
+
+    uint64_t rawMeta = 0;
+    if (!dh_vm_read_u64(cand, &rawMeta) || !rawMeta) return NO;
+    uint64_t meta = dh_strip_isa_pointer(rawMeta);
+    if (meta < 0x100000000ULL || (meta & 7ULL) != 0) return NO;
+
+    uint64_t rawRootMeta = 0;
+    if (!dh_vm_read_u64(meta, &rawRootMeta) || !rawRootMeta) return NO;
+    uint64_t rootMeta = dh_strip_isa_pointer(rawRootMeta);
+    if (rootMeta == gRootMeta) return YES;
+
+    // Non-NSObject root class (e.g. Swift._SwiftObject): metaclass->isa points to itself,
+    // superclass chain terminates cleanly without cycling, and class lives in a loaded image.
+    if (rootMeta == meta && meta != cand) {
+        Dl_info info = {0};
+        if (!dladdr((void *)(uintptr_t)cand, &info) || !info.dli_fbase) return NO;
+        uint64_t cur = cand;
+        for (int depth = 0; depth < 64; depth++) {
+            uint64_t sup = 0;
+            if (!dh_vm_read_u64(cur + 8, &sup)) return NO;
+            if (sup == 0) return YES;
+            uint64_t next = dh_strip_isa_pointer(sup);
+            if (next == gNSObjectAddr) return YES;
+            if (next == cur || next < 0x100000000ULL) return NO;
+            cur = next;
+        }
+    }
+    return NO;
 }
 
 static _Atomic unsigned g_dh_spill_count = 0;
@@ -1059,17 +1179,27 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
     if (slot >= DH_THUNK_COUNT) return 0;
     dh_slot_t *s = &g_slots[slot];
     if (g_in_thunk) {if(g_dh_thunk_post[slot])atomic_fetch_add(&g_slot_inflight[slot],1);return 0;}
+    // Filter out self-calls from decrypt_helper.dylib on fishhook import hooks
+    // (e.g. arc4random_buf called by IDH's own logging/IPC threads).
+    if (s->kind == DH_HOOK_IMPORT && dh_caller_in_self_image(lr)) {
+        if (g_dh_thunk_post[slot]) atomic_fetch_add_explicit(&g_slot_inflight[slot], 1, memory_order_relaxed);
+        errno = savedErrno;
+        return 0;
+    }
     int savedInternal=dh_in_hook;dh_in_hook=1;
-    DHRawStack captureStack;dh_unwind_capture(full,(uint64_t)(s->target ?: g_dh_thunk_orig[slot]),&captureStack);
-    DHFlowCheck(&captureStack);
     uint64_t guard=0;
     if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+    // Check enabled BEFORE unwinding so soft-stopped / auto-paused hooks never
+    // pay unwind overhead or trigger libunwind on VMP/unwound frames.
     if (!atomic_load_explicit(&s->enabled,memory_order_acquire)) {dh_in_hook=savedInternal;errno=savedErrno;return guard;}
     const dh_hook_options *o = &g_slot_options[slot];
+    uint64_t maxHits = atomic_load_explicit(&s->max_hits, memory_order_relaxed);
+    unsigned int sampleEvery = atomic_load_explicit(&s->sample_every, memory_order_relaxed);
+    if (sampleEvery == 0) sampleEvery = 1;
     uint64_t hits = atomic_fetch_add_explicit(&s->hits, 1, memory_order_relaxed) + 1;
     uint64_t baseline = atomic_load_explicit(&s->hits_baseline, memory_order_relaxed);
     uint64_t hitsSince = hits >= baseline ? (hits - baseline) : hits;
-    if (o->max_hits > 0 && hitsSince > o->max_hits) {
+    if (maxHits > 0 && hitsSince > maxHits) {
         if (atomic_exchange_explicit(&s->enabled, 0, memory_order_acq_rel) == 1) {
             atomic_store_explicit(&s->auto_paused, 1, memory_order_release);
             g_in_thunk = 1;
@@ -1081,12 +1211,12 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                 pe.eventPayload = @{
                     @"reason": @"max_hits_reached",
                     @"slot": @(slot),
-                    @"maxHits": @(o->max_hits),
-                    @"hitsSinceInstall": @(o->max_hits),
+                    @"maxHits": @(maxHits),
+                    @"hitsSinceInstall": @(maxHits),
                     @"partial": @YES,
                     @"autoPaused": @YES,
                 };
-                pe.detail = [NSString stringWithFormat:@"slot=%llu auto-paused after max_hits=%llu (partial=true)", slot, o->max_hits];
+                pe.detail = [NSString stringWithFormat:@"slot=%llu auto-paused after max_hits=%llu (partial=true)", slot, maxHits];
                 pe.timestamp = DHTimestampNow();
                 [[DHLogStore shared] append:pe];
             }
@@ -1094,11 +1224,22 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
         }
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
-    if (o->sample_every > 1 && ((hitsSince - 1) % o->sample_every != 0)) {
+    if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
     g_in_thunk = 1;
     if ([DHLogStore shared].paused) { dh_in_hook=savedInternal; g_in_thunk = 0; errno=savedErrno; return guard; }
+    DHRawStack captureStack;
+    memset(&captureStack, 0, sizeof(captureStack));
+    if (atomic_load_explicit(&s->disable_callstack, memory_order_acquire)) {
+        captureStack.pc[0] = (uint64_t)(uintptr_t)ptrauth_strip((void *)(s->target ?: g_dh_thunk_orig[slot]), ptrauth_key_return_address);
+        captureStack.sp[0] = caller_sp;
+        captureStack.count = 1;
+        captureStack.stopReason = DH_UNWIND_SKIPPED;
+    } else {
+        dh_unwind_capture(full,(uint64_t)(s->target ?: g_dh_thunk_orig[slot]),&captureStack);
+        DHFlowCheck(&captureStack);
+    }
     __block uint64_t retToken = guard;
     @autoreleasepool {
         NSMutableDictionary *regs = [NSMutableDictionary dictionary];
@@ -1131,10 +1272,12 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                 if (readable) {
                     arg[@"value"] = dh_hex_u64(value);
                     [detail appendFormat:@"arg%u=%@\n", i, arg[@"value"]];
-                    if (o->describe_args && dh_method_arg_type(type) == 2) {
+                    if (atomic_load_explicit(&s->describe_args, memory_order_relaxed) && dh_method_arg_type(type) == 2) {
                         NSDictionary *object = nil;
+                        int descMax = atomic_load_explicit(&s->describe_max_bytes, memory_order_relaxed);
+                        if (descMax < 1 || descMax > DH_THUNK_DESCRIBE_MAX) descMax = o->describe_max_bytes;
                         // 类型编码已确认是对象(@/#), 走 trusted 路径, 避免在命中线程 realize 全类表。
-                        NSString *description = dh_describe_arg(value, &object, YES, o->describe_max_bytes, o->describe_depth,
+                        NSString *description = dh_describe_arg(value, &object, YES, descMax, o->describe_depth,
                                                                 (int)slot, hitsSince, @"entry", o->spill_to_file != 0);
                         if (object) arg[@"object"] = object;
                         if (description.length) [detail appendFormat:@"  arg%u = %@\n", i, description];
@@ -1185,7 +1328,18 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             e.eventContext = evtCtx;
             const uint64_t *entryAllRegs = full ? full->x : gpr;
             int entryRegCount = full ? 29 : 9;
-            dh_add_windows(memory, o->capture_multi, entryAllRegs, entryRegCount, o->max_bytes, @"entry", detail, @"win");
+            char activeMulti[96] = {0};
+            for (int tries = 0; tries < 3; tries++) {
+                int v1 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
+                if (v1 == 0 || (v1 & 1)) { activeMulti[0] = 0; break; }
+                strlcpy(activeMulti, s->capture_multi, sizeof(activeMulti));
+                int v2 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
+                if (v1 == v2) break;
+                activeMulti[0] = 0;
+            }
+            int multiCap = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
+            if (multiCap < 1 || multiCap > DH_THUNK_CAPTURE_MAX) multiCap = o->max_bytes;
+            dh_add_windows(memory, activeMulti[0] ? activeMulti : o->capture_multi, entryAllRegs, entryRegCount, multiCap, @"entry", detail, @"win");
             e.eventPayload = @{@"rawRegisters": regs, @"arguments": args, @"memory": memory,
                 @"caller": @{@"lr": dh_hex_u64(lr), @"sp": dh_hex_u64(caller_sp)},
                 @"stack":DHStackDictionary(&captureStack),
@@ -1301,6 +1455,7 @@ int dh_thunk_install_import(const char *symbol, const char *label) {
     if(DHFlowOwnsImport(symbol)) {pthread_mutex_unlock(&g_install_lock);return -6;}
     // fishhook 按符号改 GOT: 同一符号装第二次会把 GOT 指向新槽位, 旧槽位从此 0 命中
     // (它还留在 list_hooks 里, 看起来像「装好了却不生效」)。重复安装直接拒绝, 让调用方复用。
+    const char *reqImage = (g_pending_options && g_pending_options->target_image[0]) ? g_pending_options->target_image : NULL;
     {
         int n = atomic_load_explicit(&g_next_slot, memory_order_relaxed);
         if (n > DH_THUNK_COUNT) n = DH_THUNK_COUNT;
@@ -1308,17 +1463,25 @@ int dh_thunk_install_import(const char *symbol, const char *label) {
             dh_slot_t *o = &g_slots[i];
             if (!o->used || o->kind != DH_HOOK_IMPORT) continue;
             if (strcmp(o->import_symbol, symbol)) continue;
-            pthread_mutex_unlock(&g_install_lock);
-            // 返回 -(slot+10): 让调用方拿到准确槽位, 不必再按名字模糊匹配
-            // (MCP 层曾用 strncmp 前缀匹配, CCHmac 会误命中 CCHmacInit)。
-            return -(i + 10);
+            const char *existingImg = g_slot_options[i].target_image[0] ? g_slot_options[i].target_image : NULL;
+            if (!existingImg || !reqImage || strcasecmp(existingImg, reqImage) == 0) {
+                pthread_mutex_unlock(&g_install_lock);
+                // 返回 -(slot+10): 让调用方拿到准确槽位, 不必再按名字模糊匹配
+                // (MCP 层曾用 strncmp 前缀匹配, CCHmac 会误命中 CCHmacInit)。
+                return -(i + 10);
+            }
         }
     }
     int slot = dh_alloc_slot();
     if (slot < 0) { pthread_mutex_unlock(&g_install_lock); return -1; }
     dh_slot_t *s = &g_slots[slot];
-    snprintf(s->name, sizeof(s->name), "%s%s%s", symbol,
-             (label && label[0]) ? " " : "", (label && label[0]) ? label : "");
+    if (reqImage) {
+        snprintf(s->name, sizeof(s->name), "%s@%s%s%s", symbol, reqImage,
+                 (label && label[0]) ? " " : "", (label && label[0]) ? label : "");
+    } else {
+        snprintf(s->name, sizeof(s->name), "%s%s%s", symbol,
+                 (label && label[0]) ? " " : "", (label && label[0]) ? label : "");
+    }
     s->kind = DH_HOOK_IMPORT;
     snprintf(s->import_symbol, sizeof(s->import_symbol), "%s", symbol);
     s->used = 1;
@@ -1338,7 +1501,30 @@ int dh_thunk_install_import(const char *symbol, const char *label) {
     g_slot_targets[slot] = DHTargetIdentity(g_dh_thunk_orig[slot]);
     atomic_store_explicit(&g_slot_published[slot], 1, memory_order_release);
     struct rebinding rb = { s->import_symbol, dh_slot_addr(slot), NULL };
-    if (rebind_symbols(&rb, 1) < 0) {
+    int rebindRc = 0;
+    if (g_slot_options[slot].target_image[0]) {
+        const char *wantImg = g_slot_options[slot].target_image;
+        uint32_t imgCount = _dyld_image_count();
+        int rebound = 0;
+        for (uint32_t ii = 0; ii < imgCount; ii++) {
+            const char *imgPath = _dyld_get_image_name(ii);
+            if (!imgPath || !imgPath[0]) continue;
+            if (strstr(imgPath, "decrypt_helper.dylib")) continue;
+            const char *base = strrchr(imgPath, '/');
+            base = base ? base + 1 : imgPath;
+            if (strcasecmp(base, wantImg) == 0 || strcasestr(imgPath, wantImg) != NULL) {
+                const struct mach_header *hdr = _dyld_get_image_header(ii);
+                intptr_t slide = _dyld_get_image_vmaddr_slide(ii);
+                if (hdr && rebind_symbols_image((void *)hdr, slide, &rb, 1) == 0) {
+                    rebound++;
+                }
+            }
+        }
+        if (rebound == 0) rebindRc = -3;
+    } else {
+        if (rebind_symbols(&rb, 1) < 0) rebindRc = -2;
+    }
+    if (rebindRc < 0) {
         // fishhook returns failure only before the registration is published.
         atomic_store_explicit(&g_slot_published[slot], 0, memory_order_release);
         s->used = 0;
@@ -1349,7 +1535,7 @@ int dh_thunk_install_import(const char *symbol, const char *label) {
         atomic_compare_exchange_strong_explicit(&g_next_slot, &last, slot,
                                                 memory_order_relaxed, memory_order_relaxed);
         pthread_mutex_unlock(&g_install_lock);
-        return -2;
+        return rebindRc;
     }
     atomic_store_explicit(&s->enabled, 1, memory_order_release);
     pthread_mutex_unlock(&g_install_lock);
@@ -1613,8 +1799,8 @@ int dh_thunk_install_inline(const char *module, const char *symbol, uint64_t add
             old->kind == DH_HOOK_INLINE && old->target == target) {
             pthread_mutex_unlock(&g_install_lock);
             if (err) snprintf(err, errsz,
-                "target 0x%llx is already inline-hooked at slot %d; unhook it first (hard:true restores the original code)",
-                (unsigned long long)(uintptr_t)target, i);
+                "target 0x%llx is already inline-hooked at slot %d; use update_slot=%d to hot-update observation options or relaunch_app to reinstall",
+                (unsigned long long)(uintptr_t)target, i, i);
             return -5;
         }
     }
@@ -1916,6 +2102,115 @@ int dh_thunk_update_capture_max_bytes(int slot, int max_bytes, char *err, size_t
     int prev = atomic_exchange_explicit(&s->capture_max_bytes, max_bytes, memory_order_acq_rel);
     g_slot_options[slot].max_bytes = max_bytes;
     return prev > 0 ? prev : 256;
+}
+
+int dh_thunk_hot_update(int slot, const dh_hook_hot_update *upd, char *err, size_t errsz) {
+    if (err && errsz) err[0] = '\0';
+    if (!upd) {
+        if (err && errsz) snprintf(err, errsz, "missing update payload");
+        return -2;
+    }
+    if (slot < 0 || slot >= DH_THUNK_COUNT) {
+        if (err && errsz) snprintf(err, errsz, "slot %d out of range (0..%d)", slot, DH_THUNK_COUNT - 1);
+        return -1;
+    }
+    pthread_mutex_lock(&g_install_lock);
+    dh_slot_t *s = &g_slots[slot];
+    if (!s->used || atomic_load_explicit(&s->retired, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_install_lock);
+        if (err && errsz) snprintf(err, errsz, "slot %d is not an active hook", slot);
+        return -1;
+    }
+    if (upd->has_max_bytes) {
+        if (upd->max_bytes < 1 || upd->max_bytes > DH_THUNK_CAPTURE_MAX) {
+            pthread_mutex_unlock(&g_install_lock);
+            if (err && errsz) snprintf(err, errsz, "max_bytes %d out of range (1..%d)", upd->max_bytes, DH_THUNK_CAPTURE_MAX);
+            return -2;
+        }
+        if (atomic_load_explicit(&s->capture_ptr_arg, memory_order_acquire) < 0 && !upd->has_capture_multi && !s->capture_multi[0]) {
+            pthread_mutex_unlock(&g_install_lock);
+            if (err && errsz) snprintf(err, errsz, "slot %d was installed without capture_memory; cannot hot-adjust max_bytes", slot);
+            return -3;
+        }
+    }
+    if (upd->has_describe_max && (upd->describe_max_bytes < 1 || upd->describe_max_bytes > DH_THUNK_DESCRIBE_MAX)) {
+        pthread_mutex_unlock(&g_install_lock);
+        if (err && errsz) snprintf(err, errsz, "describe_max_bytes %d out of range (1..%d)", upd->describe_max_bytes, DH_THUNK_DESCRIBE_MAX);
+        return -2;
+    }
+    if (upd->has_sample_every && (upd->sample_every < 1 || upd->sample_every > 100000)) {
+        pthread_mutex_unlock(&g_install_lock);
+        if (err && errsz) snprintf(err, errsz, "sample_every %u out of range (1..100000)", upd->sample_every);
+        return -2;
+    }
+    if (upd->has_max_hits && upd->max_hits > DH_THUNK_MAX_HITS_CAP) {
+        pthread_mutex_unlock(&g_install_lock);
+        if (err && errsz) snprintf(err, errsz, "max_hits %llu out of range (0..%llu)", (unsigned long long)upd->max_hits, (unsigned long long)DH_THUNK_MAX_HITS_CAP);
+        return -2;
+    }
+    if (upd->has_capture_multi) {
+        char multiErr[256] = {0};
+        if (dh_thunk_validate_capture_multi_detail(upd->capture_multi, 28, "capture_multi", multiErr, sizeof(multiErr))) {
+            pthread_mutex_unlock(&g_install_lock);
+            if (err && errsz) snprintf(err, errsz, "%s", multiErr);
+            return -2;
+        }
+    }
+    if (upd->has_max_bytes) {
+        atomic_store_explicit(&s->capture_max_bytes, upd->max_bytes, memory_order_release);
+        g_slot_options[slot].max_bytes = upd->max_bytes;
+    }
+    if (upd->has_describe_args) {
+        atomic_store_explicit(&s->describe_args, upd->describe_args ? 1 : 0, memory_order_release);
+        g_slot_options[slot].describe_args = upd->describe_args ? 1 : 0;
+    }
+    if (upd->has_describe_max) {
+        atomic_store_explicit(&s->describe_max_bytes, upd->describe_max_bytes, memory_order_release);
+        g_slot_options[slot].describe_max_bytes = upd->describe_max_bytes;
+    }
+    if (upd->has_capture_callstack) {
+        int disable = upd->capture_callstack ? 0 : 1;
+        atomic_store_explicit(&s->disable_callstack, disable, memory_order_release);
+        g_slot_options[slot].disable_callstack = disable;
+    }
+    if (upd->has_sample_every) {
+        atomic_store_explicit(&s->sample_every, upd->sample_every, memory_order_release);
+        g_slot_options[slot].sample_every = upd->sample_every;
+    }
+    if (upd->has_max_hits) {
+        atomic_store_explicit(&s->max_hits, upd->max_hits, memory_order_release);
+        g_slot_options[slot].max_hits = upd->max_hits;
+        if (atomic_load_explicit(&s->auto_paused, memory_order_acquire)) {
+            atomic_store_explicit(&s->hits_baseline, atomic_load_explicit(&s->hits, memory_order_relaxed), memory_order_relaxed);
+            atomic_store_explicit(&s->auto_paused, 0, memory_order_release);
+        }
+    }
+    if (upd->has_capture_multi) {
+        if (!upd->capture_multi[0]) {
+            atomic_fetch_add_explicit(&s->capture_multi_ready, 1, memory_order_acq_rel);
+            s->capture_multi[0] = 0;
+            g_slot_options[slot].capture_multi[0] = 0;
+            atomic_fetch_add_explicit(&s->capture_multi_ready, 1, memory_order_release);
+        } else {
+            if (atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire) == 0) {
+                atomic_store_explicit(&s->capture_multi_ready, 1, memory_order_release);
+            } else {
+                atomic_fetch_add_explicit(&s->capture_multi_ready, 1, memory_order_acq_rel);
+            }
+            strlcpy(s->capture_multi, upd->capture_multi, sizeof(s->capture_multi));
+            strlcpy(g_slot_options[slot].capture_multi, upd->capture_multi, sizeof(g_slot_options[slot].capture_multi));
+            atomic_fetch_add_explicit(&s->capture_multi_ready, 1, memory_order_release);
+        }
+    }
+    if (upd->has_enabled) {
+        if (upd->enabled) {
+            atomic_store_explicit(&s->auto_paused, 0, memory_order_release);
+            atomic_store_explicit(&s->hits_baseline, atomic_load_explicit(&s->hits, memory_order_relaxed), memory_order_relaxed);
+        }
+        atomic_store_explicit(&s->enabled, upd->enabled ? 1 : 0, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_install_lock);
+    return 0;
 }
 
 
@@ -2223,11 +2518,12 @@ int dh_thunk_list(dh_hook_info *out, int max) {
             ? (uint64_t)(uintptr_t)ptrauth_strip(g_dh_thunk_orig[i], ptrauth_key_function_pointer) : 0;
         out[n].target_address = g_slots[i].target
             ? (uint64_t)(uintptr_t)g_slots[i].target : out[n].original_imp;
-        out[n].max_hits = g_slot_options[i].max_hits;
-        out[n].sample_every = g_slot_options[i].sample_every ?: 1;
+        out[n].max_hits = atomic_load_explicit(&g_slots[i].max_hits, memory_order_relaxed);
+        out[n].sample_every = atomic_load_explicit(&g_slots[i].sample_every, memory_order_relaxed) ?: 1;
         out[n].auto_paused = atomic_load_explicit(&g_slots[i].auto_paused, memory_order_relaxed);
         out[n].risky_target = g_slots[i].risky_target;
         out[n].spill_to_file = g_slot_options[i].spill_to_file;
+        out[n].capture_callstack = !atomic_load_explicit(&g_slots[i].disable_callstack, memory_order_relaxed);
         strlcpy(out[n].arg_contains, g_slot_options[i].arg_contains, sizeof(out[n].arg_contains));
         out[n].name    = g_slots[i].name;
         // capture_multi 必须回填: 否则 list_hooks 看不到多窗口配置, 用户没法自查是否真的生效。

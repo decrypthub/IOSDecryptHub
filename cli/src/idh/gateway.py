@@ -625,6 +625,13 @@ def serve_stdio(
     input_stream: TextIO = sys.stdin,
     output_stream: TextIO = sys.stdout,
 ) -> None:
+    for stream in (input_stream, output_stream):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
     for raw_line in input_stream:
         if not raw_line.strip():
             continue

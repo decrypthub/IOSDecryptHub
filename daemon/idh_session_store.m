@@ -224,7 +224,17 @@ static NSDictionary *emptySummary(NSString *bundle) {
                                  after:(NSNumber *)after
                                 before:(NSNumber *)before
                                  limit:(NSUInteger)limit {
+    return [self queryEventsForBundle:bundle categories:categories after:after before:before seqField:@"archive" limit:limit];
+}
+
+- (NSDictionary *)queryEventsForBundle:(NSString *)bundle
+                            categories:(NSArray<NSNumber *> *)categories
+                                 after:(NSNumber *)after
+                                before:(NSNumber *)before
+                              seqField:(NSString *)seqField
+                                 limit:(NSUInteger)limit {
     if (!bundle.length || !limit || limit > 500) return nil;
+    BOOL useAgentSeq = [seqField isKindOfClass:NSString.class] && [seqField isEqualToString:@"agent"];
     NSMutableString *catClause = [NSMutableString string];
     if (categories.count > 0 && categories.count < 9) {
         NSMutableArray<NSString *> *nums = [NSMutableArray array];
@@ -235,6 +245,7 @@ static NSDictionary *emptySummary(NSString *bundle) {
         if (!nums.count) {
             NSDictionary *summary = [self appSummaryForBundle:bundle];
             return @{@"ok": @YES, @"events": @[], @"hasOlder": @NO, @"hasMore": @NO,
+                     @"seqField": useAgentSeq ? @"agent" : @"archive",
                      @"oldestSeq": @0, @"latestSeq": summary[@"lastSeq"], @"next": @0, @"summary": summary};
         }
         [catClause appendFormat:@" AND category IN (%@)", [nums componentsJoinedByString:@","]];
@@ -243,7 +254,11 @@ static NSDictionary *emptySummary(NSString *bundle) {
     BOOL forward = (after != nil);
     BOOL backward = (!forward && before != nil);
     NSString *sql;
-    if (forward) {
+    if (useAgentSeq) {
+        sql = [NSString stringWithFormat:
+            @"SELECT seq,value FROM app_events WHERE bundle_id=?%@ ORDER BY seq %@;",
+            catClause, forward ? @"ASC" : @"DESC"];
+    } else if (forward) {
         sql = [NSString stringWithFormat:
             @"SELECT seq,value FROM app_events WHERE bundle_id=?%@ AND seq>? ORDER BY seq ASC LIMIT ?;", catClause];
     } else if (backward) {
@@ -258,12 +273,16 @@ static NSDictionary *emptySummary(NSString *bundle) {
     if (sqlite3_prepare_v2(_database, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) return nil;
     int idx = 1;
     sqlite3_bind_text(stmt, idx++, bundle.UTF8String, -1, SQLITE_TRANSIENT);
-    if (forward) sqlite3_bind_int64(stmt, idx++, after.longLongValue);
-    else if (backward) sqlite3_bind_int64(stmt, idx++, before.longLongValue);
-    sqlite3_bind_int64(stmt, idx++, (sqlite3_int64)(limit + 1));
+    if (!useAgentSeq) {
+        if (forward) sqlite3_bind_int64(stmt, idx++, after.longLongValue);
+        else if (backward) sqlite3_bind_int64(stmt, idx++, before.longLongValue);
+        sqlite3_bind_int64(stmt, idx++, (sqlite3_int64)(limit + 1));
+    }
 
     NSMutableArray<NSDictionary *> *fetched = [NSMutableArray array];
     int rc;
+    int64_t afterVal = after ? after.longLongValue : 0;
+    int64_t beforeVal = before ? before.longLongValue : 0;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         int64_t rowSeq = sqlite3_column_int64(stmt, 0);
         NSData *blob = [NSData dataWithBytes:sqlite3_column_blob(stmt, 1)
@@ -274,10 +293,20 @@ static NSDictionary *emptySummary(NSString *bundle) {
             return nil;
         }
         NSMutableDictionary *dict = obj;
+        NSNumber *agentSeqNum = [dict[@"seq"] isKindOfClass:NSNumber.class] ? dict[@"seq"] : nil;
         if (dict[@"seq"]) dict[@"agentSeq"] = dict[@"seq"];
         dict[@"seq"] = @(rowSeq);
         dict[@"appSeq"] = @(rowSeq);
-        [fetched addObject:dict];
+        if (useAgentSeq) {
+            if (!agentSeqNum) continue;
+            int64_t aSeq = agentSeqNum.longLongValue;
+            if (forward && aSeq <= afterVal) continue;
+            if (backward && aSeq >= beforeVal) continue;
+            [fetched addObject:dict];
+            if (fetched.count > limit) { rc = SQLITE_DONE; break; }
+        } else {
+            [fetched addObject:dict];
+        }
     }
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return nil;
@@ -287,11 +316,13 @@ static NSDictionary *emptySummary(NSString *bundle) {
 
     NSArray<NSDictionary *> *events = forward ? fetched : [[fetched reverseObjectEnumerator] allObjects];
     NSDictionary *summary = [self appSummaryForBundle:bundle];
-    NSNumber *oldest = events.firstObject[@"seq"] ?: @0;
-    NSNumber *latest = events.lastObject[@"seq"] ?: (forward ? after : summary[@"lastSeq"]);
+    NSString *seqKey = useAgentSeq ? @"agentSeq" : @"seq";
+    NSNumber *oldest = events.firstObject[seqKey] ?: @0;
+    NSNumber *latest = events.lastObject[seqKey] ?: (forward ? after : summary[@"lastSeq"]);
     return @{
         @"ok": @YES,
         @"events": events,
+        @"seqField": useAgentSeq ? @"agent" : @"archive",
         @"hasOlder": @(forward ? NO : extra),
         @"hasMore": @(forward ? extra : NO),
         @"oldestSeq": oldest,

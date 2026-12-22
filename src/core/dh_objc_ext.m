@@ -6,10 +6,12 @@
 #import "dh_event.h"
 #import "log_store.h"
 #include <ctype.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
+#include <mach-o/dyld.h>
 #include <os/lock.h>
 #include <ptrauth.h>
 #include <stdlib.h>
@@ -23,6 +25,7 @@
 #define DH_OBJC_HANDLE_CAP 64
 #define DH_OBJC_HANDLE_DEFAULT_TTL 300.0
 #define DH_OBJC_HANDLE_MAX_TTL 600.0
+#define DH_OBJC_CALL_MAX_ARGS 24
 
 @interface DHObjcHandleEntry : NSObject
 @property (nonatomic, copy) NSString *handleId;
@@ -32,12 +35,14 @@
 @property (nonatomic, assign) NSTimeInterval createdAt;
 @property (nonatomic, assign) NSTimeInterval expiresAt;
 @property (nonatomic, assign) NSTimeInterval lastUsedAt;
+@property (nonatomic, assign) int64_t expiresAtWallMs;
 @end
 @implementation DHObjcHandleEntry
 @end
 
 static os_unfair_lock gHandleLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, DHObjcHandleEntry *> *gHandlePool = nil;
+static NSMutableSet<NSString *> *gExpiredHandles = nil;
 static uint64_t gHandleSeq = 0;
 
 static void dh_handle_sweep_locked(NSTimeInterval now, NSString *gen) {
@@ -47,6 +52,11 @@ static void dh_handle_sweep_locked(NSTimeInterval now, NSString *gen) {
         DHObjcHandleEntry *e = gHandlePool[key];
         if (now >= e.expiresAt || ![e.generation isEqualToString:gen]) {
             [expired addObject:key];
+            if (now >= e.expiresAt && [e.generation isEqualToString:gen]) {
+                if (!gExpiredHandles) gExpiredHandles = [NSMutableSet set];
+                if (gExpiredHandles.count >= 128) [gExpiredHandles removeAllObjects];
+                [gExpiredHandles addObject:key];
+            }
         }
     }
     if (expired.count) [gHandlePool removeObjectsForKeys:expired];
@@ -57,6 +67,7 @@ NSDictionary *dh_objc_handle_retain(id obj, double ttlSeconds) {
     if (!isfinite(ttlSeconds) || ttlSeconds <= 0) ttlSeconds = DH_OBJC_HANDLE_DEFAULT_TTL;
     if (ttlSeconds > DH_OBJC_HANDLE_MAX_TTL) ttlSeconds = DH_OBJC_HANDLE_MAX_TTL;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    int64_t wallExpiresMs = (int64_t)(([[NSDate date] timeIntervalSince1970] + ttlSeconds) * 1000.0);
     NSString *gen = DHProcessGeneration() ?: @"proc";
     NSString *genTag = gen.length > 8 ? [gen substringToIndex:8] : gen;
 
@@ -81,6 +92,7 @@ NSDictionary *dh_objc_handle_retain(id obj, double ttlSeconds) {
     entry.className = NSStringFromClass(object_getClass(obj)) ?: @"?";
     entry.createdAt = now;
     entry.expiresAt = now + ttlSeconds;
+    entry.expiresAtWallMs = wallExpiresMs;
     entry.lastUsedAt = now;
     gHandlePool[hid] = entry;
     NSUInteger poolSize = gHandlePool.count;
@@ -89,11 +101,45 @@ NSDictionary *dh_objc_handle_retain(id obj, double ttlSeconds) {
     return @{
         @"handle_id": hid,
         @"handle_expires_in_sec": @((NSInteger)llround(ttlSeconds)),
+        @"handle_expires_at_ms": @(wallExpiresMs),
         @"handle_pool_size": @(poolSize),
         @"handle_pool_cap": @(DH_OBJC_HANDLE_CAP),
         @"class": entry.className,
         @"address": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(uintptr_t)(__bridge void *)obj],
     };
+}
+
+static NSDictionary *dh_objc_handle_extend(NSString *handleId, double ttlSeconds, NSString **errorOut) {
+    if (![handleId isKindOfClass:NSString.class] || !handleId.length) {
+        if (errorOut) *errorOut = @"empty handle id";
+        return nil;
+    }
+    if (!isfinite(ttlSeconds) || ttlSeconds <= 0) ttlSeconds = DH_OBJC_HANDLE_DEFAULT_TTL;
+    if (ttlSeconds > DH_OBJC_HANDLE_MAX_TTL) ttlSeconds = DH_OBJC_HANDLE_MAX_TTL;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    int64_t wallExpiresMs = (int64_t)(([[NSDate date] timeIntervalSince1970] + ttlSeconds) * 1000.0);
+    NSString *gen = DHProcessGeneration() ?: @"proc";
+    os_unfair_lock_lock(&gHandleLock);
+    dh_handle_sweep_locked(now, gen);
+    DHObjcHandleEntry *entry = gHandlePool[handleId];
+    NSDictionary *res = nil;
+    if (entry) {
+        entry.expiresAt = now + ttlSeconds;
+        entry.expiresAtWallMs = wallExpiresMs;
+        entry.lastUsedAt = now;
+        res = @{
+            @"handle_id": entry.handleId,
+            @"extended": @YES,
+            @"handle_expires_in_sec": @((NSInteger)llround(ttlSeconds)),
+            @"handle_expires_at_ms": @(wallExpiresMs),
+            @"class": entry.className ?: @"?",
+        };
+    }
+    os_unfair_lock_unlock(&gHandleLock);
+    if (!res && errorOut) {
+        dh_objc_handle_resolve(handleId, errorOut);
+    }
+    return res;
 }
 
 id dh_objc_handle_resolve(NSString *handleId, NSString **errorOut) {
@@ -103,17 +149,29 @@ id dh_objc_handle_resolve(NSString *handleId, NSString **errorOut) {
     }
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     NSString *gen = DHProcessGeneration() ?: @"proc";
+    NSString *genTag = gen.length > 8 ? [gen substringToIndex:8] : gen;
     os_unfair_lock_lock(&gHandleLock);
     dh_handle_sweep_locked(now, gen);
     DHObjcHandleEntry *entry = gHandlePool[handleId];
+    BOOL wasExpired = NO;
     id obj = nil;
     if (entry) {
         entry.lastUsedAt = now;
         obj = entry.object;
+    } else if (gExpiredHandles && [gExpiredHandles containsObject:handleId]) {
+        wasExpired = YES;
     }
     os_unfair_lock_unlock(&gHandleLock);
     if (!obj && errorOut) {
-        *errorOut = [NSString stringWithFormat:@"handle '%@' not found, expired, or invalidated by process restart", handleId];
+        NSArray<NSString *> *parts = [handleId componentsSeparatedByString:@"_"];
+        NSString *handleGenTag = parts.count >= 3 ? parts[2] : nil;
+        if (handleGenTag.length && ![handleGenTag isEqualToString:genTag]) {
+            *errorOut = [NSString stringWithFormat:@"handle '%@' belongs to an old process generation (current=%@); process was restarted — re-acquire the handle", handleId, genTag];
+        } else if (wasExpired) {
+            *errorOut = [NSString stringWithFormat:@"handle '%@' expired (TTL elapsed, process is still alive); re-retain the object or use extend_handle before expiry", handleId];
+        } else {
+            *errorOut = [NSString stringWithFormat:@"handle '%@' not found in handle pool (may have been released or evicted by LRU cap %d)", handleId, DH_OBJC_HANDLE_CAP];
+        }
     }
     return obj;
 }
@@ -131,26 +189,72 @@ BOOL dh_objc_handle_release(NSString *handleId) {
 // 2. 占位类检测 + 安全 isa 校验 + 选择子家族判定
 // ============================================================
 
-static int dh_ext_class_cmp(const void *a, const void *b) {
-    uintptr_t ca = (uintptr_t)*(const Class *)a;
-    uintptr_t cb = (uintptr_t)*(const Class *)b;
-    return (ca > cb) - (ca < cb);
+static uint64_t dh_ext_strip_isa_ptr(uint64_t isa) {
+    uint64_t stripped = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isa, ptrauth_key_asda);
+    if (stripped != isa && stripped >= 0x100000000ULL && (stripped & 7ULL) == 0) return stripped;
+    stripped = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)isa, ptrauth_key_asia);
+    if (stripped != isa && stripped >= 0x100000000ULL && (stripped & 7ULL) == 0) return stripped;
+    uint64_t m36 = (isa & 0x0000000FFFFFFFFFULL) & ~7ULL;
+    if (m36 >= 0x100000000ULL) return m36;
+    uint64_t m48 = (isa & 0x0000FFFFFFFFFFFFULL) & ~7ULL;
+    if (m48 >= 0x100000000ULL) return m48;
+    return (isa & ~7ULL);
+}
+
+static BOOL dh_ext_read_u64(uint64_t addr, uint64_t *out) {
+    if (addr < 0x100000000ULL || (addr & 7ULL) != 0) return NO;
+    uint8_t buf[8] = {0};
+    if (analysis_read_memory(addr, 8, buf, sizeof(buf)) != 8) return NO;
+    memcpy(out, buf, sizeof(uint64_t));
+    return YES;
+}
+
+static BOOL dh_ext_verify_class_ptr(uint64_t cand) {
+    if (cand < 0x100000000ULL || (cand & 7ULL) != 0) return NO;
+    static uint64_t gNSObjectAddr = 0;
+    static uint64_t gNSObjectMetaAddr = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class rootCls = [NSObject class];
+        Class rootMeta = object_getClass((id)rootCls);
+        gNSObjectAddr = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootCls, ptrauth_key_asda);
+        gNSObjectMetaAddr = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootMeta, ptrauth_key_asda);
+    });
+    if (!gNSObjectMetaAddr) return NO;
+    if (cand == gNSObjectAddr || cand == gNSObjectMetaAddr) return YES;
+
+    uint64_t rawMeta = 0;
+    if (!dh_ext_read_u64(cand, &rawMeta) || !rawMeta) return NO;
+    uint64_t meta = dh_ext_strip_isa_ptr(rawMeta);
+    if (meta < 0x100000000ULL || (meta & 7ULL) != 0) return NO;
+
+    uint64_t rawRootMeta = 0;
+    if (!dh_ext_read_u64(meta, &rawRootMeta) || !rawRootMeta) return NO;
+    uint64_t rootMeta = dh_ext_strip_isa_ptr(rawRootMeta);
+    if (rootMeta == gNSObjectMetaAddr) return YES;
+
+    // Support non-NSObject root classes (e.g. Swift._SwiftObject) without touching objc_copyClassList.
+    if (rootMeta == meta && meta != cand) {
+        Dl_info info = {0};
+        if (!dladdr((void *)(uintptr_t)cand, &info) || !info.dli_fbase) return NO;
+        uint64_t cur = cand;
+        for (int depth = 0; depth < 64; depth++) {
+            uint64_t sup = 0;
+            if (!dh_ext_read_u64(cur + 8, &sup)) return NO;
+            if (sup == 0) return YES;
+            uint64_t next = dh_ext_strip_isa_ptr(sup);
+            if (next == gNSObjectAddr) return YES;
+            if (next == cur || next < 0x100000000ULL) return NO;
+            cur = next;
+        }
+    }
+    return NO;
 }
 
 static Class dh_ext_class_from_isa(uint64_t isa) {
-    static Class *sortedClasses = NULL;
-    static unsigned int classCount = 0;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        unsigned int n = 0;
-        Class *list = objc_copyClassList(&n);
-        if (list && n > 0) {
-            qsort(list, n, sizeof(Class), dh_ext_class_cmp);
-            sortedClasses = list;
-            classCount = n;
-        }
-    });
-    if (!sortedClasses || !isa) return Nil;
+    // O(1) safe class validation without objc_copyClassList() to avoid triggering
+    // realizeAllClasses() -> swift_getSingletonMetadata SIGSEGV in Swift apps.
+    if (!isa) return Nil;
     uint64_t masked48 = (isa & 0x0000FFFFFFFFFFFFULL) & ~0x7ULL;
     uint64_t masked39 = (isa & 0x0000007FFFFFFFFFULL) & ~0x7ULL;
     uint64_t masked36 = (isa & 0x0000000FFFFFFFFFULL) & ~0x7ULL;
@@ -162,9 +266,12 @@ static Class dh_ext_class_from_isa(uint64_t isa) {
         masked48, masked39, masked36, masked33,
     };
     for (int i = 0; i < 7; i++) {
-        Class key = (__bridge Class)(void *)(uintptr_t)cands[i];
-        if (!key) continue;
-        if (bsearch(&key, sortedClasses, classCount, sizeof(Class), dh_ext_class_cmp)) return key;
+        uint64_t cand = cands[i];
+        if (!cand) continue;
+        BOOL seen = NO;
+        for (int j = 0; j < i; j++) { if (cands[j] == cand) { seen = YES; break; } }
+        if (seen) continue;
+        if (dh_ext_verify_class_ptr(cand)) return (__bridge Class)(void *)(uintptr_t)cand;
     }
     return Nil;
 }
@@ -571,6 +678,17 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
 // ============================================================
 
 NSDictionary *dh_objc_call_execute(NSDictionary *args) {
+    // 允许通过 objc_call 续期一个已有句柄（可选，不强制提供 selector）
+    if ([args[@"extend_handle"] isKindOfClass:NSString.class]) {
+        double ttl = [args[@"retain_ttl_sec"] isKindOfClass:NSNumber.class] ? [args[@"retain_ttl_sec"] doubleValue] : DH_OBJC_HANDLE_DEFAULT_TTL;
+        NSString *eerr = nil;
+        NSDictionary *ext = dh_objc_handle_extend(args[@"extend_handle"], ttl, &eerr);
+        if (!ext) return tool_err(eerr ?: @"handle not found or expired");
+        if (![args[@"selector"] isKindOfClass:NSString.class] || ![args[@"selector"] length]) {
+            return tool_ok(ext);
+        }
+    }
+
     // 允许通过 objc_call 直接释放一个或多个句柄（可选，不强制提供 selector）
     if (args[@"release_handle"] || args[@"release_handles"]) {
         NSMutableArray *released = [NSMutableArray array];
@@ -598,7 +716,7 @@ NSDictionary *dh_objc_call_execute(NSDictionary *args) {
 
     if (!selName.length) return tool_err(@"missing 'selector'");
     if (!className.length && !objStr.length && !handleStr.length) return tool_err(@"provide 'class', 'object', or 'handle'");
-    if (argList.count > 6) return tool_err(@"at most 6 arguments supported (marshalling defines 0..6)");
+    if (argList.count > DH_OBJC_CALL_MAX_ARGS) return tool_err([NSString stringWithFormat:@"at most %d arguments supported (marshalling defines 0..%d)", DH_OBJC_CALL_MAX_ARGS, DH_OBJC_CALL_MAX_ARGS]);
 
     SEL sel = NSSelectorFromString(selName);
     id receiver = nil;
@@ -675,9 +793,9 @@ NSDictionary *dh_objc_call_execute(NSDictionary *args) {
     [inv setSelector:sel];
 
     NSMutableArray *keep = [NSMutableArray array];
-    DHArgStorage argSlots[8];
-    int32_t intSlots[8] = {0};
-    BOOL intSlotUsed[8] = {NO};
+    DHArgStorage argSlots[DH_OBJC_CALL_MAX_ARGS];
+    int32_t intSlots[DH_OBJC_CALL_MAX_ARGS] = {0};
+    BOOL intSlotUsed[DH_OBJC_CALL_MAX_ARGS] = {NO};
     NSString *cbLabel = [NSString stringWithFormat:@"%@.%@", className ?: @(class_getName(targetCls)), selName];
 
     for (NSUInteger i = 0; i < argList.count; i++) {
@@ -771,6 +889,7 @@ NSDictionary *dh_objc_call_execute(NSDictionary *args) {
                     out[@"retained"] = @YES;
                     out[@"handle_id"] = hinfo[@"handle_id"];
                     out[@"handle_expires_in_sec"] = hinfo[@"handle_expires_in_sec"];
+                    if (hinfo[@"handle_expires_at_ms"]) out[@"handle_expires_at_ms"] = hinfo[@"handle_expires_at_ms"];
                 }
             } else {
                 out[@"retained"] = @NO;
@@ -1143,17 +1262,10 @@ NSDictionary *dh_objc_find_instances_execute(NSDictionary *args) {
     ctx->minInstanceSize = baseSize;
 
     size_t targetsMapBytes = 0;
-    unsigned maxTargets = 1;
-    Class *all = NULL;
-    unsigned int allCount = 0;
-    if (includeSubclasses) {
-        all = objc_copyClassList(&allCount);
-        if (all && allCount > 0) maxTargets = allCount + 1;
-    }
+    unsigned maxTargets = includeSubclasses ? 4096 : 1;
     targetsMapBytes = (maxTargets * sizeof(DHFindTarget) + 4095) & ~(size_t)4095;
     DHFindTarget *targets = mmap(NULL, targetsMapBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (targets == MAP_FAILED) {
-        if (all) free(all);
         munmap(ctx, ctxBytes);
         return tool_err(@"out of memory (mmap targets)");
     }
@@ -1162,29 +1274,39 @@ NSDictionary *dh_objc_find_instances_execute(NSDictionary *args) {
     targets[0].instanceSize = baseSize;
     ctx->targetCount = 1;
 
-    if (includeSubclasses && all) {
-        for (unsigned int i = 0; i < allCount && ctx->targetCount < maxTargets; i++) {
-            Class c = all[i];
-            if (c == targetCls) continue;
-            Class sup = class_getSuperclass(c);
-            int hops = 0;
-            while (sup && hops++ < 32) {
-                if (sup == targetCls) {
-                    size_t isz = class_getInstanceSize(c);
-                    if (isz < sizeof(void *)) isz = sizeof(void *);
-                    targets[ctx->targetCount].cls = (uintptr_t)(__bridge void *)c;
-                    targets[ctx->targetCount].instanceSize = isz;
-                    if (isz < ctx->minInstanceSize) ctx->minInstanceSize = isz;
-                    ctx->targetCount++;
-                    break;
+    if (includeSubclasses) {
+        // 严禁调用 objc_copyClassList()（会触发 realizeAllClasses -> Swift 元数据 SIGSEGV）。
+        // 改用按镜像枚举类名 + 跳过 Swift 泛型桩类(_TtGC/_TtG)，再按需 objc_lookUpClass 检查继承链。
+        uint32_t imgCount = _dyld_image_count();
+        for (uint32_t ii = 0; ii < imgCount && ctx->targetCount < maxTargets; ii++) {
+            const char *imgPath = _dyld_get_image_name(ii);
+            if (!imgPath || !imgPath[0]) continue;
+            unsigned int clsCount = 0;
+            const char **names = objc_copyClassNamesForImage(imgPath, &clsCount);
+            if (!names) continue;
+            for (unsigned int i = 0; i < clsCount && ctx->targetCount < maxTargets; i++) {
+                const char *cname = names[i];
+                if (!cname || !cname[0]) continue;
+                if (strncmp(cname, "_TtGC", 5) == 0 || strncmp(cname, "_TtG", 4) == 0) continue;
+                Class c = objc_lookUpClass(cname);
+                if (!c || c == targetCls) continue;
+                Class sup = class_getSuperclass(c);
+                int hops = 0;
+                while (sup && hops++ < 32) {
+                    if (sup == targetCls) {
+                        size_t isz = class_getInstanceSize(c);
+                        if (isz < sizeof(void *)) isz = sizeof(void *);
+                        targets[ctx->targetCount].cls = (uintptr_t)(__bridge void *)c;
+                        targets[ctx->targetCount].instanceSize = isz;
+                        if (isz < ctx->minInstanceSize) ctx->minInstanceSize = isz;
+                        ctx->targetCount++;
+                        break;
+                    }
+                    sup = class_getSuperclass(sup);
                 }
-                sup = class_getSuperclass(sup);
             }
+            free(names);
         }
-        // 释放前清零，防止残留 Class 指针落在复用的 malloc 块首字
-        memset(all, 0, (size_t)allCount * sizeof(Class));
-        free(all);
-        all = NULL;
     }
 
     if (ctx->targetCount > 1) {

@@ -12,5 +12,11 @@
                                  after:(NSNumber *)after
                                 before:(NSNumber *)before
                                  limit:(NSUInteger)limit;
+- (NSDictionary *)queryEventsForBundle:(NSString *)bundle
+                            categories:(NSArray<NSNumber *> *)categories
+                                 after:(NSNumber *)after
+                                before:(NSNumber *)before
+                              seqField:(NSString *)seqField
+                                 limit:(NSUInteger)limit;
 - (NSDictionary *)clearEventsForBundle:(NSString *)bundle;
 @end

@@ -16,28 +16,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <setjmp.h>
 #import <signal.h>
 
-// isa -> Class: 只认注册过的类, 绝不解引用不可信指针(避免注入进程崩溃)。
-// 试 原值 + 常见 non-pointer isa 掩码(arm64 / arm64e-PAC), 命中类表才算数。
-static Class dh_class_from_isa(uint64_t isa) {
-    if (isa == 0) return NULL;
-    unsigned int n = 0;
-    Class *list = objc_copyClassList(&n);
-    if (!list) return NULL;
-    uint64_t cands[3] = { isa, isa & 0x0000000ffffffff8ULL, isa & 0x00007ffffffffff8ULL };
-    Class found = NULL;
-    for (int c = 0; c < 3 && !found; c++) {
-        Class cand = (__bridge Class)(void *)(uintptr_t)cands[c];
-        for (unsigned int i = 0; i < n; i++) {
-            if (list[i] == cand) { found = cand; break; }
-        }
-    }
-    free(list);
-    return found;
+// isa -> Class: 复用 dh_objc_ext 的 O(1) 无 objc_copyClassList 安全校验，避免触发 Swift realizeAllClasses 崩溃。
+static Class dh_class_from_object_addr(uint64_t objAddr, uint64_t *isaOut) {
+    return dh_objc_validate_live_object(objAddr, isaOut);
 }
 
 // objc_resolve_imp —— selector(+class 名 或 object 地址) -> 当前运行时 IMP。
@@ -61,8 +48,8 @@ static NSDictionary *tool_objc_resolve_imp(NSDictionary *args) {
         uint8_t isaBuf[8] = {0};
         int got = analysis_read_memory(objAddr, 8, isaBuf, sizeof(isaBuf));
         if (got != 8) return tool_err([NSString stringWithFormat:@"object address not readable: 0x%llx", objAddr]);
-        uint64_t isa = 0; memcpy(&isa, isaBuf, sizeof(isa));
-        cls = dh_class_from_isa(isa);
+        uint64_t isa = 0;
+        cls = dh_class_from_object_addr(objAddr, &isa);
         if (!cls) return tool_err([NSString stringWithFormat:
             @"0x%llx isa=0x%llx 未解析到已注册类(坏对象/tagged pointer)", objAddr, isa]);
         classSource = [NSString stringWithFormat:@"object 0x%llx", objAddr];
@@ -516,32 +503,73 @@ static NSDictionary *tool_find_objc_methods(NSDictionary *args) {
     if (offset < 0) return tool_err(@"offset must be >= 0");
     if (limit <= 0 || limit > 500) limit = 200;
 
-    Class singleClass = Nil;
-    Class *classes = NULL;
-    unsigned int classCount = 0;
-    BOOL ownsClasses = NO;
-    if (exactClass.length) {
-        singleClass = objc_getClass(exactClass.UTF8String);
-        if (!singleClass) return tool_ok(@{
-            @"total": @0, @"shown": @0, @"offset": @(offset), @"methods": @[],
-        });
-        classes = &singleClass; classCount = 1;
-    } else {
-        classes = objc_copyClassList(&classCount);
-        ownsClasses = YES;
-        if (!classes) return tool_err(@"unable to copy Objective-C class list");
-    }
-
     NSString *classNeedle = classQuery.lowercaseString;
     const char *selectorBytes = selector.UTF8String;
     size_t selectorLength = selectorBytes ? strlen(selectorBytes) : 0;
     int selectorMatch = [match isEqualToString:@"exact"] ? 1 : ([match isEqualToString:@"prefix"] ? 2 : 0);
     NSString *imageNeedle = imageQuery.lowercaseString;
     NSString *impNeedle = impImageQuery.lowercaseString;
+
+    // Enumerate classes safely via objc_copyClassNamesForImage instead of objc_copyClassList()
+    // so we never trigger realizeAllClasses() -> swift_getSingletonMetadata SIGSEGV on unrelated
+    // lazy Swift singleton classes in large mixed Swift/ObjC apps (e.g. TikTok).
+    NSMutableArray<NSValue *> *resolvedClasses = nil;
+    NSMutableArray<NSString *> *resolvedClassNames = nil;
+    NSMutableArray<NSString *> *resolvedClassImages = nil;
+    Class singleClass = Nil;
+    NSUInteger classCount = 0;
+    NSInteger skippedLazyNames = 0;
+
+    if (exactClass.length) {
+        singleClass = objc_getClass(exactClass.UTF8String);
+        if (!singleClass) return tool_ok(@{
+            @"total": @0, @"shown": @0, @"offset": @(offset), @"methods": @[],
+        });
+        classCount = 1;
+    } else {
+        resolvedClasses = [NSMutableArray array];
+        resolvedClassNames = [NSMutableArray array];
+        resolvedClassImages = [NSMutableArray array];
+        NSString *bundlePath = [[NSBundle mainBundle] bundlePath] ?: @"";
+        BOOL restrictToBundle = (!imageNeedle.length && !classNeedle.length && bundlePath.length > 0);
+        uint32_t imgCount = _dyld_image_count();
+        for (uint32_t ii = 0; ii < imgCount; ii++) {
+            const char *imgPath = _dyld_get_image_name(ii);
+            if (!imgPath || !imgPath[0]) continue;
+            NSString *imgStr = @(imgPath);
+            if (imageNeedle.length && [imgStr.lowercaseString rangeOfString:imageNeedle].location == NSNotFound) continue;
+            if (restrictToBundle && ![imgStr hasPrefix:bundlePath]) continue;
+            unsigned int imgClassCount = 0;
+            const char **names = objc_copyClassNamesForImage(imgPath, &imgClassCount);
+            if (!names) continue;
+            for (unsigned int ni = 0; ni < imgClassCount; ni++) {
+                const char *cn = names[ni];
+                if (!cn || !cn[0]) continue;
+                // Filter purely on the C string BEFORE calling objc_lookUpClass so unmatched
+                // Swift classes are never realized.
+                if (classNeedle.length) {
+                    NSString *cnStr = @(cn);
+                    if ([cnStr.lowercaseString rangeOfString:classNeedle].location == NSNotFound) continue;
+                } else if (strncmp(cn, "_TtGC", 5) == 0) {
+                    // Skip uninstantiated generic Swift specialization stubs during broad scans
+                    // (calling objc_lookUpClass on them can trigger lazy metadata initialization).
+                    skippedLazyNames++;
+                    continue;
+                }
+                Class c = objc_lookUpClass(cn);
+                if (!c) { skippedLazyNames++; continue; }
+                [resolvedClasses addObject:[NSValue valueWithPointer:(__bridge const void *)c]];
+                [resolvedClassNames addObject:@(cn)];
+                [resolvedClassImages addObject:imgStr];
+            }
+            free(names);
+        }
+        classCount = resolvedClasses.count;
+    }
+
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
     NSInteger total = 0;
     NSUInteger scannedClasses = 0;
-    NSInteger skippedLazyNames = 0;
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -550,17 +578,17 @@ static NSDictionary *tool_find_objc_methods(NSDictionary *args) {
     BOOL abrtHooked = (sigaction(SIGABRT, &sa, &gDHObjcPrevAbrt) == 0);
     gDHObjcPrevValid = abrtHooked;
 
-    for (unsigned int ci = 0; ci < classCount; ci++) {
-        Class cls = classes[ci];
-        NSString *classImage = nil;
-        if (imageNeedle.length) {
+    for (NSUInteger ci = 0; ci < classCount; ci++) {
+        Class cls = exactClass.length ? singleClass : (__bridge Class)resolvedClasses[ci].pointerValue;
+        NSString *classImage = exactClass.length ? nil : resolvedClassImages[ci];
+        if (exactClass.length && imageNeedle.length) {
             const char *cip = class_getImageName(cls);
             classImage = cip ? @(cip) : @"";
             if ([classImage.lowercaseString rangeOfString:imageNeedle].location == NSNotFound) continue;
         }
         int aborted = 0;
-        NSString *className = nil;
-        if (classNeedle.length) {
+        NSString *className = exactClass.length ? nil : resolvedClassNames[ci];
+        if (exactClass.length && classNeedle.length) {
             const char *cn = dh_safe_class_getName(cls, &aborted);
             if (aborted) { skippedLazyNames++; continue; }
             if (!cn) continue;
@@ -646,7 +674,6 @@ static NSDictionary *tool_find_objc_methods(NSDictionary *args) {
         }
     }
     if (abrtHooked) { sigaction(SIGABRT, &gDHObjcPrevAbrt, NULL); gDHObjcPrevValid = NO; }
-    if (ownsClasses) free(classes);
     return tool_ok(@{
         @"total": @(total), @"offset": @(offset), @"shown": @(rows.count),
         @"scanned_classes": @(scannedClasses),

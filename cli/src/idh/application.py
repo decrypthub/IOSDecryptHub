@@ -75,14 +75,15 @@ class ApplicationService:
             if allow_mutation is not True:
                 raise DeviceError("mutation_confirmation_required", "Export writes a local file; explicit confirmation is required")
             args = dict(arguments or {})
-            if set(args) - {"bundleId", "output", "categories", "force", "query", "afterSeq", "untilSeq", "sinceTsMs", "untilTsMs"}:
+            if set(args) - {"bundleId", "output", "categories", "force", "query", "afterSeq", "untilSeq", "seqField", "sinceTsMs", "untilTsMs"}:
                 raise DeviceError("invalid_arguments")
             bundle = args.get("bundleId")
             if not isinstance(bundle, str):
                 raise DeviceError("invalid_bundle_id")
             return export_archive_file(self, bundle, output=args.get("output"), categories=args.get("categories"),
                 force=args.get("force", False), query=args.get("query", ""), after_seq=args.get("afterSeq", 0),
-                until_seq=args.get("untilSeq"), since_ts_ms=args.get("sinceTsMs"), until_ts_ms=args.get("untilTsMs"))
+                until_seq=args.get("untilSeq"), since_ts_ms=args.get("sinceTsMs"), until_ts_ms=args.get("untilTsMs"),
+                seq_field=args.get("seqField", "archive"))
         return self.invoke(operation, arguments, allow_mutation=allow_mutation,
                            resolve_unique_process=resolve_unique_process)
 
@@ -529,4 +530,61 @@ class ApplicationService:
             "sha256": digest.hexdigest(),
             "bundleId": target.bundle_id,
             "processGeneration": target.generation,
+        }
+
+    def pull_image(self, output: str | Path, *, image: str | None = None,
+                   bundle_id: str | None = None, generation: str | None = None,
+                   force: bool = False, chunk_size: int = 262144,
+                   size: int | None = None) -> dict[str, Any]:
+        """Stream a loaded Mach-O image's executable __TEXT region from process memory to host."""
+        target = self.select_process(bundle_id, generation)
+        req: dict[str, Any] = {**target.arguments(), "scope": "all", "limit": 200}
+        if image and image.strip() and image.strip().lower() != "main":
+            req["query"] = image.strip()
+        listing = self.invoke("list_loaded_images", req)
+        images = listing.get("images")
+        if not isinstance(images, list) or not images:
+            raise DeviceError("image_not_found", f"No loaded image matched {image or 'main'}")
+        chosen = None
+        if not image or not image.strip() or image.strip().lower() == "main":
+            chosen = next((item for item in images if isinstance(item, dict) and item.get("main") is True), None)
+        else:
+            needle = image.strip().lower()
+            chosen = next((item for item in images if isinstance(item, dict) and str(item.get("name", "")).lower() == needle), None)
+            if chosen is None and len(images) == 1:
+                chosen = images[0]
+            elif chosen is None:
+                matches = [item for item in images if isinstance(item, dict) and needle in str(item.get("path", "")).lower()]
+                if len(matches) == 1:
+                    chosen = matches[0]
+                elif len(matches) > 1:
+                    names = ", ".join(str(m.get("name", "?")) for m in matches[:8])
+                    raise DeviceError("ambiguous_image", f"Multiple images matched '{image}': {names}")
+        if not isinstance(chosen, dict):
+            raise DeviceError("image_not_found", f"Image '{image or 'main'}' not found")
+        start_addr = chosen.get("text_start") or chosen.get("load_address")
+        if not isinstance(start_addr, str) or not start_addr:
+            raise DeviceError("invalid_image_bounds", "Selected image has no readable start address")
+        total_bytes = size if size is not None else chosen.get("text_size")
+        if type(total_bytes) is not int or total_bytes <= 0:
+            raise DeviceError("invalid_image_bounds", "Selected image has no readable text_size; pass --size explicitly")
+        dumped = self.dump_memory_to_file(
+            start_addr,
+            total_bytes,
+            output,
+            bundle_id=target.bundle_id,
+            generation=target.generation,
+            force=force,
+            chunk_size=chunk_size,
+        )
+        return {
+            **dumped,
+            "image": chosen.get("name"),
+            "imagePath": chosen.get("path"),
+            "uuid": chosen.get("uuid"),
+            "loadAddress": chosen.get("load_address"),
+            "slide": chosen.get("slide"),
+            "textStart": chosen.get("text_start"),
+            "textEnd": chosen.get("text_end"),
+            "encrypted": chosen.get("encrypted"),
         }
