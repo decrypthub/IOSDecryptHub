@@ -217,8 +217,8 @@ static BOOL dh_ext_verify_class_ptr(uint64_t cand) {
     dispatch_once(&once, ^{
         Class rootCls = [NSObject class];
         Class rootMeta = object_getClass((id)rootCls);
-        gNSObjectAddr = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootCls, ptrauth_key_asda);
-        gNSObjectMetaAddr = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootMeta, ptrauth_key_asda);
+        gNSObjectAddr = (uint64_t)(uintptr_t)ptrauth_strip((__bridge void *)rootCls, ptrauth_key_asda);
+        gNSObjectMetaAddr = (uint64_t)(uintptr_t)ptrauth_strip((__bridge void *)rootMeta, ptrauth_key_asda);
     });
     if (!gNSObjectMetaAddr) return NO;
     if (cand == gNSObjectAddr || cand == gNSObjectMetaAddr) return YES;

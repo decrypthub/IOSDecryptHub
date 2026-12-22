@@ -800,7 +800,7 @@ static BOOL dh_is_runtime_class(Class c) {
     // Every live Objective-C / Swift class satisfies: cls->isa = metaclass, and
     // metaclass->isa == NSObject's metaclass (or self-loop root metaclass for non-NSObject roots).
     if (!c) return NO;
-    uint64_t cand = (uint64_t)(uintptr_t)ptrauth_strip((void *)c, ptrauth_key_asda);
+    uint64_t cand = (uint64_t)(uintptr_t)ptrauth_strip((__bridge void *)c, ptrauth_key_asda);
     if (cand < 0x100000000ULL || (cand & 7ULL) != 0) return NO;
     static uint64_t gRootMeta = 0;
     static uint64_t gNSObjectAddr = 0;
@@ -808,8 +808,8 @@ static BOOL dh_is_runtime_class(Class c) {
     dispatch_once(&once, ^{
         Class rootCls = [NSObject class];
         Class rootMeta = object_getClass((id)rootCls);
-        gNSObjectAddr = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootCls, ptrauth_key_asda);
-        gRootMeta = (uint64_t)(uintptr_t)ptrauth_strip((void *)rootMeta, ptrauth_key_asda);
+        gNSObjectAddr = (uint64_t)(uintptr_t)ptrauth_strip((__bridge void *)rootCls, ptrauth_key_asda);
+        gRootMeta = (uint64_t)(uintptr_t)ptrauth_strip((__bridge void *)rootMeta, ptrauth_key_asda);
     });
     if (!gRootMeta) return NO;
     if (cand == gNSObjectAddr || cand == gRootMeta) return YES;

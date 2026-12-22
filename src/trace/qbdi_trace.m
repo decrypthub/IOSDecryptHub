@@ -303,8 +303,7 @@ NSDictionary *DHQBDITraceFunctionEx(NSString *module, NSString *symbol, uint64_t
     }
 
     NSMutableArray *insns = [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(maxInsns, 512)];
-    DHTraceCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    DHTraceCtx ctx = {0};
     ctx.insns = insns;
     ctx.max = maxInsns;
     ctx.skipRemaining = skipInsns;
