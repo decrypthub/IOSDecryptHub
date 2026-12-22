@@ -1187,11 +1187,13 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
         return 0;
     }
     int savedInternal=dh_in_hook;dh_in_hook=1;
-    uint64_t guard=0;
-    if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
-    // Check enabled BEFORE unwinding so soft-stopped / auto-paused hooks never
-    // pay unwind overhead or trigger libunwind on VMP/unwound frames.
-    if (!atomic_load_explicit(&s->enabled,memory_order_acquire)) {dh_in_hook=savedInternal;errno=savedErrno;return guard;}
+    // Check enabled / max_hits / sample_every / paused BEFORE unwinding so soft-stopped
+    // or auto-paused hooks never pay unwind overhead or trigger libunwind on VMP frames.
+    if (!atomic_load_explicit(&s->enabled,memory_order_acquire)) {
+        uint64_t guard=0;
+        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        dh_in_hook=savedInternal;errno=savedErrno;return guard;
+    }
     const dh_hook_options *o = &g_slot_options[slot];
     uint64_t maxHits = atomic_load_explicit(&s->max_hits, memory_order_relaxed);
     unsigned int sampleEvery = atomic_load_explicit(&s->sample_every, memory_order_relaxed);
@@ -1222,13 +1224,22 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             }
             g_in_thunk = 0;
         }
+        uint64_t guard=0;
+        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
     if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
+        uint64_t guard=0;
+        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
-    g_in_thunk = 1;
-    if ([DHLogStore shared].paused) { dh_in_hook=savedInternal; g_in_thunk = 0; errno=savedErrno; return guard; }
+    if ([DHLogStore shared].paused) {
+        uint64_t guard=0;
+        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        dh_in_hook=savedInternal; errno=savedErrno; return guard;
+    }
+    // Unwind and run DHFlowCheck BEFORE DHFlowGuardBegin pushes the current call's guard,
+    // so DHFlowCheck never mistakes the newly pushed guard for an escaped frame.
     DHRawStack captureStack;
     memset(&captureStack, 0, sizeof(captureStack));
     if (atomic_load_explicit(&s->disable_callstack, memory_order_acquire)) {
@@ -1240,6 +1251,9 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
         dh_unwind_capture(full,(uint64_t)(s->target ?: g_dh_thunk_orig[slot]),&captureStack);
         DHFlowCheck(&captureStack);
     }
+    uint64_t guard=0;
+    if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+    g_in_thunk = 1;
     __block uint64_t retToken = guard;
     @autoreleasepool {
         NSMutableDictionary *regs = [NSMutableDictionary dictionary];
