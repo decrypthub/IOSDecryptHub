@@ -47,6 +47,14 @@ Dobby/QBDI 的静态库属于本机构建产物，不纳入 Git。源码签出�
 - [Hook / ABI / 事件 / Trace 技术设计](./docs/HOOK_AND_TRACE_DESIGN.md)
 - [项目当前进度](./docs/PROGRESS.md) · [开发边界](./AGENTS.md)
 
+## DecryptHub 生态
+
+- [DecryptHub 社区官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [IOSDecryptHub 官网与签名 APT 源](https://ios.decrypthub.com/)
+- [IOSDecryptHubTrollStore（巨魔版）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
+- [AndroidDecryptHub（ADH）](https://github.com/decrypthub/AndroidDecryptHub)
+- [WebDecryptHub（WDH）](https://github.com/decrypthub/WebDecryptHub)
+
 ## 协议
 
 [MIT](./LICENSE)，第三方组件声明见 [NOTICE](./NOTICE)。

@@ -87,3 +87,13 @@ idh skills                    # 查看当前内置/热更新的全部逆向 Skil
 idh update                    # 手动升级 idh 到最新 PyPI 版本
 idh status --json             # 供脚本/Agent 使用的只读设备与缓存更新状态
 ```
+
+---
+
+## DecryptHub 生态
+
+- [DecryptHub 社区官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [IOSDecryptHub 主仓](https://github.com/decrypthub/IOSDecryptHub) · [官网与签名 APT 源](https://ios.decrypthub.com/)
+- [IOSDecryptHubTrollStore（巨魔版）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
+- [AndroidDecryptHub（ADH）](https://github.com/decrypthub/AndroidDecryptHub)
+- [WebDecryptHub（WDH）](https://github.com/decrypthub/WebDecryptHub)

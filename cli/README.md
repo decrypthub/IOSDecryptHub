@@ -10,12 +10,12 @@ IDH 专供桌面 Agent / AI Agent 设计和调用：把全部 iOS 运行时取�
 
 ## 正式版本（2.1.0）
 
-CLI **2.1.0** 匹配越狱完整包 **2.0.7+**（iOS 15+，首选产品合同 4 并平滑兼容 2.0.4 的合同 3；IPC 3、设备 API 1、完整设置 schema 2）。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
+CLI **2.1.0** 匹配越狱完整包 **[v2.0.8](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8)**（及同协议 `2.x.y`，iOS 15+，首选产品合同 4 并平滑兼容 2.0.4 的合同 3；IPC 3、设备 API 1、完整设置 schema 2）。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
 
 - **5 分钟实战上手**：见 [QUICKSTART.md](QUICKSTART.md)（含一键自检 `idh doctor`、Claude Code / Codex MCP 配置与 AI 逆向 Prompt 示例）
 - **内置 7 套 AI 逆向与取证 Skill**：`idh skills` 或 MCP `idh_list_skills` / `idh_get_skill`（自动 6 小时热更新）
-- **CLI 安装与更新**：PyPI（`ios-decrypt-hub` 2.1.0）与 GitHub Releases（桌面端组件包）
-- **手机端安装与更新**：签名 APT 源 `https://ios.decrypthub.com`（Sileo / Zebra）或 [IOSDecryptHub v2.0.7 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.7)
+- **CLI 安装与更新**：[PyPI（`ios-decrypt-hub` 2.1.0）](https://pypi.org/project/ios-decrypt-hub/2.1.0/) 与 [GitHub Releases](https://github.com/decrypthub/IOSDecryptHub/releases)（桌面端组件包）
+- **手机端安装与更新**：签名 APT 源 [ios.decrypthub.com](https://ios.decrypthub.com/)（Sileo / Zebra）或 [IOSDecryptHub v2.0.8 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8)
 
 设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager 通过本机接口使用同一设备服务，不依赖电脑 CLI。范围和验证边界见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
 
@@ -157,15 +157,20 @@ PYTHONPATH=src python -m pytest tests -q
 
 Windows需用相应的环境变量设置方式。本仓不再包含 Vue/Vite 面板源码或 `panel.html` 打包资源。
 
-架构与团队计划：`docs/ARCHITECTURE_DECOUPLING_2026-11-28.md`。权威领域契约：`../contracts/idh-device-v1.json`（主仓唯一真源，与手机端 `idhjd` 共用）。设备核心/CLI应用服务/MCP适配分别承担职责，不共享可写依赖。每个提交附责任、测试层级和未验证项；主机fixture不能当作实机结果。
+架构与团队计划：[docs/ARCHITECTURE_DECOUPLING_2026-11-28.md](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。权威领域契约：[../contracts/idh-device-v1.json](../contracts/idh-device-v1.json)（主仓唯一真源，与手机端 `idhjd` 共用）。设备核心/CLI应用服务/MCP适配分别承担职责，不共享可写依赖。每个提交附责任、测试层级和未验证项；主机fixture不能当作实机结果。
 
 ## 自我更新与发布
 
 CLI自更新只更新CLI本身，不绕过系统包管理器安装手机组件。手机与电脑需按匹配合同交付；开发验收使用`--no-auto-update`防止外部版本干扰。默认不自动推 main、发 PyPI/APT/Release 或修改全局安装；对外发布需用户明确授权。
 
-项目：https://github.com/decrypthub/IOSDecryptHub（`cli/` 目录，原 `decrypthub/idh-cli` 已并入主仓）
-官网：https://ios.decrypthub.com/
-
 ## 当前格式，不做旧产品兼容
 
-越狱设备连接ID为`http://HOST:8088/api/device`，通过`idh connect http://HOST:8088`添加当前设备。旧JB MCP伪ID、旧工具参数别名、旧未归属显示规则及旧台账格式不转换、不降级。PC台账仅schema2；旧数据只保留离线证据，不自动导入。详见`docs/CURRENT_FORMAT_ONLY_2026-11-28.md`。
+越狱设备连接ID为`http://HOST:8088/api/device`，通过`idh connect http://HOST:8088`添加当前设备。旧JB MCP伪ID、旧工具参数别名、旧未归属显示规则及旧台账格式不转换、不降级。PC台账仅schema2；旧数据只保留离线证据，不自动导入。详见 [docs/CURRENT_FORMAT_ONLY_2026-11-28.md](docs/CURRENT_FORMAT_ONLY_2026-11-28.md)。
+
+## DecryptHub 生态
+
+- [DecryptHub 社区官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [IOSDecryptHub 主仓](https://github.com/decrypthub/IOSDecryptHub)（`cli/` 目录，原 `idh-cli` 已并入主仓）· [官网与 APT 源](https://ios.decrypthub.com/)
+- [IOSDecryptHubTrollStore（巨魔版）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
+- [AndroidDecryptHub（ADH）](https://github.com/decrypthub/AndroidDecryptHub)
+- [WebDecryptHub（WDH）](https://github.com/decrypthub/WebDecryptHub)

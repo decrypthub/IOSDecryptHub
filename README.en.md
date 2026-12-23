@@ -35,4 +35,12 @@ Design documents:
 - [Hook and Trace](./docs/HOOK_AND_TRACE_DESIGN.md)
 - [Progress](./docs/PROGRESS.md)
 
+## DecryptHub Ecosystem
+
+- [DecryptHub Community](https://decrypthub.com/) · [GitHub Organization](https://github.com/decrypthub)
+- [IOSDecryptHub Website & Signed APT Repo](https://ios.decrypthub.com/)
+- [IOSDecryptHubTrollStore (TrollStore Edition)](https://github.com/decrypthub/IOSDecryptHubTrollStore)
+- [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)
+- [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
+
 [MIT license](./LICENSE); third-party notices: [NOTICE](./NOTICE).
