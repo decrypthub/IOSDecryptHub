@@ -71,11 +71,18 @@ static inline BOOL DHIsProtectedCoreBundle(NSString *bundle) {
             @"com.apple.coreauthui",
             @"com.apple.mobileactivationd",
             @"com.apple.uikit.printstatus",
+            @"com.apple.safariviewservice",
+            @"com.apple.websheet",
+            @"com.apple.nsurlsessiond",
+            @"com.apple.neagent",
+            @"com.apple.nehelper",
+            @"com.apple.networkserviceproxy",
         ]];
     });
     if ([core containsObject:lower]) return YES;
     if ([lower hasPrefix:@"com.apple.springboard."]) return YES;
     if ([lower hasPrefix:@"com.apple.security."]) return YES;
+    if ([lower hasPrefix:@"com.apple.webkit."]) return YES;
     return NO;
 }
 #endif

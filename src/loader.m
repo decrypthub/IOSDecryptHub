@@ -4,14 +4,39 @@
 #import <dlfcn.h>
 #import <syslog.h>
 #import <os/log.h>
+#include <TargetConditionals.h>
+#include <mach-o/dyld.h>
+#include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #import "session/idh_session_ipc.h"
 #import "dh_shared.h"
 #ifndef DH_VERSION_STR
 #error "loader must be built with the matching product version"
 #endif
+
+// Zero-syscall process gate using dyld's in-memory executable path.
+// WebKit XPC helpers (WebContent/Networking/GPU) link UIKit and run under iOS 15+
+// SBPL syscall-unix SIGKILL filters that terminate the process on fileport/socket
+// IPC. idhjd only authorizes real .app bundles (bundleForExecutable requires .app),
+// so XPC services (.xpc), App Extensions (.appex), and non-.app processes must
+// exit immediately before any os_log, GCD work, or Mach IPC.
+static BOOL dh_loader_process_allowed(void) {
+    char path[4096];
+    uint32_t size = (uint32_t)sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return NO;
+    if (strstr(path, ".xpc/") || strstr(path, ".appex/")) return NO;
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash - path < 4) return NO;
+    if (strncasecmp(slash - 4, ".app", 4) != 0) return NO;
+#endif
+    return YES;
+}
+
 static void dh_loader_attempt(unsigned attempt) {
     @autoreleasepool {
+        if (!dh_loader_process_allowed()) return;
         NSString *bundle=NSBundle.mainBundle.bundleIdentifier;
         if(!bundle.length || DHIsProtectedCoreBundle(bundle))return;
         NSDictionary *reply=IDHSessionRequestWithTimeout(@{@"action":@"loader_bootstrap",@"loaderBuild":@DH_VERSION_STR},20);
@@ -46,6 +71,7 @@ static void dh_loader_attempt(unsigned attempt) {
 
 __attribute__((constructor))
 static void dh_loader_init(void) {
+    if (!dh_loader_process_allowed()) return;
     // Observable startup only: no bundle/path/payload, no disk or policy changes.
     pid_t pid=getpid();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{

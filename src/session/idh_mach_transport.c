@@ -140,7 +140,8 @@ int IDHMachServerAccept(mach_port_t rx,unsigned ms,IDHMachPeer *app) {
        (b.hello.m.h.msgh_bits&MACH_MSGH_BITS_COMPLEX) ||
        MACH_MSGH_BITS_REMOTE(b.hello.m.h.msgh_bits)!=MACH_MSG_TYPE_PORT_SEND_ONCE ||
        b.hello.m.protocol!=IDH_MACH_PROTOCOL || kernel_peer(&b,app)<0 || app->euid!=501 ||
-       path(app->pid,app->executable,sizeof(app->executable))<=0) {errno=EACCES;goto done;}
+       path(app->pid,app->executable,sizeof(app->executable))<=0 ||
+       strstr(app->executable,".xpc/") || strstr(app->executable,".appex/")) {errno=EACCES;goto done;}
     if(socketpair(AF_UNIX,SOCK_STREAM,0,pair)<0)goto done;
     tune(pair[0],ms);tune(pair[1],ms);
     if(fileport_makeport(pair[1],&wrapper)<0)goto done;

@@ -468,6 +468,10 @@ static BOOL dh_wk_swizzle_once(Class cls, SEL sel, IMP replacement, IMP *origina
         pthread_mutex_unlock(&g_dh_wk_swizzle_lock);
         return NO;
     }
+    if (!originalOut && g_dh_wk_swizzle_count >= DH_WK_SWIZZLE_MAX) {
+        pthread_mutex_unlock(&g_dh_wk_swizzle_lock);
+        return NO;
+    }
     method_setImplementation(method, replacement);
     if (originalOut) *originalOut = original;
     if (g_dh_wk_swizzle_count < DH_WK_SWIZZLE_MAX) {
