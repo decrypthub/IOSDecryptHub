@@ -16,7 +16,7 @@ IOSDecryptHub 是一把面向 **AI Agent** 的 iOS 运行时取证利器与逆�
 
 [v2.0.7 完整包](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.7) 提供 Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）两种架构（iOS 15+，`contractVersion: 4`）。添加 [签名 APT 源](https://ios.decrypthub.com/) 并在 Sileo 或 Zebra 安装或更新 `IOSDecryptHub`，Manager、Loader、daemon、Agent 与资源随整包同步更新。
 
-在 Manager 为目标应用开启注入后启动或重启应用；电脑端安装 [ios-decrypt-hub 2.0.5](https://pypi.org/project/ios-decrypt-hub/2.0.5/)（`uv tool install ios-decrypt-hub` 或 `pip install ios-decrypt-hub`，源码在本仓 [`cli/`](cli/README.md)），通过 USB 或显式开启的 LAN 连接 `idhjd` 后启动 `idh mcp` 即可由 AI Agent 驱动全套分析能力。
+在 Manager 为目标应用开启注入后启动或重启应用；电脑端安装 [ios-decrypt-hub 2.1.0](https://pypi.org/project/ios-decrypt-hub/2.1.0/)（`uv tool install ios-decrypt-hub` 或 `pip install ios-decrypt-hub`，源码在本仓 [`cli/`](cli/README.md)），通过 USB 或显式开启的 LAN 连接 `idhjd` 后启动 `idh mcp` 即可由 AI Agent 驱动全套分析能力。
 
 源码和问题反馈：[本仓 Issues](https://github.com/decrypthub/IOSDecryptHub/issues)。巨魔设备请使用 [巨魔版下载与说明](https://github.com/decrypthub/IOSDecryptHubTrollStore)。
 

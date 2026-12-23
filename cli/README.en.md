@@ -8,9 +8,9 @@ AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway f
 
 IDH is built as a forensic and reverse-engineering powerhouse designed specifically for AI agents. Starting from PR [#11](https://github.com/decrypthub/idh-cli/pull/11), the desktop component removes the human-operated web panel and converges on MCP + CLI for desktop automation and AI clients (distinct from the runtime Agent injected into an iOS app).
 
-## Release 2.0.5
+## Release 2.1.0
 
-CLI **2.0.5** matches jailbreak packages **2.0.7+** (iOS 15+, preferring product contract 4 with graceful fallback to 2.0.4's contract 3; IPC 3, device API 1, settings schema 2). Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support remains a separate product path.
+CLI **2.1.0** matches jailbreak packages **2.0.7+** (iOS 15+, preferring product contract 4 with graceful fallback to 2.0.4's contract 3; IPC 3, device API 1, settings schema 2). Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support remains a separate product path.
 
 - **5-minute quickstart**: see [QUICKSTART.md](QUICKSTART.md) (`idh doctor`, Claude Code / Codex MCP setup, and real AI Agent prompt examples)
 - **7 built-in AI reverse-engineering & forensic skills**: inspect via `idh skills` or MCP `idh_list_skills` / `idh_get_skill` (auto-refreshed every 6h)

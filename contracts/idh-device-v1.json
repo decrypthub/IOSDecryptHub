@@ -60,7 +60,7 @@
     "minimumOSVersion": "15.0",
     "productVersion": "2.0.0"
   },
-  "cliVersion": "2.0.5",
+  "cliVersion": "2.1.0",
   "compatibility": "none; jailbreak /api/mcp and in-process MCP/page are removed, not retained as fallback; independent TrollStore remains outside this task",
   "authority": "native contracts/idh-device-v1.json; copied byte-identically to CLI, never cross-repo runtime imports",
   "additionalDeviceOperations": [
