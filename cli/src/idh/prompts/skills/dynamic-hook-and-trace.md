@@ -26,5 +26,8 @@
      - ObjC 对象返回：额外包含 `"object": {"class": "NSData", "byteLength": 32, "hex": "...", "truncated": false}`
    - **`capture_memory` / `capture_multi`**：事件 `detail` 与 `eventContext` 会直接回显 `captureLogicalLength` / `captureCapturedLength` / `captureTruncated`；`get_event` 的 `payload.memory[]` 包含 `hex`、`asciiPreview` 与有效 UTF-8 时的 `utf8Preview`。入口 `capture_multi` 支持 `x0`–`x28`（禁止 `x29`/`x30`）；已装槽位可用 `update_slot` + `capture_memory.max_bytes`（上限 65536）原地热调。
    - **共享缓存与 ASLR 防护**：对 `libsystem` 等 dyld 共享缓存函数用裸 `addr` 挂 `hook_inline` 需传 `allow_external_image: true`（或直接用 `symbol`）；跨重启优先传 `image` + `vmaddr`/`rva`（或配 `expected_symbol`/`image_uuid` 防 ASLR 错挂）。
-2. `trace_live_read` 拉取原线程 Trace 记录时，同时检查预算截断标志与错误字段，不能把截断样本写成“完整执行路径”。
-3. 分析完成后，主动提示用户是否执行 `unhook` / `trace_live_cancel` 清理临时钩子（注意 `hook_inline` 软停仅停止记录、不还原 16 字节入口补丁，彻底清除需 `relaunch_app`）。
+2. **多跳指针与批处理探索（减少往返、避免退回外部脚本）**：
+   - 需要顺着对象/结构体多跳解引用读取字段时，直接调用 `idh_read_memory_chain`（支持绝对地址或 ASLR 安全 `main+0x...` / `image+0x...`、最多 8 跳偏移、自动剥离 ARM64e PAC 位，并返回每跳指针与最终 `hex`/`asciiPreview`/`u32`/`u64`/`cString`）。
+   - 需要一次完成多个只读查符号/读内存或批量装 Hook 时，使用 `idh_batch_operations`（单往返顺序执行 1..16 步，保持全部 `allow_mutation` 门禁与进程代绑定）。
+3. `trace_live_read` 拉取原线程 Trace 记录时，同时检查预算截断标志与错误字段，不能把截断样本写成“完整执行路径”。
+4. 分析完成后，主动提示用户是否执行 `unhook` / `trace_live_cancel` 清理临时钩子（注意 `hook_inline` 软停仅停止记录、不还原 16 字节入口补丁，彻底清除需 `relaunch_app`）。

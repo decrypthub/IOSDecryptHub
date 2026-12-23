@@ -86,15 +86,19 @@ idh mcp --target <CONNECTION_ID>
 idh mcp --endpoint http://<HOST>:8088 --no-saved
 ```
 
-MCP仅由CLI对外提供。标准客户端读取到固定五个工作流工具；动态设备能力通过发现接口获取，因此App从离线到上线不依赖客户端刷新缓存的工具清单。
+MCP仅由CLI对外提供。标准客户端读取到固定十个稳定工具（基础设备/工作流 + 高阶探索组合 + 内置 Skill）；动态设备能力通过发现接口获取，因此App从离线到上线不依赖客户端刷新缓存的工具清单。
 
 | MCP工具 | 用途 |
 |---|---|
+| `idh_quick_triage` | 一键只读侦察：一次返回在线进程、聚焦目标统计、当前动态 Hook、App 镜像（ASLR 基址/UUID）与推荐下一步 |
+| `idh_read_memory_chain` | 指针链多跳读取（支持绝对地址或 ASLR `main+0x...`/`image+0x...` + 最多 8 跳偏移 + ARM64e PAC 剥离），自动解码 hex/ASCII/u32/u64/cString |
+| `idh_batch_operations` | 单次往返顺序执行 1..16 个 IDH 领域操作，共享进程代并严格保留每步 `allow_mutation=true` 写门禁 |
 | `idh_list_processes` | 真实在线进程身份；空列表不等同设备离线 |
 | `idh_list_capabilities` | 当前设备/进程能力目录（仅 CLI/MCP 侧提供；直调设备 `/api/device` 请用 `capabilities.list`）；支持 `names` 精确查、`match`、`offset`/`limit` 分页与 `detail=full` |
-| `idh_call_operation` | 按精确operation和arguments调用；写操作需`allow_mutation=true`（自动同步内层 `process_generation`） |
-| `idh_process_snapshot` | 进程/诊断/完整设置快照，绑定进程代，不声称运行时原子快照 |
+| `idh_call_operation` | 按精确operation和arguments调用（单进程省略代际时自动绑定并返回 `_resolvedProcess`，报错内联 `expectedSchema`/`similarOperations`）；写操作需`allow_mutation=true` |
+| `idh_process_snapshot` | 进程/诊断/完整设置快照（单进程可省略 `bundleId`/`processGeneration`），绑定进程代，不声称运行时原子快照 |
 | `idh_export_events` | 共用固定边界归档流程，原子发布本地文件并返回路径/SHA/范围 |
+| `idh_list_skills` / `idh_get_skill` | 读取内置/热更新的 7 套 iOS 逆向取证 Playbook（纯本机只读） |
 
 ### 口径与分类对照
 

@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import struct
 from typing import Any
 
 from .device_api import DeviceClient, DeviceError, validate_catalogue
@@ -587,4 +588,350 @@ class ApplicationService:
             "textStart": chosen.get("text_start"),
             "textEnd": chosen.get("text_end"),
             "encrypted": chosen.get("encrypted"),
+        }
+
+    def _read_memory_bytes(self, target: ProcessTarget, address: int, size: int) -> tuple[bytes, dict[str, Any]]:
+        req: dict[str, Any] = {
+            **target.arguments(),
+            "address": hex(address),
+            "size": size,
+            "encoding": "base64",
+            "include_hexdump": False,
+        }
+        try:
+            reply = self.invoke("read_memory", req)
+        except DeviceError as error:
+            if error.code != "invalid_arguments":
+                raise
+            reply = self.invoke("read_memory", {
+                **target.arguments(),
+                "address": hex(address),
+                "size": size,
+            })
+        if "base64" in reply and isinstance(reply["base64"], str):
+            raw = base64.b64decode(reply["base64"])
+        elif "hex" in reply and isinstance(reply["hex"], str):
+            raw = bytes.fromhex(reply["hex"])
+        else:
+            raise DeviceError("invalid_memory_response", "read_memory returned neither base64 nor hex")
+        return raw, reply
+
+    @staticmethod
+    def _parse_int_offset(value: Any, *, field: str) -> int:
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and value.strip():
+            try:
+                return int(value.strip(), 0)
+            except ValueError as exc:
+                raise DeviceError("invalid_arguments", f"{field} must be an integer or hex string: {value}") from exc
+        raise DeviceError("invalid_arguments", f"{field} must be an integer or hex string")
+
+    def _resolve_chain_start(self, target: ProcessTarget, address: str | int) -> tuple[int, dict[str, Any] | None]:
+        if type(address) is int:
+            if address <= 0:
+                raise DeviceError("invalid_arguments", "address must be positive")
+            return address, None
+        if not isinstance(address, str) or not address.strip():
+            raise DeviceError("invalid_arguments", "address must be a non-empty hex string, integer, or image+offset")
+        text = address.strip()
+        try:
+            parsed = int(text, 0)
+            if parsed <= 0:
+                raise DeviceError("invalid_arguments", "address must be positive")
+            return parsed, None
+        except ValueError:
+            pass
+        match = re.fullmatch(r"([^+\s]+)\s*\+\s*([+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+))", text)
+        if not match:
+            raise DeviceError("invalid_arguments", f"Invalid address or image+offset: {address}")
+        image_name, raw_off = match.group(1), match.group(2)
+        rel_offset = int(raw_off, 0)
+        req: dict[str, Any] = {**target.arguments(), "scope": "all", "limit": 200}
+        if image_name.lower() != "main":
+            req["query"] = image_name
+        listing = self.invoke("list_loaded_images", req)
+        images = listing.get("images")
+        if not isinstance(images, list) or not images:
+            raise DeviceError("image_not_found", f"No loaded image matched '{image_name}'")
+        chosen = None
+        if image_name.lower() == "main":
+            chosen = next((item for item in images if isinstance(item, dict) and item.get("main") is True), None)
+        else:
+            needle = image_name.lower()
+            chosen = next((item for item in images if isinstance(item, dict) and str(item.get("name", "")).lower() == needle), None)
+            if chosen is None and len(images) == 1:
+                chosen = images[0]
+            elif chosen is None:
+                matches = [item for item in images if isinstance(item, dict) and needle in str(item.get("path", "")).lower()]
+                if len(matches) == 1:
+                    chosen = matches[0]
+                elif len(matches) > 1:
+                    names = ", ".join(str(m.get("name", "?")) for m in matches[:8])
+                    raise DeviceError("ambiguous_image", f"Multiple images matched '{image_name}': {names}")
+        if not isinstance(chosen, dict):
+            raise DeviceError("image_not_found", f"Image '{image_name}' not found")
+        base_str = chosen.get("load_address") or chosen.get("text_start")
+        if not isinstance(base_str, str) or not base_str:
+            raise DeviceError("invalid_image_bounds", f"Image '{image_name}' has no load_address")
+        base_addr = int(base_str, 0)
+        resolved = base_addr + rel_offset
+        if resolved <= 0:
+            raise DeviceError("invalid_arguments", f"Resolved address out of range: {hex(resolved)}")
+        return resolved, {
+            "image": chosen.get("name"),
+            "loadAddress": hex(base_addr),
+            "slide": chosen.get("slide"),
+            "offset": hex(rel_offset),
+            "resolvedAddress": hex(resolved),
+        }
+
+    def quick_triage(self, *, bundle_id: str | None = None, generation: str | None = None) -> dict[str, Any]:
+        """Single read-only call summarizing device processes, active hooks, stats, and app images."""
+        targets = self.targets()
+        processes = [{**p.arguments(), "pid": p.pid} for p in targets]
+        focused: ProcessTarget | None = None
+        warnings: list[dict[str, Any]] = []
+        if bundle_id is not None or generation is not None:
+            focused = self.select_process(bundle_id, generation)
+        elif len(targets) == 1:
+            focused = targets[0]
+
+        stats: dict[str, Any] | None = None
+        hooks: Any = None
+        app_images: list[dict[str, Any]] | None = None
+        capability_count: int | None = None
+
+        if focused is not None:
+            base_args = focused.arguments()
+            try:
+                cat = self.catalogue(focused)
+                available_ops = {op["name"] for op in cat["operations"]}
+                capability_count = len(available_ops)
+            except DeviceError as error:
+                available_ops = set()
+                warnings.append({"step": "capabilities.list", "code": error.code, "message": error.message})
+
+            if not available_ops or "get_stats" in available_ops:
+                try:
+                    stats = self.invoke("get_stats", base_args)
+                except DeviceError as error:
+                    warnings.append({"step": "get_stats", "code": error.code, "message": error.message})
+
+            if not available_ops or "list_hooks" in available_ops:
+                try:
+                    hooks = self.invoke("list_hooks", base_args)
+                except DeviceError as error:
+                    warnings.append({"step": "list_hooks", "code": error.code, "message": error.message})
+
+            if not available_ops or "list_loaded_images" in available_ops:
+                try:
+                    img_res = self.invoke("list_loaded_images", {**base_args, "scope": "app", "limit": 20})
+                    raw_images = img_res.get("images")
+                    if isinstance(raw_images, list):
+                        app_images = [
+                            {k: item.get(k) for k in ("name", "main", "load_address", "slide", "text_size", "uuid", "encrypted") if k in item}
+                            for item in raw_images[:20] if isinstance(item, dict)
+                        ]
+                except DeviceError as error:
+                    warnings.append({"step": "list_loaded_images", "code": error.code, "message": error.message})
+        else:
+            try:
+                capability_count = len(self.catalogue()["operations"])
+            except DeviceError as error:
+                warnings.append({"step": "capabilities.list", "code": error.code, "message": error.message})
+
+        recommended_next: list[str] = []
+        if not processes:
+            recommended_next.append("No injected App is online. Enable the target App in IOSDecryptHub Manager and launch it, or inspect archived history via idh_export_events / idh_call_operation(operation='read_app_events').")
+        elif focused is None:
+            recommended_next.append("Multiple Apps are online; pass bundleId (and optionally processGeneration) to focus on one target.")
+        else:
+            recommended_next.append(f"Target {focused.bundle_id} (pid={focused.pid}) is online. Use idh_call_operation directly (single-process generation is auto-bound when omitted) or idh_read_memory_chain / idh_batch_operations for multi-step inspection.")
+            recommended_next.append("Call idh_list_skills / idh_get_skill before complex protocol, signature, or static-crypto analysis.")
+
+        return {
+            "ok": True,
+            "source": {"address": self.client.endpoint.base_url},
+            "processCount": len(processes),
+            "processes": processes,
+            "focusedProcess": ({**focused.arguments(), "pid": focused.pid} if focused is not None else None),
+            "capabilityCount": capability_count,
+            "stats": stats,
+            "hooks": hooks,
+            "appImages": app_images,
+            "warnings": warnings,
+            "recommendedNext": recommended_next,
+            "readAt": _utc(),
+        }
+
+    def read_memory_chain(self, address: str | int, *, offsets: list[int | str] | None = None,
+                          size: int = 64, strip_pac: bool = True,
+                          bundle_id: str | None = None, generation: str | None = None) -> dict[str, Any]:
+        """Follow a pointer dereference chain (ARM64 64-bit) and decode the final memory window."""
+        if type(size) is not int or not 1 <= size <= 4096:
+            raise DeviceError("invalid_arguments", "size must be an integer between 1 and 4096")
+        raw_offsets = list(offsets or [])
+        if len(raw_offsets) > 8:
+            raise DeviceError("invalid_arguments", "offsets supports at most 8 pointer hops")
+        parsed_offsets = [self._parse_int_offset(off, field=f"offsets[{i}]") for i, off in enumerate(raw_offsets)]
+        target = self.select_process(bundle_id, generation)
+        current, image_resolution = self._resolve_chain_start(target, address)
+        hops: list[dict[str, Any]] = []
+        for idx, off in enumerate(parsed_offsets):
+            hop_addr = current + off
+            if hop_addr <= 0:
+                return {
+                    "ok": False,
+                    "code": "invalid_pointer",
+                    "error": f"Hop {idx} computed non-positive address {hex(hop_addr)}",
+                    "stoppedAtHop": idx,
+                    "resolvedProcess": {**target.arguments(), "pid": target.pid},
+                    **({"imageResolution": image_resolution} if image_resolution else {}),
+                    "hops": hops,
+                }
+            try:
+                ptr_bytes, _ = self._read_memory_bytes(target, hop_addr, 8)
+            except DeviceError as error:
+                return {
+                    "ok": False,
+                    "code": error.code,
+                    "error": f"Hop {idx} read failed at {hex(hop_addr)}: {error.message}",
+                    "stoppedAtHop": idx,
+                    "resolvedProcess": {**target.arguments(), "pid": target.pid},
+                    **({"imageResolution": image_resolution} if image_resolution else {}),
+                    "hops": hops,
+                }
+            if len(ptr_bytes) < 8:
+                return {
+                    "ok": False,
+                    "code": "short_pointer_read",
+                    "error": f"Hop {idx} at {hex(hop_addr)} returned only {len(ptr_bytes)} bytes",
+                    "stoppedAtHop": idx,
+                    "resolvedProcess": {**target.arguments(), "pid": target.pid},
+                    **({"imageResolution": image_resolution} if image_resolution else {}),
+                    "hops": hops,
+                }
+            raw_ptr = struct.unpack("<Q", ptr_bytes[:8])[0]
+            pac_stripped = False
+            resolved_ptr = raw_ptr
+            if strip_pac and raw_ptr != 0 and (raw_ptr >> 48) != 0 and (raw_ptr >> 48) != 0xFFFF:
+                candidate = raw_ptr & 0x0000FFFFFFFFFFFF
+                if candidate != 0:
+                    resolved_ptr = candidate
+                    pac_stripped = True
+            hops.append({
+                "hop": idx,
+                "offset": hex(off),
+                "readAddress": hex(hop_addr),
+                "rawPtr": hex(raw_ptr),
+                "resolvedPtr": hex(resolved_ptr),
+                "pacStripped": pac_stripped,
+            })
+            if resolved_ptr == 0:
+                return {
+                    "ok": False,
+                    "code": "null_pointer",
+                    "error": f"Hop {idx} at {hex(hop_addr)} dereferenced NULL pointer",
+                    "stoppedAtHop": idx,
+                    "resolvedProcess": {**target.arguments(), "pid": target.pid},
+                    **({"imageResolution": image_resolution} if image_resolution else {}),
+                    "hops": hops,
+                }
+            current = resolved_ptr
+
+        final_bytes, raw_reply = self._read_memory_bytes(target, current, size)
+        preview = "".join(chr(b) if 32 <= b < 127 else "." for b in final_bytes)
+        nul = final_bytes.find(0)
+        head = final_bytes[:nul if nul != -1 else len(final_bytes)][:128]
+        cstring = head.decode("ascii") if head and all(32 <= b < 127 for b in head) else None
+        decoded: dict[str, Any] = {}
+        if len(final_bytes) >= 4:
+            decoded["u32"] = struct.unpack("<I", final_bytes[:4])[0]
+        if len(final_bytes) >= 8:
+            val64 = struct.unpack("<Q", final_bytes[:8])[0]
+            decoded["u64"] = val64
+            decoded["u64Hex"] = hex(val64)
+        if cstring is not None:
+            decoded["cString"] = cstring
+        return {
+            "ok": True,
+            "resolvedProcess": {**target.arguments(), "pid": target.pid},
+            **({"imageResolution": image_resolution} if image_resolution else {}),
+            "hops": hops,
+            "finalAddress": hex(current),
+            "requestedSize": size,
+            "bytesRead": len(final_bytes),
+            "truncated": bool(raw_reply.get("truncated")) or len(final_bytes) < size,
+            "hex": final_bytes.hex(),
+            "asciiPreview": preview,
+            "decoded": decoded,
+        }
+
+    def batch_operations(self, steps: list[dict[str, Any]], *, bundle_id: str | None = None,
+                         generation: str | None = None, allow_mutation: bool = False,
+                         stop_on_error: bool = True, resolve_unique_process: bool = False) -> dict[str, Any]:
+        """Execute up to 16 sequential IDH operations in one round-trip while preserving all safety gates."""
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 16:
+            raise DeviceError("invalid_arguments", "steps must be a list of 1 to 16 operations")
+        shared_target: ProcessTarget | None = None
+        if bundle_id is not None or generation is not None:
+            shared_target = self.select_process(bundle_id, generation)
+        elif resolve_unique_process:
+            targets = self.targets()
+            if len(targets) == 1:
+                shared_target = targets[0]
+
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        stopped_early = False
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict) or not isinstance(step.get("operation"), str) or not step["operation"].strip():
+                raise DeviceError("invalid_arguments", f"steps[{idx}].operation must be a non-empty string")
+            op_name = step["operation"].strip()
+            if op_name in {"idh_batch_operations", "batch_operations"}:
+                raise DeviceError("invalid_arguments", "Recursive batch_operations is not allowed")
+            raw_args = step.get("arguments", {})
+            if not isinstance(raw_args, dict):
+                raise DeviceError("invalid_arguments", f"steps[{idx}].arguments must be an object")
+            step_args = dict(raw_args)
+            if shared_target is not None:
+                step_args.setdefault("bundleId", shared_target.bundle_id)
+                if step_args.get("bundleId") == shared_target.bundle_id:
+                    step_args.setdefault("processGeneration", shared_target.generation)
+            step_mutation = (step.get("allow_mutation") is True) or (allow_mutation is True)
+            try:
+                out = self.invoke(
+                    op_name,
+                    step_args,
+                    allow_mutation=step_mutation,
+                    resolve_unique_process=resolve_unique_process,
+                )
+                succeeded += 1
+                results.append({"index": idx, "operation": op_name, "ok": True, "result": out})
+            except DeviceError as error:
+                failed += 1
+                results.append({
+                    "index": idx,
+                    "operation": op_name,
+                    "ok": False,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        **({"details": error.details} if error.details is not None else {}),
+                    },
+                })
+                if stop_on_error:
+                    stopped_early = idx < len(steps) - 1
+                    break
+        return {
+            "ok": failed == 0,
+            "total": len(steps),
+            "executed": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "stoppedEarly": stopped_early,
+            **({"resolvedProcess": {**shared_target.arguments(), "pid": shared_target.pid}} if shared_target is not None else {}),
+            "results": results,
         }

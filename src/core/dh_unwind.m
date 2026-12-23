@@ -194,9 +194,15 @@ static int arm64_step_frame_safe(const unw_proc_info_t *info, uint64_t sp, uint6
         if (fp < 0x1000ULL || (fp & 7ULL) != 0) return 0;
         if (low < high && (fp < low || fp + 16 > high)) return 0;
         if (!safe_read(NULL, fp, probe, 16)) return 0;
-        if (fp >= 8 && (low >= high || fp - 8 >= low)) {
-            if (!safe_read(NULL, fp - 8, probe, 8)) return 0;
-        }
+        // Compact encoding bits 0..4 (x19..x28 pairs) and bits 8..11 (d8..d15 pairs): 16 bytes per set bit below FP.
+        uint32_t regMask = fmt & 0x00000F1Fu;
+        uint64_t savedBytes = (uint64_t)__builtin_popcount(regMask) * 16ULL;
+        if (savedBytes < 8ULL) savedBytes = 8ULL;
+        if (fp < savedBytes) return 0;
+        uint64_t savedLow = fp - savedBytes;
+        if (low < high && savedLow < low) return 0;
+        if (!safe_read(NULL, savedLow, probe, 8)) return 0;
+        if (savedBytes > 8ULL && !safe_read(NULL, fp - 8ULL, probe, 8)) return 0;
         return 1;
     }
     if (mode == 0x03000000u) { // UNWIND_ARM64_MODE_DWARF (explicit CFI; may use x19/SP CFA instead of FP)

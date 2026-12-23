@@ -20,6 +20,10 @@ _MCP_PRETTY_THRESHOLD = 4096
 def _validate_arguments_error(value: Any, schema: dict[str, Any], path: str = "$") -> str | None:
     """Validate the deliberately small schemas of our stable CLI tools with actionable errors."""
     kind = schema.get("type")
+    if isinstance(kind, list):
+        if any(_validate_arguments_error(value, {**schema, "type": sub_kind}, path) is None for sub_kind in kind):
+            return None
+        return f"{path}: expected one of types {', '.join(kind)}"
     if kind == "object":
         if not isinstance(value, dict):
             return f"{path}: expected object"
@@ -134,7 +138,7 @@ class DeviceMCPServer:
                 result = {"protocolVersion": protocol_version(requested),
                           "serverInfo": {"name": "idh", "version": __version__},
                           "capabilities": {"tools": {"listChanged": False}},
-                          "instructions": "Use idh_list_capabilities for the current device/process capability catalogue and idh_list_processes for actual bundleId/processGeneration. Before non-trivial reverse-engineering or forensic tasks, call idh_list_skills and read the matching playbook via idh_get_skill. Discovery and skill tools remain available when no Agent is online; call discovery again after an App starts. Execute device operations through idh_call_operation. State-changing operations require explicit allow_mutation=true; this confirmation is local to the CLI. No MCP is sent to the phone."}
+                          "instructions": "START WITH idh_quick_triage for a single read-only overview of online processes, stats, active hooks, and app images. For multi-hop pointer dereferencing (image+offset or absolute addr + offsets[]), use idh_read_memory_chain. For multi-step queries/hooks in one round-trip, use idh_batch_operations. Use idh_call_operation for any of the 90+ device/process operations (single online process bundleId/processGeneration is auto-resolved when omitted; explicit stale generation still fails closed; invalid_arguments/unknown_operation errors inline the expected schema or similar operation names). Use idh_list_capabilities to browse the full catalogue. Before non-trivial reverse-engineering or forensic tasks, call idh_list_skills and read the matching playbook via idh_get_skill. State-changing operations require explicit allow_mutation=true; this confirmation is local to the CLI. No MCP is sent to the phone."}
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
@@ -224,12 +228,59 @@ class DeviceMCPServer:
                                 or not isinstance(args.get("operation"), str)
                                 or not isinstance(args.get("arguments", {}), dict)):
                             raise DeviceError("invalid_arguments", status=400)
-                        result = mcp_result(self.application.invoke(args["operation"], args.get("arguments", {}),
-                                            allow_mutation=args.get("allow_mutation", False)))
+                        op_name = args["operation"]
+                        op_args = dict(args.get("arguments", {}))
+                        omitted_generation = not op_args.get("processGeneration")
+                        try:
+                            payload = self.application.invoke(
+                                op_name,
+                                op_args,
+                                allow_mutation=args.get("allow_mutation", False),
+                                resolve_unique_process=True,
+                            )
+                        except DeviceError as error:
+                            raise self._enrich_call_error(error, op_name) from error
+                        if omitted_generation and isinstance(payload, dict) and "_resolvedProcess" not in payload:
+                            try:
+                                targets = self.application.targets()
+                                matched = [t for t in targets if not op_args.get("bundleId") or t.bundle_id == op_args.get("bundleId")]
+                                if len(matched) == 1:
+                                    payload = {**payload, "_resolvedProcess": {**matched[0].arguments(), "pid": matched[0].pid}}
+                            except DeviceError:
+                                pass
+                        result = mcp_result(payload)
+                    elif name == "idh_quick_triage":
+                        result = mcp_result(self.application.quick_triage(
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                        ))
+                    elif name == "idh_read_memory_chain":
+                        payload = self.application.read_memory_chain(
+                            args["address"],
+                            offsets=args.get("offsets"),
+                            size=args.get("size", 64),
+                            strip_pac=args.get("stripPac", True),
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                        )
+                        result = mcp_result(payload, error=(payload.get("ok") is False))
+                    elif name == "idh_batch_operations":
+                        payload = self.application.batch_operations(
+                            args["steps"],
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                            allow_mutation=args.get("allow_mutation", False),
+                            stop_on_error=args.get("stop_on_error", True),
+                            resolve_unique_process=True,
+                        )
+                        result = mcp_result(payload, error=(payload.get("ok") is False))
                     elif name in {"idh_process_snapshot", "idh_export_events"}:
                         forwarded = dict(args)
                         allow_mutation = forwarded.pop("allow_mutation", False)
-                        result = mcp_result(self.application.execute(name, forwarded, allow_mutation=allow_mutation))
+                        result = mcp_result(self.application.execute(
+                            name, forwarded, allow_mutation=allow_mutation,
+                            resolve_unique_process=(name == "idh_process_snapshot"),
+                        ))
                     elif name == "idh_list_skills":
                         if args:
                             raise DeviceError("invalid_arguments", status=400)
@@ -280,12 +331,83 @@ class DeviceMCPServer:
              "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True}},
         ]
 
+    def _enrich_call_error(self, error: DeviceError, operation: str) -> DeviceError:
+        """Attach expected schema or similar operation hints so Agents self-correct in one turn."""
+        if error.code not in {"invalid_arguments", "unknown_operation", "mutation_confirmation_required", "process_generation_required"}:
+            return error
+        try:
+            catalogue = self.application.discover()
+            operations = catalogue.get("operations", [])
+        except Exception:
+            return error
+        details: dict[str, Any] = dict(error.details) if isinstance(error.details, dict) else {}
+        if error.code == "unknown_operation":
+            needle = operation.casefold()
+            tokens = [tok for tok in needle.replace("-", "_").split("_") if tok]
+            scored: list[tuple[int, dict[str, Any]]] = []
+            for item in operations:
+                name = str(item.get("name", ""))
+                lower = name.casefold()
+                score = 0
+                if needle in lower or lower in needle:
+                    score += 10
+                score += sum(2 for tok in tokens if tok in lower)
+                if score > 0:
+                    scored.append((score, item))
+            scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
+            if scored:
+                details["similarOperations"] = [
+                    {"name": item["name"], "description": item.get("description", ""), "readOnly": item.get("readOnly", True)}
+                    for _, item in scored[:8]
+                ]
+        else:
+            match = next((item for item in operations if item.get("name") == operation), None)
+            if match is not None:
+                tool_def = operation_tool(match, confirmation=False)
+                details["expectedSchema"] = tool_def["inputSchema"]
+                details["readOnly"] = bool(match.get("readOnly", True))
+                if not match.get("readOnly", True):
+                    details["hint"] = "Set allow_mutation=true on idh_call_operation for state-changing operations."
+        return DeviceError(error.code, error.message, details or None, status=error.status)
+
     @staticmethod
     def _workflow_tools() -> list[dict[str, Any]]:
         return [
-            {"name": "idh_process_snapshot", "description": "Read a generation-fenced process, diagnostics or complete settings snapshot through the shared application workflow. Not an atomic runtime snapshot. Note: section='process' returns get_stats where byCategory counts retained in-memory DHLogStore events (both built-in and dynamic hooks — dynamic hooks land in 'other'), which is distinct from list_hooks per-slot hit counts.",
+            {"name": "idh_quick_triage", "description": "START HERE: one read-only call summarizing online processes, focused target stats, active dynamic hooks, app Mach-O images (ASLR base/slide/UUID), and recommended next steps. Never mutates device state.",
+             "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+                 "bundleId": {"type": "string", "description": "Optional bundle ID to focus when multiple apps are online"},
+                 "processGeneration": {"type": "string", "description": "Optional exact process generation"}}},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_read_memory_chain", "description": "Follow an ARM64 64-bit pointer dereference chain (up to 8 hops) starting from an absolute hex address OR ASLR-safe 'image+offset' (e.g. 'main+0x12340'), optionally stripping PAC bits, and return every hop plus decoded hex/ASCII/u32/u64/cString at the final target. Replaces multi-turn read_memory loops and Frida pointer-walk scripts.",
              "inputSchema": {"type": "object", "additionalProperties": False,
-                "required": ["bundleId", "processGeneration", "section"], "properties": {
+                 "required": ["address"], "properties": {
+                     "address": {"type": ["string", "integer"], "description": "Start address (hex/int) or ASLR-safe 'image+offset' (e.g. 'main+0x1a20')"},
+                     "offsets": {"type": "array", "maxItems": 8,
+                                 "items": {"type": ["integer", "string"]},
+                                 "description": "Pointer hop offsets in order (e.g. [16, '0x20', 8]); omit or [] for a single direct decoded read"},
+                     "size": {"type": "integer", "minimum": 1, "maximum": 4096, "description": "Bytes to read at final address (default 64, max 4096)"},
+                     "stripPac": {"type": "boolean", "description": "Strip ARM64e PAC/TBI upper tag bits on pointer hops (default true)"},
+                     "bundleId": {"type": "string", "description": "Optional when only one process is online"},
+                     "processGeneration": {"type": "string", "description": "Optional when only one process is online; explicit stale values still fail closed"}}},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_batch_operations", "description": "Execute 1..16 sequential IDH operations in one round-trip, sharing one resolved process generation across steps. Preserves all safety gates: any mutating step requires allow_mutation=true (step-level or top-level).",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                 "required": ["steps"], "properties": {
+                     "steps": {"type": "array", "minItems": 1, "maxItems": 16, "items": {
+                         "type": "object", "additionalProperties": False, "required": ["operation"],
+                         "properties": {
+                             "operation": {"type": "string"},
+                             "arguments": {"type": "object"},
+                             "allow_mutation": _CONFIRMATION,
+                         }}},
+                     "bundleId": {"type": "string", "description": "Optional shared bundleId (auto-resolved when only one process is online)"},
+                     "processGeneration": {"type": "string", "description": "Optional shared processGeneration"},
+                     "stop_on_error": {"type": "boolean", "description": "Stop executing remaining steps on first failure (default true)"},
+                     "allow_mutation": _CONFIRMATION}},
+             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True}},
+            {"name": "idh_process_snapshot", "description": "Read a generation-fenced process, diagnostics or complete settings snapshot through the shared application workflow. bundleId/processGeneration may be omitted when exactly one process is online. Not an atomic runtime snapshot. Note: section='process' returns get_stats where byCategory counts retained in-memory DHLogStore events (both built-in and dynamic hooks — dynamic hooks land in 'other'), which is distinct from list_hooks per-slot hit counts.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["section"], "properties": {
                     "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
                     "section": {"type": "string", "enum": ["process", "diagnostics", "settings"]},
                     "board": {"type": "string", "enum": ["all", "general", "crypto", "file", "sys", "dump"]}}},

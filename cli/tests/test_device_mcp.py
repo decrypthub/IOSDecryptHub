@@ -25,6 +25,9 @@ def test_stable_tools_discover_real_directory_with_explicit_context():
         "idh_list_processes",
         "idh_list_capabilities",
         "idh_call_operation",
+        "idh_quick_triage",
+        "idh_read_memory_chain",
+        "idh_batch_operations",
         "idh_process_snapshot",
         "idh_export_events",
         "idh_list_skills",
@@ -150,3 +153,136 @@ def test_device_mcp_exposes_cli_local_skills_without_touching_phone(tmp_path):
     assert missing["isError"] is True
     assert missing["structuredContent"]["error"]["code"] == "skill_not_found"
     assert native.calls == []
+
+
+def test_call_operation_auto_resolves_unique_process_but_preserves_stale_and_multi_fences():
+    app, native = service()
+    server = DeviceMCPServer(app)
+    res = call(server, "tools/call", {"name": "idh_call_operation", "arguments": {"operation": "get_stats", "arguments": {}}})["result"]
+    assert res["isError"] is False
+    assert res["structuredContent"]["literal"] == "原始\nresult"
+    assert res["structuredContent"]["_resolvedProcess"] == {"bundleId": BUNDLE, "processGeneration": GENERATION, "pid": 42}
+    assert native.calls[-1] == ("get_stats", {"bundleId": BUNDLE, "processGeneration": GENERATION})
+
+    stale = call(server, "tools/call", {"name": "idh_call_operation", "arguments": {
+        "operation": "get_stats", "arguments": {"bundleId": BUNDLE, "processGeneration": "old-gen"}}})["result"]
+    assert stale["isError"] is True
+    assert stale["structuredContent"]["error"]["code"] == "stale_generation"
+
+    native.apps.append({"bundleId": "com.example.other", "processGeneration": "gen-2", "pid": 99})
+    ambiguous = call(server, "tools/call", {"name": "idh_call_operation", "arguments": {"operation": "get_stats", "arguments": {}}})["result"]
+    assert ambiguous["isError"] is True
+    assert ambiguous["structuredContent"]["error"]["code"] == "multiple_processes"
+
+
+def test_call_operation_errors_inline_expected_schema_and_similar_operations():
+    app, native = service()
+    server = DeviceMCPServer(app)
+    blocked = call(server, "tools/call", {"name": "idh_call_operation", "arguments": {
+        "operation": "hook_native", "arguments": {}, "allow_mutation": False}})["result"]
+    assert blocked["isError"] is True
+    err = blocked["structuredContent"]["error"]
+    assert err["code"] == "mutation_confirmation_required"
+    assert "expectedSchema" in err["details"]
+    assert err["details"]["readOnly"] is False
+
+    unknown = call(server, "tools/call", {"name": "idh_call_operation", "arguments": {
+        "operation": "hook_nat", "arguments": {}}})["result"]
+    assert unknown["isError"] is True
+    similar = unknown["structuredContent"]["error"]["details"]["similarOperations"]
+    assert any(item["name"] == "hook_native" for item in similar)
+
+
+def test_quick_triage_and_batch_operations():
+    app, native = service()
+    server = DeviceMCPServer(app)
+    triage = call(server, "tools/call", {"name": "idh_quick_triage", "arguments": {}})["result"]
+    assert triage["isError"] is False
+    data = triage["structuredContent"]
+    assert data["processCount"] == 1
+    assert data["focusedProcess"]["bundleId"] == BUNDLE
+    assert data["stats"]["literal"] == "原始\nresult"
+
+    batch = call(server, "tools/call", {"name": "idh_batch_operations", "arguments": {
+        "steps": [
+            {"operation": "get_stats", "arguments": {}},
+            {"operation": "hook_native", "arguments": {}},
+            {"operation": "get_app_settings", "arguments": {}},
+        ],
+        "stop_on_error": True,
+    }})["result"]
+    assert batch["isError"] is True
+    bdata = batch["structuredContent"]
+    assert bdata["succeeded"] == 1 and bdata["failed"] == 1 and bdata["stoppedEarly"] is True
+    assert bdata["results"][1]["error"]["code"] == "mutation_confirmation_required"
+
+    batch_ok = call(server, "tools/call", {"name": "idh_batch_operations", "arguments": {
+        "steps": [
+            {"operation": "get_stats", "arguments": {}},
+            {"operation": "hook_native", "arguments": {}, "allow_mutation": True},
+        ],
+    }})["result"]
+    assert batch_ok["isError"] is False
+    assert batch_ok["structuredContent"]["succeeded"] == 2
+
+
+def test_read_memory_chain_resolves_image_offset_strips_pac_and_stops_cleanly_on_null():
+    import base64
+    import struct
+    from test_device_application import Device, operation
+
+    class MemDevice(Device):
+        def __init__(self):
+            super().__init__()
+            self.process_ops += [
+                operation("list_loaded_images", process=True),
+                operation("read_memory", process=True),
+            ]
+            self.mem = {
+                0x100001010: struct.pack("<Q", 0x80AA000102000000),  # PAC-tagged ptr -> 0x102000000
+                0x102000020: struct.pack("<Q", 0x103000000),
+                0x103000000: b"HELLO_IDH\x00\x01\x02\x03\x04\x05\x06",
+                0x104000000: struct.pack("<Q", 0),
+            }
+
+        def request(self, endpoint, path, *, body=None):
+            if path == "/api/device" and body is not None:
+                import json as _json
+                req = _json.loads(body)
+                op, args = req["operation"], req["arguments"]
+                if op == "list_loaded_images":
+                    return 200, {"protocol": "idh.device/1", "requestId": req["requestId"], "ok": True, "data": {
+                        "images": [{"name": "DemoApp", "main": True, "load_address": "0x100000000", "slide": "0x100000"}]
+                    }}
+                if op == "read_memory":
+                    addr = int(args["address"], 0)
+                    raw = self.mem.get(addr, b"")[:args["size"]]
+                    return 200, {"protocol": "idh.device/1", "requestId": req["requestId"], "ok": True, "data": {
+                        "base64": base64.b64encode(raw).decode("ascii"),
+                        "truncated": False,
+                    }}
+            return super().request(endpoint, path, body=body)
+
+    app, _ = service(MemDevice())
+    server = DeviceMCPServer(app)
+    res = call(server, "tools/call", {"name": "idh_read_memory_chain", "arguments": {
+        "address": "main+0x1000",
+        "offsets": ["0x10", 0x20],
+        "size": 16,
+    }})["result"]
+    assert res["isError"] is False
+    data = res["structuredContent"]
+    assert data["imageResolution"]["image"] == "DemoApp"
+    assert data["hops"][0]["pacStripped"] is True
+    assert data["hops"][0]["resolvedPtr"] == "0x102000000"
+    assert data["finalAddress"] == "0x103000000"
+    assert data["decoded"]["cString"] == "HELLO_IDH"
+
+    null_res = call(server, "tools/call", {"name": "idh_read_memory_chain", "arguments": {
+        "address": "0x104000000",
+        "offsets": [0],
+        "size": 16,
+    }})["result"]
+    assert null_res["isError"] is True
+    assert null_res["structuredContent"]["code"] == "null_pointer"
+    assert null_res["structuredContent"]["stoppedAtHop"] == 0

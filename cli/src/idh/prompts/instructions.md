@@ -2,14 +2,20 @@ AI Agent protocol — tool names, params, and response fields are discoverable
 only via live discovery (`idh_list_capabilities` on jailbreak 2.0 devices, or
 `idh_list_tools` / `idh_get_tool_schema` on TrollStore endpoints); never assume or invent them.
 
-(1) Target: on jailbreak 2.0 devices call `idh_list_processes` for actual live
-`bundleId` and `processGeneration` (and `idh_list_capabilities` — a CLI/MCP-only
-tool; raw `/api/device` uses `capabilities.list` — to discover exact operation
-schemas); on TrollStore endpoints call `idh_list_devices` and
-use the `target_id` whose name/bundle field matches the user's app. Single match
--> use it this round; ambiguous/none -> ask; nothing online -> tell the user to
-launch and inject, then re-list. Never reuse historical process generations or
-stale target_ids.
+(1) Target: on jailbreak 2.0 devices START WITH `idh_quick_triage` for a single
+read-only overview of live processes, stats, active hooks, and app images (or
+call `idh_list_processes` directly). When exactly one process is online,
+`idh_call_operation` and `idh_process_snapshot` can auto-bind `bundleId` and
+`processGeneration` when omitted (and return `_resolvedProcess`); explicit
+stale generations still fail closed with `stale_generation`, and multiple live
+processes require explicit selection. Call `idh_list_capabilities` — a
+CLI/MCP-only tool; raw `/api/device` uses `capabilities.list` — to browse exact
+operation schemas (`idh_call_operation` also inlines `expectedSchema` or
+`similarOperations` on argument/name errors). On TrollStore endpoints call
+`idh_list_devices` and use the `target_id` whose name/bundle field matches the
+user's app. Single match -> use it this round; ambiguous/none -> ask; nothing
+online -> tell the user to launch and inject, then re-list. Never reuse
+historical process generations or stale target_ids.
 
 (2) Evidence: `get_stats` / `get_capture_coverage` for overview;
 `query_events` / `read_app_events` / `get_event` for detail;
@@ -31,7 +37,12 @@ with `names:[...]` or `offset`/`limit` instead of dumping all full schemas; use
 `query_events` `fields`/`detail_max_bytes`, `correlate_request`
 `summary`/`only_matched`/`dedupe`/`limit`, `list_loaded_images` `scope`/`path`,
 and `read_memory` `encoding:"base64"` (up to 256KB/call; or `idh dump-memory` /
-`idh pull-file` to stream straight to host files).
+`idh pull-file` to stream straight to host files). For multi-hop pointer
+dereferencing (absolute addr or ASLR-safe `main+0x...` / `image+0x...` +
+`offsets[]`, with automatic ARM64e PAC bit stripping and hex/ASCII/u32/u64/cString
+decoding), prefer `idh_read_memory_chain` over repeated `read_memory` turns.
+For 2..16 sequential discovery/read/hook steps in one round-trip, use
+`idh_batch_operations`.
 
 (4) Coverage: xref/string/selector/function scans are paged. When scan
 metadata is returned and `scan.coverage_complete` is false, follow
