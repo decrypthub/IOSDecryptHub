@@ -12,7 +12,7 @@ This is the canonical jailbreak repository under the `decrypthub` organization. 
 
 ## Current release & usage
 
-- **Device complete packages ([v2.0.7](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.7))**: Rootless (`iphoneos-arm64`) and RootHide (`iphoneos-arm64e`), `contractVersion: 4`, available via Sileo / Zebra from `https://ios.decrypthub.com/`.
+- **Device complete packages ([v2.0.8](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8))**: Rootless (`iphoneos-arm64`) and RootHide (`iphoneos-arm64e`), `contractVersion: 4`, available via Sileo / Zebra from `https://ios.decrypthub.com/`.
 - **Desktop CLI & MCP gateway ([`ios-decrypt-hub 2.1.0`](https://pypi.org/project/ios-decrypt-hub/2.1.0/))**: install with `uv tool install ios-decrypt-hub` or `pip install -U ios-decrypt-hub`, connect via USB (`idh connect usb`) or opt-in LAN, run `idh doctor`, and attach `idh mcp` to your AI client. See [`cli/QUICKSTART.md`](cli/QUICKSTART.md).
 - **Issues & feedback**: [GitHub Issues](https://github.com/decrypthub/IOSDecryptHub/issues). For TrollStore devices, use [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore).
 
