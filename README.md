@@ -1,60 +1,180 @@
-# IOSDecryptHub · 越狱版
+# IOSDecryptHub (IDH) · 越狱版
 
 **中文** | [English](README.en.md)
 
-> 当前构建仅 rootless / RootHide；默认 `make` 构建 rootless 内部 Agent，`make deb` 构建两类完整包。手机只提供领域能力 API，标准 MCP 由本仓 [`cli/`](cli/README.md)（PyPI `ios-decrypt-hub`，原 `decrypthub/idh-cli` 已并入主仓）提供；本仓不再包含 dev/TrollStore 产品、手机 MCP、进程完整网页或浮窗。构建与领域入口见 [原生边界](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md)。同家族项目：[AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub) · [IOSDecryptHub 巨魔版](https://github.com/decrypthub/IOSDecryptHubTrollStore)。
+![Version](https://img.shields.io/badge/version-v2.0.8-1f6feb)
+![Platform](https://img.shields.io/badge/platform-iOS%2015%2B%20Rootless%20%7C%20RootHide-3ddc84)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.1.0-8a5cf6)
 
-独立的 iOS 越狱运行时分析项目。面向 rootless / RootHide，以一个 deb 整包交付常驻守护程序、手机 Manager UI、注入 Loader 与 Agent 引擎，支持通过 APT 越狱源统一更新。
+IOSDecryptHub（IDH）是面向 AI Agent 的 iOS 越狱运行时取证与逆向分析平台，支持 **Rootless / RootHide、iOS 15+**。手机端以一个 `.deb` 整包交付常驻服务 `idhjd`、原生 Manager、注入 Loader 与目标进程内 Agent；电脑端 CLI（仓内 [`cli/`](cli/README.md)，PyPI `ios-decrypt-hub`）把设备能力以标准 MCP 与命令行提供给桌面 Agent。
 
-本仓是 **IOSDecryptHub 越狱版正式主仓**，承接原 IOSDecryptHubJB 的开发历史。巨魔版独立维护于 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore)，两个版本分别维护自己的 main、版本和发布。
+当前版本 **v2.0.8**（**82 项原生能力**，`contractVersion: 4`，Rootless `arm64` + RootHide `arm64/arm64e`），配套 CLI **`ios-decrypt-hub 2.1.0`**（10 项稳定 MCP 工具、7 套 AI 逆向 Skill）。巨魔版由独立仓库 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) 维护。
 
-本项目在 `decrypthub` 组织公开维护。2026-11-16 合并维护入口，保留本仓既有源码历史、Star、Issues、标签与历史 Release；原 JB 仓的 v1.27.6 完整包迁至本仓，既有官网域名、包 ID 与 APT 签名信任保持兼容。详见 [仓库整合说明](./docs/REPOSITORY_CONSOLIDATION_2026-11-16.md)。
+同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
-## 当前版本与使用
+## 核心能力
 
-IOSDecryptHub 是一把面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器：手机端以常驻服务 `idhjd` + App 内采集引擎提供加解密审计、Hook、Trace、反汇编、文件、符号与砸壳能力，电脑端通过本仓 [`cli/`](cli/README.md)（PyPI `ios-decrypt-hub`）将全部逆向与分析能力直接交给 AI Agent（标准 MCP + CLI）。
+| 域 | 能力 |
+|---|---|
+| **Hook 与 Trace** | `hook_import`（fishhook）、`hook_method`（ObjC）、`hook_inline`（Dobby / 可执行内存）、`trace_live_arm` / `trace_live_read`（QBDI 原调用现场）、控制流 Trace、Swift Task / GCD / NSOperation 异步因果链 |
+| **运行时采集** | 哈希/HMAC/对称与非对称加解密、Keychain、文件 I/O、网络请求响应、WebKit 探针与系统行为；事件支持 `query_events` / `wait_events` / `export_events` 与 `correlate_request` 关联 |
+| **内存、符号与镜像** | 内存读取/搜索/映射、ASLR `module+offset` 多跳指针链读取、Mach-O 信息、导入表/函数列表、符号解析、字符串/Selector/函数引用、反汇编与函数分析、ARM64 常量重建 |
+| **ObjC / Swift 运行时** | ObjC 方法查询、实例查找、ivar 转储、`objc_call`、GPB 消息构造、数据导出；Swift 任务/异步状态读取 |
+| **砸壳、文件与 Dump** | 应用镜像、进程/资源 HTTP、`dump_status` / `start_dump`、文件枚举/读取/导出、`idh pull-image`、跨进程代际资源围栏 |
+| **Agent 控制面** | 82 项原生能力、设备 API `idh.device/1`、10 项 CLI MCP 工具（含 `idh_quick_triage`、`idh_read_memory_chain`、`idh_batch_operations`）、7 套内置/热更新 AI 逆向 Skill |
 
-[v2.0.8 完整包](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8) 提供 Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）两种架构（iOS 15+，`contractVersion: 4`）。添加 [签名 APT 源](https://ios.decrypthub.com/) 并在 Sileo 或 Zebra 安装或更新 `IOSDecryptHub`，Manager、Loader、daemon、Agent 与资源随整包同步更新。
+完整操作目录以设备 `idh tools` / `idh_list_capabilities` 返回为准；设计与边界见 [docs/HOOK_AND_TRACE_DESIGN.md](docs/HOOK_AND_TRACE_DESIGN.md) 与 [docs/INDEX.md](docs/INDEX.md)。
 
-在 Manager 为目标应用开启注入后启动或重启应用；电脑端安装 [ios-decrypt-hub 2.1.0](https://pypi.org/project/ios-decrypt-hub/2.1.0/)（`uv tool install ios-decrypt-hub` 或 `pip install ios-decrypt-hub`，源码在本仓 [`cli/`](cli/README.md)），通过 USB 或显式开启的 LAN 连接 `idhjd` 后启动 `idh mcp` 即可由 AI Agent 驱动全套分析能力。
+## 架构
 
-源码和问题反馈：[本仓 Issues](https://github.com/decrypthub/IOSDecryptHub/issues)。巨魔设备请使用 [巨魔版下载与说明](https://github.com/decrypthub/IOSDecryptHubTrollStore)。
-
-## 构建与验证
-
-在 Mac 上执行：
-
-```bash
-brew install dpkg ldid cmake ninja  # 已安装的工具可跳过
-bash tools/build_dobby_ios.sh      # 准备真实 arm64 + arm64e Inline Hook 静态库
-bash tools/build_qbdi_ios.sh       # arm64 + arm64e/PAC QBDI/LLVM，需网络且耗时较长
-make test-updater  # 无需网络或手机的版本选择/旧更新请求边界回归
-make test-hook-runtime test-unwind-runtime test-hook-ios-build # 实际汇编、ABI、栈展开
-make test-flow-runtime # 异常/longjmp 状态与有界 GCD 自有 fixture
-make deb           # 一次构建 rootless 和 RootHide 完整包
+```text
+PC      AI Agent / CLI (idh) / MCP gateway
+            │  USB (usbmux) or opt-in LAN
+            ▼
+Phone   idhjd (port 8088)  ──  scope · sessions · storage · bounded analysis · device API
+            ├── Manager (UIKit)   injection scope, status, connection, LAN switch
+            ├── Loader (static UIKit filter) ──► target app
+            └── Agent (in-process)  hooks · capture · trace · dump · bounded IPC
 ```
 
-Dobby/QBDI 的静态库属于本机构建产物，不纳入 Git。源码签出后须先构建这两个依赖；CI 同样先准备依赖再执行原有更新策略和整包验证，不把缺库当作引擎编译回归。arm64e 支持范围与限制见各自 `vendor/` 说明。
+- **Agent**：注入目标进程，只做采集、Hook、有限运行时操作/Trace 与有界 IPC；命中线程不写盘、不发网络、不做完整符号化。进程内资源 HTTP（`8089..8108`）永久只绑定 `127.0.0.1`。
+- **Loader**：静态 UIKit Filter，按 scope 快照判断是否加载完整 Agent；未选中的应用只进入轻量 Loader，WebKit XPC / AppEx 进程被隔离。
+- **`idhjd`**：设备常驻服务，固定监听 `8088`（默认仅 `127.0.0.1`，显式开启 LAN 后放开），管理 scope、会话、存储、有界分析与设备领域 API；不对外提供 MCP。
+- **Manager**：原生 UIKit（Objective-C）管理界面，只通过本机接口读写有限业务配置，不直接修改 root 配置或执行任意 shell。
+- **CLI**（`cli/`）：`idh` 负责设备连接、能力发现/调用、导出、`doctor` 自检与 stdio MCP 网关（10 个稳定工具）。
 
-无需单独编译或从巨魔项目复制 dylib；`make deb` 会自动构建内部组件并为 rootless / RootHide 各输出一份完整 `.deb`。各版本构建、签名、真机验收范围与待补验项见 [当前进度](./docs/PROGRESS.md)；历史 v1 基线核验记录见 [基线核验报告](./docs/BASELINE_AUDIT_2026-10-26.md)。
+## 快速开始
 
-## 文档与架构入口
+### 环境要求
 
-- [源码与实现索引](./docs/INDEX.md) · [电脑端 CLI / MCP 指南](./cli/README.md) · [5 分钟实战上手](./cli/QUICKSTART.md)
-- [产品架构、整包与实施顺序](./docs/PRODUCT_ARCHITECTURE.md)
-- [手机 Manager 页面与交互](./docs/MANAGER_UI.md)
-- [能力解耦与领域契约](./docs/ARCHITECTURE_DECOUPLING_2026-11-28.md) · [`contracts/idh-device-v1.json`](./contracts/idh-device-v1.json)
-- [Hook / ABI / 事件 / Trace 技术设计](./docs/HOOK_AND_TRACE_DESIGN.md)
-- [项目当前进度](./docs/PROGRESS.md) · [开发边界](./AGENTS.md)
+- 越狱 iOS 15+ 设备：Rootless（`iphoneos-arm64`）或 RootHide（`iphoneos-arm64e`）。
+- 电脑安装 Python 3.10+ 与 `ios-decrypt-hub` CLI；USB 连接通过 usbmux，或先在 Manager 中显式开启局域网。
+- 从源码构建需要 macOS、Xcode，以及 `dpkg`、`ldid`、`cmake`、`ninja`。
+
+### 1. 安装手机整包
+
+在 Sileo / Zebra 添加签名 APT 源 [https://ios.decrypthub.com/](https://ios.decrypthub.com/)，安装或更新 `IOSDecryptHub`。整包同时更新 `idhjd`、Manager、Loader、Agent 与资源，不需要手工拼装 dylib。也可以从 [v2.0.8 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8) 获取 Rootless / RootHide 两种架构的 `.deb`。
+
+在 Manager 中为目标应用开启注入并保存，然后启动或重启目标应用。
+
+### 2. 安装 CLI 并连接
+
+```bash
+uv tool install ios-decrypt-hub
+# 或：pip install -U ios-decrypt-hub
+
+idh connect usb                  # USB；多台设备用 idh connect usb:<UDID>
+# 或：idh connect <HOST>:8088     # Manager 显式开启 LAN 后
+idh devices --json
+idh doctor                       # 一键检查环境、USB、协议合同、Skill 与在线 App
+```
+
+### 3. 接入 MCP 客户端
+
+```bash
+claude mcp add ios-decrypt-hub -- idh mcp
+```
+
+通用 MCP 配置（Codex / Cursor / Claude Desktop）：
+
+```json
+{
+  "mcpServers": {
+    "ios-decrypt-hub": {
+      "command": "idh",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+多台设备同时在线时，将 `args` 改为 `["mcp", "--target", "<CONNECTION_ID>"]`（连接 ID 通过 `idh devices` 获取）。设备能力目录先通过 `idh tools --target <CONNECTION_ID> --json` 查看，再按精确操作名调用。
+
+### 4. 常用命令
+
+```bash
+idh status --json
+idh tools --target <CONNECTION_ID> --json
+idh call <CONNECTION_ID> get_injection_scope --json
+idh call <CONNECTION_ID> <OPERATION> --arguments '<JSON>' --json
+idh skills                       # 查看 7 套内置 AI 逆向 Skill
+idh mcp --target <CONNECTION_ID>
+```
+
+修改设备状态的操作需显式加 `--allow-mutation`；写入确认由设备侧校验，不通过 CLI 绕过。完整 CLI 说明见 [cli/README.md](cli/README.md)，5 分钟上手见 [cli/QUICKSTART.md](cli/QUICKSTART.md)。
+
+### 从源码构建
+
+```bash
+brew install dpkg ldid cmake ninja
+bash tools/build_dobby_ios.sh    # Dobby 静态库（arm64 + arm64e）
+bash tools/build_qbdi_ios.sh     # QBDI/LLVM 静态库（耗时较长）
+make test-updater                # 无需网络的版本选择/更新边界回归
+make test-hook-runtime test-unwind-runtime test-hook-ios-build
+make test-flow-runtime
+make deb                         # 生成 Rootless 与 RootHide 完整包
+```
+
+Dobby/QBDI 静态库属于本机构建产物，不纳入 Git；QBDI 首次构建会编译 LLVM，耗时较长。arm64e 支持范围与限制见 `vendor/` 下说明。完整构建、签名与真机验收范围见 [docs/PROGRESS.md](docs/PROGRESS.md) 与 [AGENTS.md](AGENTS.md)。
+
+## 项目结构
+
+```text
+src/core/capabilities/  82 项原生能力（独立领域编译单元与 schema catalog）
+src/core/               能力分发、Hook、内存、事件等原生引擎
+src/hooks/              加密/行为 Hook
+src/trace/              Trace 与事件采集
+src/session/            会话、Mach IPC、身份与资源围栏
+src/loader.m            静态注入 Loader
+daemon/                 idhjd 常驻服务与设备 API
+app/                    Manager（原生 UIKit / Objective-C）
+cli/                    idh CLI、MCP 网关、7 套 AI 逆向 Skill
+contracts/              idh.device/1 设备合同
+vendor/                 Dobby / QBDI 等第三方依赖
+repo/                   APT 仓库与发布资源
+tools/                  构建、签名、依赖与验收脚本
+docs/                   架构、Hook/Trace、Manager、监听边界与进度文档
+```
+
+## 版本与兼容性
+
+- **设备整包**：当前主线 `v2.0.8`，Rootless / RootHide 双架构，最低 iOS 15.0，`contractVersion: 4`；通过唯一规范 APT 源 `https://ios.decrypthub.com/` 整包升级。
+- **电脑端 CLI**：`ios-decrypt-hub 2.1.0`，匹配设备 `2.x.y` 合同；提供 `idh doctor`、`idh pull-image`、`idh mcp` 与 10 项稳定 MCP 工具。
+- **协议策略**：按当前合同演进，不保留旧 v1 协议自动转换或降级；手机与电脑须使用匹配版本。TrollStore 版由独立仓库维护，不复用越狱版版本或分支。
+- 2026-11-16 本仓承接原 `IOSDecryptHubJB` 开发历史；2026-12-21 原 `decrypthub/idh-cli` 并入本仓 `cli/`，详见 [仓库整合说明](docs/REPOSITORY_CONSOLIDATION_2026-11-16.md)。
+
+## 安全边界与限制
+
+- 仅在拥有或已获授权的应用/设备上使用。默认 `idhjd` 只监听 `127.0.0.1:8088`，LAN 必须由 Manager 显式开启；当前采用 Frida 式传输信任（无自定义 Bearer/账号认证），不要暴露到公网或不可信网络。
+- 目标进程内 Agent 的资源 HTTP 端口 `8089..8108` 永久仅绑定回环，不响应 `listen-remote`，外部访问只经 `idhjd` 代理与来源围栏。
+- 注入范围默认为空，按 App 显式授权；未选中 App 仅运行轻量 Loader。关闭注入不会自动杀死目标进程，需通过显式操作停止/重启应用。
+- 当前仅支持越狱 Rootless / RootHide；开发版、手机 MCP、桌面 Web 面板与浮窗已从本仓产品树退役。隔离模拟与单元测试通过不等同于真机整包验收。
+- 完整安全边界与监听合同见 [docs/LISTENER_BOUNDARY.md](docs/LISTENER_BOUNDARY.md)、[docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md](docs/NATIVE_DOMAIN_BOUNDARY_2026-11-28.md) 与 [docs/PROGRESS.md](docs/PROGRESS.md)。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/INDEX.md](docs/INDEX.md) | 文档总索引与源码入口 |
+| [docs/PRODUCT_ARCHITECTURE.md](docs/PRODUCT_ARCHITECTURE.md) | 产品架构、整包与交付边界 |
+| [docs/ARCHITECTURE_DECOUPLING_2026-11-28.md](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md) | 能力解耦与设备领域合同 |
+| [contracts/idh-device-v1.json](contracts/idh-device-v1.json) | `idh.device/1` 设备合同 |
+| [docs/MANAGER_UI.md](docs/MANAGER_UI.md) | Manager 页面与交互 |
+| [docs/HOOK_AND_TRACE_DESIGN.md](docs/HOOK_AND_TRACE_DESIGN.md) | Hook / ABI / 事件 / Trace 设计 |
+| [docs/LISTENER_BOUNDARY.md](docs/LISTENER_BOUNDARY.md) | 监听端口与 LAN 边界 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度、验证与待补验项 |
+| [cli/README.md](cli/README.md) · [cli/QUICKSTART.md](cli/QUICKSTART.md) | CLI / MCP 指南与 5 分钟上手 |
+| [AGENTS.md](AGENTS.md) | 开发边界与协作约束 |
 
 ## DecryptHub 生态
 
-- [DecryptHub 社区官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
 - [IOSDecryptHub 官网与签名 APT 源](https://ios.decrypthub.com/)
 - [IOSDecryptHubTrollStore（巨魔版）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
-- [AndroidDecryptHub（ADH）](https://github.com/decrypthub/AndroidDecryptHub)
-- [WebDecryptHub（WDH）](https://github.com/decrypthub/WebDecryptHub)
+- [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)
+- [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
-## 协议
+## 许可证
 
-[MIT](./LICENSE)，第三方组件声明见 [NOTICE](./NOTICE)。
+本仓库自有代码使用 [MIT](LICENSE)；第三方组件声明见 [NOTICE](NOTICE)。
