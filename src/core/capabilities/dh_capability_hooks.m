@@ -581,10 +581,20 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
     return dh_install_hook_ex(args, DH_HOOK_INLINE, module.UTF8String, symbol.UTF8String, address, label, risky, extra, warnText);
 }
 
-static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_t *startsOut, uint64_t *endsOut, unsigned *countOut, NSString **errorOut) {
-    *startPcOut = 0; *countOut = 0;
-    if (args[@"start_pc"] && (!dh_parse_addr_arg(args[@"start_pc"], startPcOut) || *startPcOut == 0)) {
-        *errorOut = @"start_pc must be a non-zero hex string or integer address"; return NO;
+static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_t *startsOut, uint64_t *endsOut, unsigned *countOut, uint64_t *onlyPcsOut, unsigned *onlyCountOut, NSString **errorOut) {
+    *startPcOut = 0; *countOut = 0; *onlyCountOut = 0;
+    if (args[@"start_pc"] && (!dh_parse_addr_arg(args[@"start_pc"], startPcOut) || *startPcOut == 0)) { *errorOut = @"start_pc must be a non-zero hex string or integer address"; return NO; }
+    id rawOnly = args[@"only_at_pcs"];
+    if (rawOnly) {
+        if (![rawOnly isKindOfClass:NSArray.class]) { *errorOut = @"only_at_pcs must be an array of hex/numeric PCs"; return NO; }
+        NSArray *oarr = rawOnly;
+        if (oarr.count > 16) { *errorOut = @"only_at_pcs supports at most 16 PCs"; return NO; }
+        for (NSUInteger i = 0; i < oarr.count; i++) {
+            uint64_t p = 0;
+            if (!dh_parse_addr_arg(oarr[i], &p) || p == 0) { *errorOut = @"each only_at_pcs entry must be a non-zero hex string or integer address"; return NO; }
+            onlyPcsOut[i] = p;
+        }
+        *onlyCountOut = (unsigned)oarr.count;
     }
     id rawRanges = args[@"pc_ranges"];
     if (!rawRanges) return YES;
@@ -593,9 +603,7 @@ static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_
     if (arr.count > 16) { *errorOut = @"pc_ranges supports at most 16 ranges"; return NO; }
     for (NSUInteger i = 0; i < arr.count; i++) {
         id item = arr[i]; uint64_t lo = 0, hi = 0;
-        if (![item isKindOfClass:NSDictionary.class] || !dh_parse_addr_arg(item[@"start"], &lo) || !dh_parse_addr_arg(item[@"end"], &hi) || lo >= hi) {
-            *errorOut = @"each pc_ranges entry requires valid start < end addresses"; return NO;
-        }
+        if (![item isKindOfClass:NSDictionary.class] || !dh_parse_addr_arg(item[@"start"], &lo) || !dh_parse_addr_arg(item[@"end"], &hi) || lo >= hi) { *errorOut = @"each pc_ranges entry requires valid start < end addresses"; return NO; }
         startsOut[i] = lo; endsOut[i] = hi;
     }
     *countOut = (unsigned)arr.count;
@@ -617,7 +625,7 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     if (!args[@"slot"] || [args[@"slot"] doubleValue] < 0 || [args[@"slot"] doubleValue] > 255 ||
         (args[@"max_insns"] && ([args[@"max_insns"] doubleValue] < 1 || [args[@"max_insns"] doubleValue] > 65536)) ||
         (args[@"max_ms"] && ([args[@"max_ms"] doubleValue] < 1 || [args[@"max_ms"] doubleValue] > 30000)) ||
-        (args[@"skip_insns"] && ([args[@"skip_insns"] doubleValue] < 0 || [args[@"skip_insns"] doubleValue] > 1000000)))
+        (args[@"skip_insns"] && ([args[@"skip_insns"] doubleValue] < 0 || [args[@"skip_insns"] doubleValue] > 5000000)))
         return tool_err(isControl ? @"control slot or budget out of range" : @"slot or live budget out of range");
     uint64_t target = 0, original = 0, thread = 0;
     if (!isControl && !dh_thunk_live_target([args[@"slot"] intValue], &target, &original))
@@ -625,14 +633,15 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     if (args[@"thread_id"] && (![args[@"thread_id"] isKindOfClass:NSString.class] || !dh_parse_addr_arg(args[@"thread_id"], &thread)))
         return tool_err(@"invalid thread_id");
     BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (maxInsns <= 16384);
+    BOOL recordMem = args[@"record_mem"] ? [args[@"record_mem"] boolValue] : NO;
     BOOL captureCS = args[@"capture_callstack"] ? [args[@"capture_callstack"] boolValue] : YES;
-    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}; unsigned rCount = 0; NSString *pcErr = nil;
-    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc/pc_ranges");
+    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0}; unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
+    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, onlyPcs, &onlyCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc/pc_ranges/only_at_pcs");
     DHLivePcRange liveRanges[16];
     for (unsigned ri = 0; ri < rCount; ri++) { liveRanges[ri].start = rStarts[ri]; liveRanges[ri].end = rEnds[ri]; }
     NSDictionary *r = isControl
-        ? DHLiveControlArmEx([args[@"slot"] intValue], maxInsns, maxMs, thread, skipInsns, recordSimd, captureCS, startPc, rCount ? liveRanges : NULL, rCount)
-        : DHLiveArmEx([args[@"slot"] intValue], target, original, maxInsns, maxMs, thread, skipInsns, recordSimd, captureCS, startPc, rCount ? liveRanges : NULL, rCount);
+        ? DHLiveControlArmVmp([args[@"slot"] intValue], maxInsns, maxMs, thread, skipInsns, recordSimd, recordMem, captureCS, startPc, rCount ? liveRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount)
+        : DHLiveArmVmp([args[@"slot"] intValue], target, original, maxInsns, maxMs, thread, skipInsns, recordSimd, recordMem, captureCS, startPc, rCount ? liveRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
     return [r[@"ok"] boolValue] ? tool_ok(r) : tool_err(r[@"error"]);
 }
 
@@ -664,48 +673,30 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
     }
     int maxInsns = [args[@"max_insns"] isKindOfClass:NSNumber.class] ? [args[@"max_insns"] intValue] : 256;
     int maxMs = [args[@"max_ms"] isKindOfClass:NSNumber.class] ? [args[@"max_ms"] intValue] : 3000;
-    if (maxInsns < 1) maxInsns = 1;
-    if (maxInsns > 65536) maxInsns = 65536;
-    if (maxMs < 50) maxMs = 50;
-    if (maxMs > 30000) maxMs = 30000;
+    if (maxInsns < 1) maxInsns = 1; else if (maxInsns > 65536) maxInsns = 65536;
+    if (maxMs < 50) maxMs = 50; else if (maxMs > 30000) maxMs = 30000;
     NSUInteger sretSize = 0;
     if (args[@"sret_size"]) {
         id sv = args[@"sret_size"];
-        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) ||
-            [sv doubleValue] < 0 || [sv doubleValue] > 65536) {
-            return tool_err(@"sret_size must be an integer in 0..65536");
-        }
+        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) || [sv doubleValue] < 0 || [sv doubleValue] > 65536) return tool_err(@"sret_size must be an integer in 0..65536");
         sretSize = [sv unsignedIntegerValue];
     }
     uint64_t skipInsns = 0;
     if (args[@"skip_insns"]) {
         id sk = args[@"skip_insns"];
-        if (![sk isKindOfClass:NSNumber.class] || [sk doubleValue] != floor([sk doubleValue]) ||
-            [sk doubleValue] < 0 || [sk doubleValue] > 1000000) {
-            return tool_err(@"skip_insns must be an integer in 0..1000000");
-        }
+        if (![sk isKindOfClass:NSNumber.class] || [sk doubleValue] != floor([sk doubleValue]) || [sk doubleValue] < 0 || [sk doubleValue] > 5000000) return tool_err(@"skip_insns must be an integer in 0..5000000");
         skipInsns = [sk unsignedLongLongValue];
     }
-    BOOL recordRegs = [args[@"record_regs"] boolValue];
-    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0};
-    unsigned rCount = 0;
-    NSString *pcErr = nil;
-    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, &pcErr)) {
-        return tool_err(pcErr ?: @"invalid start_pc or pc_ranges");
-    }
+    BOOL recordRegs = [args[@"record_regs"] boolValue], recordMem = [args[@"record_mem"] boolValue];
+    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0};
+    unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
+    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, onlyPcs, &onlyCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc, pc_ranges or only_at_pcs");
     DHTracePcRange traceRanges[16];
-    for (unsigned ri = 0; ri < rCount; ri++) {
-        traceRanges[ri].start = rStarts[ri];
-        traceRanges[ri].end = rEnds[ri];
-    }
+    for (unsigned ri = 0; ri < rCount; ri++) { traceRanges[ri].start = rStarts[ri]; traceRanges[ri].end = rEnds[ri]; }
 
-    NSDictionary *res = DHQBDITraceFunctionEx(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"],
-                                              sretSize, skipInsns, recordRegs,
-                                              startPc, rCount ? traceRanges : NULL, rCount);
-    if (![res[@"ok"] boolValue]) {
-        return tool_err(res[@"error"] ?: @"QBDI trace failed");
-    }
-    return tool_ok(res);
+    NSDictionary *res = DHQBDITraceFunctionVmp(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"],
+                                               sretSize, skipInsns, recordRegs, recordMem, startPc, rCount ? traceRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
+    return [res[@"ok"] boolValue] ? tool_ok(res) : tool_err(res[@"error"] ?: @"QBDI trace failed");
 }
 
 // hook_method — 对 ObjC 方法装只读 hook (method_setImplementation swizzle)。同一套 thunk, x0=self x1=_cmd。

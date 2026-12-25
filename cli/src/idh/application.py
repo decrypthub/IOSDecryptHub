@@ -22,6 +22,13 @@ from typing import Any
 from .device_api import DeviceClient, DeviceError, validate_catalogue
 from .archive_policy import ARCHIVE_BUDGET
 from .archive_export import export_archive_file
+from .trace_analysis import (
+    analyze_vmp_rows,
+    diff_trace_rows,
+    load_trace_file,
+    normalize_trace_row,
+    slice_trace_rows,
+)
 
 _BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 
@@ -471,8 +478,8 @@ class ApplicationService:
         """Download a sandbox file (e.g. from objc_export_data or spill_to_file) atomically to host."""
         if not isinstance(remote_path, str) or not remote_path.strip():
             raise DeviceError("invalid_arguments", "remote_path is required")
-        if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 262144:
-            raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 262144")
+        if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 1048576:
+            raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 1048576")
         destination = Path(output).expanduser().resolve()
         if destination.exists() and not force:
             raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
@@ -882,6 +889,15 @@ class ApplicationService:
             if len(targets) == 1:
                 shared_target = targets[0]
 
+        device_ops_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            dev_catalogue = self.catalogue(None)
+            for item in dev_catalogue.get("operations", []):
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    device_ops_by_name[item["name"]] = item
+        except DeviceError:
+            device_ops_by_name = {}
+
         results: list[dict[str, Any]] = []
         succeeded = 0
         failed = 0
@@ -897,9 +913,18 @@ class ApplicationService:
                 raise DeviceError("invalid_arguments", f"steps[{idx}].arguments must be an object")
             step_args = dict(raw_args)
             if shared_target is not None:
-                step_args.setdefault("bundleId", shared_target.bundle_id)
-                if step_args.get("bundleId") == shared_target.bundle_id:
-                    step_args.setdefault("processGeneration", shared_target.generation)
+                device_entry = device_ops_by_name.get(op_name)
+                if device_entry is not None:
+                    props = device_entry.get("inputSchema", {}).get("properties", {})
+                    if isinstance(props, dict):
+                        if "bundleId" in props:
+                            step_args.setdefault("bundleId", shared_target.bundle_id)
+                        if "processGeneration" in props and step_args.get("bundleId") == shared_target.bundle_id:
+                            step_args.setdefault("processGeneration", shared_target.generation)
+                else:
+                    step_args.setdefault("bundleId", shared_target.bundle_id)
+                    if step_args.get("bundleId") == shared_target.bundle_id:
+                        step_args.setdefault("processGeneration", shared_target.generation)
             step_mutation = (step.get("allow_mutation") is True) or (allow_mutation is True)
             try:
                 out = self.invoke(
@@ -934,4 +959,164 @@ class ApplicationService:
             "stoppedEarly": stopped_early,
             **({"resolvedProcess": {**shared_target.arguments(), "pid": shared_target.pid}} if shared_target is not None else {}),
             "results": results,
+        }
+
+    def pull_live_trace(
+        self,
+        trace_id: str,
+        output: str | Path,
+        *,
+        bundle_id: str | None = None,
+        generation: str | None = None,
+        force: bool = False,
+        page_size: int = 512,
+        resolve_unique_process: bool = False,
+    ) -> dict[str, Any]:
+        """Drain all pages of a completed live/control QBDI trace to a local JSONL file + .meta.json."""
+        if not isinstance(trace_id, str) or not trace_id.strip():
+            raise DeviceError("invalid_arguments", "trace_id must be a non-empty string")
+        if type(page_size) is not int or not 1 <= page_size <= 1024:
+            raise DeviceError("invalid_arguments", "page_size must be an integer in 1..1024")
+        dest = Path(output).expanduser()
+        if dest.exists() and not force:
+            raise DeviceError("output_exists", f"Output file already exists: {dest} (pass force=true to overwrite)")
+        if bundle_id is None and generation is None and resolve_unique_process:
+            target = self.select_process(None, None)
+        else:
+            target = self.select_process(bundle_id, generation)
+
+        offset = 0
+        pages = 0
+        total_written = 0
+        first_meta: dict[str, Any] | None = None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        hasher = hashlib.sha256()
+        fd, tmp_name = tempfile.mkstemp(prefix=".idh-trace-", suffix=".jsonl.tmp", dir=str(dest.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                while True:
+                    page = self.invoke(
+                        "trace_live_read",
+                        {
+                            **target.arguments(),
+                            "trace_id": trace_id,
+                            "offset": offset,
+                            "limit": page_size,
+                        },
+                    )
+                    if page.get("ok") is False:
+                        raise DeviceError("trace_read_failed", str(page.get("error") or "trace_live_read failed"))
+                    state = str(page.get("state") or "")
+                    if state in {"armed", "running"}:
+                        raise DeviceError("trace_not_ready", f"Trace {trace_id} is still {state}")
+                    if first_meta is None:
+                        first_meta = {k: v for k, v in page.items() if k != "instructions"}
+                    insns = page.get("instructions") or []
+                    if not isinstance(insns, list):
+                        raise DeviceError("invalid_trace_page", "trace_live_read returned non-list instructions")
+                    pages += 1
+                    for idx, raw in enumerate(insns):
+                        if not isinstance(raw, dict):
+                            continue
+                        norm = normalize_trace_row(raw, offset + idx)
+                        line = (json.dumps(norm, ensure_ascii=False) + "\n").encode("utf-8")
+                        handle.write(line)
+                        hasher.update(line)
+                        total_written += 1
+                    next_offset = page.get("nextOffset")
+                    if next_offset is None or not insns:
+                        break
+                    if type(next_offset) is not int or next_offset <= offset:
+                        raise DeviceError("invalid_trace_page", "trace_live_read nextOffset did not advance")
+                    offset = next_offset
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, dest)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        digest = hasher.hexdigest()
+        meta_path = Path(str(dest) + ".meta.json")
+        meta_payload = {
+            **(first_meta or {}),
+            "traceId": trace_id,
+            "pulledAt": _utc(),
+            "resolvedProcess": {**target.arguments(), "pid": target.pid},
+            "path": str(dest),
+            "count": total_written,
+            "pages": pages,
+            "sha256": digest,
+        }
+        meta_tmp = Path(str(meta_path) + ".tmp")
+        meta_tmp.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(meta_tmp, meta_path)
+        return {
+            "ok": True,
+            "traceId": trace_id,
+            "path": str(dest),
+            "metaPath": str(meta_path),
+            "sha256": digest,
+            "count": total_written,
+            "pages": pages,
+            "state": (first_meta or {}).get("state"),
+            "stopReason": (first_meta or {}).get("stopReason"),
+            "recordMem": bool((first_meta or {}).get("recordMem")),
+            "recordSimd": bool((first_meta or {}).get("recordSimd")),
+            "recordingTruncated": bool((first_meta or {}).get("recordingTruncated")),
+            "resolvedProcess": {**target.arguments(), "pid": target.pid},
+        }
+
+    @staticmethod
+    def analyze_trace(
+        path: str | Path,
+        *,
+        mode: str = "vmp",
+        other_path: str | Path | None = None,
+        register: str | None = None,
+        mem_addr: str | None = None,
+        mem_size: int = 8,
+        before_seq: int | None = None,
+        max_scan: int = 16384,
+        include_address_deps: bool = False,
+    ) -> dict[str, Any]:
+        """Run local PC-side VMP analysis (dispatcher/LUT/crypto, memory-aware backward slice, or diff)."""
+        if mode not in {"vmp", "slice", "diff"}:
+            raise DeviceError("invalid_arguments", "mode must be 'vmp', 'slice', or 'diff'")
+        try:
+            rows = load_trace_file(path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise DeviceError("trace_file_error", f"Failed to load trace {path}: {exc}") from exc
+        if mode == "vmp":
+            return {"ok": True, "mode": "vmp", "path": str(path), **analyze_vmp_rows(rows)}
+        if mode == "slice":
+            try:
+                sliced = slice_trace_rows(
+                    rows,
+                    register=register,
+                    mem_addr=mem_addr,
+                    mem_size=mem_size,
+                    before_seq=before_seq,
+                    max_scan=max_scan,
+                    include_address_deps=include_address_deps,
+                )
+            except ValueError as exc:
+                raise DeviceError("invalid_arguments", str(exc)) from exc
+            return {"ok": True, "mode": "slice", "path": str(path), **sliced}
+        if not other_path:
+            raise DeviceError("invalid_arguments", "mode='diff' requires other_path")
+        try:
+            rows_b = load_trace_file(other_path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise DeviceError("trace_file_error", f"Failed to load comparison trace {other_path}: {exc}") from exc
+        return {
+            "ok": True,
+            "mode": "diff",
+            "path": str(path),
+            "otherPath": str(other_path),
+            **diff_trace_rows(rows, rows_b),
         }

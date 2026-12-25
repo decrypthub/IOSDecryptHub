@@ -17,7 +17,7 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 2.0.8
+VERSION := 2.0.9
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
@@ -378,7 +378,7 @@ all: $(TARGET)
 $(TARGET): $(SRC) Makefile
 	@if [ -z "$(SDK)" ]; then echo "❌ 没找到 iPhoneOS SDK (xcrun --sdk iphoneos)"; exit 1; fi
 	@for lib in vendor/dobby/lib/libdobby.a vendor/qbdi/lib/libQBDI.a; do \
-		xcrun lipo "$$lib" -verify_arch $(ARCHS) || exit 1; done
+		for arch in $(ARCHS); do xcrun lipo "$$lib" -verify_arch "$$arch" || exit 1; done; done
 	@echo "[*] 编译 iOS dylib (VARIANT=$(VARIANT), archs=$(ARCHS), min=$(MIN_IOS))..."
 	$(CC) $(CFLAGS) $(SRC) $(VENDOR_LIBS) -o $(TARGET)
 	@echo "✅ $(TARGET)"

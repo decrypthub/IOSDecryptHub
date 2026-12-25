@@ -141,11 +141,24 @@ int analysis_symbolicate(uint64_t addr, char *out_sym, size_t sym_len,
 // size 截断到 min(buf_cap, 256KB)。
 int analysis_read_memory(uint64_t addr, size_t size, uint8_t *out_buf, size_t buf_cap);
 
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} AnalysisExcludeRange;
+
 // 在 [addr, addr+length) 内搜索 pattern (plen 字节, 分块读, 跳过不可读页, 处理块边界)。
+// 自动排除扫描缓冲与 pattern 自身所在地址区间，避免命中工具临时缓冲。
 // 命中地址写入 out_hits(至多 max_hits), 返回命中数; length 截断到 256MB。
 int analysis_search_memory(uint64_t addr, size_t length,
                            const uint8_t *pattern, size_t plen,
                            uint64_t *out_hits, int max_hits);
+
+// 支持 XOR 掩码 pattern 与额外排除区间（例如调用方的参数字符串缓冲），彻底避免扫描命中自身请求缓冲。
+int analysis_search_memory_masked(uint64_t addr, size_t length,
+                                  const uint8_t *masked_pattern, size_t plen,
+                                  uint8_t xor_key,
+                                  const AnalysisExcludeRange *excludes, int exclude_count,
+                                  uint64_t *out_hits, int max_hits);
 
 // ============================================================
 // Mach-O 镜像 (复用 macho_dump)

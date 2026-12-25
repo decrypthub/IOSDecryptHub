@@ -42,7 +42,9 @@ cp "$BUILD/libdobby.a" "$REPO/vendor/dobby/lib/$ARCH/"
 done
 xcrun lipo -create "$REPO/vendor/dobby/lib/arm64/libdobby.a" \
   "$REPO/vendor/dobby/lib/arm64e/libdobby.a" -output "$REPO/vendor/dobby/lib/libdobby.a"
-xcrun lipo "$REPO/vendor/dobby/lib/libdobby.a" -verify_arch arm64 arm64e
+for arch in arm64 arm64e; do
+  xcrun lipo "$REPO/vendor/dobby/lib/libdobby.a" -verify_arch "$arch"
+done
 cp "$SRC/include/dobby.h" "$REPO/vendor/dobby/include/"
 printf '%s\n' "$REV" > "$REPO/vendor/dobby/lib/source-revision.txt"
 echo "✅ vendor/dobby updated: $(ls -lh "$REPO/vendor/dobby/lib/libdobby.a" | awk '{print $5}')"

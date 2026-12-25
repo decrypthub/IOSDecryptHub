@@ -119,16 +119,17 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSString *op = stringValue(input[@"operation"], 64);
     if (op) event[@"operation"] = op;
     for (NSString *key in @[@"detail", @"preview", @"publicKeyInfo"]) {
-        NSString *text = stringValue(input[key], 240);
+        NSString *text = stringValue(input[key], 1024);
         if (text) event[key] = text;
     }
     for (NSString *key in @[@"inputHex", @"outputHex"]) {
-        NSString *text = stringValue(input[key], 512);
+        // Match dh_session_agent's 4096-byte (8192 hex chars) export cap so payloads are not silently dropped.
+        NSString *text = stringValue(input[key], 8192);
         if (text) event[key] = text;
     }
-    NSString *keyHex = stringValue(input[@"keyHex"], 128);
+    NSString *keyHex = stringValue(input[@"keyHex"], 1024);
     if (keyHex) event[@"keyHex"] = keyHex;
-    NSString *ivHex = stringValue(input[@"ivHex"], 64);
+    NSString *ivHex = stringValue(input[@"ivHex"], 256);
     if (ivHex) event[@"ivHex"] = ivHex;
     for (NSString *key in @[@"inLen", @"outLen", @"keyLen", @"ivLen"]) {
         NSNumber *count = integerValue(input[key], maxJSONInteger);
@@ -352,6 +353,7 @@ static BOOL isFastReadTool(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         fastReads = [NSSet setWithArray:@[
+            @"capabilities.list",
             @"query_events", @"get_event", @"get_stats", @"list_hooks", @"agent_ping",
             @"get_capabilities", @"get_diag", @"get_capture_coverage", @"read_memory",
             @"symbolicate", @"list_loaded_images", @"list_images", @"list_imports",
@@ -472,6 +474,36 @@ static NSDictionary *normalizeDeviceArguments(NSDictionary *arguments, NSDiction
     return nil;
 }
 
+- (BOOL)hasPendingCallForGeneration:(NSString *)generation {
+    if (!generation.length) return NO;
+    for (IDHForward *call in _forwards.allValues) {
+        if ([call.generation isEqual:generation] && !call.delivered) return YES;
+    }
+    return NO;
+}
+
+static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
+    if ([name isEqualToString:@"trace_function"] ||
+        [name isEqualToString:@"trace_control_arm"] ||
+        [name isEqualToString:@"trace_live_arm"]) {
+        NSNumber *maxMs = [arguments[@"max_ms"] isKindOfClass:NSNumber.class] ? arguments[@"max_ms"] : nil;
+        uint64_t requestedSec = maxMs ? (uint64_t)((maxMs.doubleValue / 1000.0) + 10.0) : 35ULL;
+        if (requestedSec < 15ULL) requestedSec = 15ULL;
+        if (requestedSec > 45ULL) requestedSec = 45ULL;
+        return requestedSec;
+    }
+    if ([name isEqualToString:@"find_xrefs"] ||
+        [name isEqualToString:@"find_string_refs"] ||
+        [name isEqualToString:@"find_selector_refs"] ||
+        [name isEqualToString:@"find_function_refs"] ||
+        [name isEqualToString:@"search_memory"] ||
+        [name isEqualToString:@"start_dump"]) {
+        return 35ULL;
+    }
+    if ([name isEqualToString:@"objc_call"]) return 25ULL;
+    return 15ULL;
+}
+
 - (void)completeForward:(NSString *)generation callID:(NSString *)callID result:(NSDictionary *)result {
     IDHForward *call = _forwards[callID];
     if (!call || ![call.generation isEqualToString:generation] || call.result) return;
@@ -494,7 +526,8 @@ static NSDictionary *normalizeDeviceArguments(NSDictionary *arguments, NSDiction
         }
     });
     if (![begun[@"ok"] boolValue]) return IDHCapabilityError(begun[@"error"], begun);
-    long wait = dispatch_semaphore_wait(call.semaphore, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+    uint64_t timeoutSec = forwardTimeoutSeconds(name, arguments);
+    long wait = dispatch_semaphore_wait(call.semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSec * NSEC_PER_SEC)));
     __block NSDictionary *result;
     dispatch_sync(queue, ^{
         if (_forwards[call.callID] == call) [_forwards removeObjectForKey:call.callID];
@@ -781,7 +814,7 @@ static NSDictionary *normalizeDeviceArguments(NSDictionary *arguments, NSDiction
             ![entry[@"bundleId"] isEqualToString:bundle]) return failure(@"stale_generation");
         NSDictionary *result = [message[@"result"] isKindOfClass:NSDictionary.class] ? message[@"result"] : failure(@"invalid_result");
         [self completeForward:generation callID:callID result:result];
-        return @{@"ok": @YES};
+        return @{@"ok": @YES, @"hasPending": @([self hasPendingCallForGeneration:generation])};
     }
     if (![_managerExecutable isEqualToString:executable]) return failure(@"manager_required");
     if ([action isEqual:@"app_settings_get"]) return [self appSettingsForBundle:message[@"bundleId"]];

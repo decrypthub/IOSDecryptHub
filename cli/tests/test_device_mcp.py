@@ -30,6 +30,8 @@ def test_stable_tools_discover_real_directory_with_explicit_context():
         "idh_batch_operations",
         "idh_process_snapshot",
         "idh_export_events",
+        "idh_pull_trace",
+        "idh_analyze_trace",
         "idh_list_skills",
         "idh_get_skill",
     }

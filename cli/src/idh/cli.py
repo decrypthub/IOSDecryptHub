@@ -241,7 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
     pull_file.add_argument("--target", help="device target_id / address")
     pull_file.add_argument("--bundle-id", help="target App bundle ID")
     pull_file.add_argument("--process-generation", help="exact observed process generation")
-    pull_file.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_file chunk (default 262144)")
+    pull_file.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_file chunk (default 262144, max 1048576)")
     pull_file.add_argument("--json", action="store_true", help="output metadata as JSON")
     _add_endpoint_options(pull_file)
 
@@ -256,6 +256,28 @@ def build_parser() -> argparse.ArgumentParser:
     pull_img.add_argument("--chunk-size", type=int, default=262144, help="bytes per read_memory chunk (default 262144)")
     pull_img.add_argument("--json", action="store_true", help="output metadata as JSON")
     _add_endpoint_options(pull_img)
+
+    pull_trace = subparsers.add_parser("pull-trace", help="stream all pages of a completed live/control QBDI trace to a local JSONL file")
+    pull_trace.add_argument("trace_id", help="completed traceId from trace_live_arm / trace_control_arm")
+    pull_trace.add_argument("--output", "-o", required=True, metavar="PATH", help="local output JSONL path")
+    pull_trace.add_argument("--force", action="store_true", help="replace an existing output file")
+    pull_trace.add_argument("--page-size", type=int, default=512, help="instructions per trace_live_read page (default 512, max 1024)")
+    pull_trace.add_argument("--target", help="device target_id / address")
+    pull_trace.add_argument("--bundle-id", help="target App bundle ID")
+    pull_trace.add_argument("--process-generation", help="exact observed process generation")
+    pull_trace.add_argument("--json", action="store_true", help="output metadata as JSON")
+    _add_endpoint_options(pull_trace)
+
+    analyze_trace = subparsers.add_parser("analyze-trace", help="run local PC-side VMP analysis (dispatcher/LUT, memory-aware backward slice, or diff) on a pulled trace")
+    analyze_trace.add_argument("path", help="local trace JSONL/JSON path")
+    analyze_trace.add_argument("--mode", choices=["vmp", "slice", "diff"], default="vmp", help="analysis mode (default: vmp)")
+    analyze_trace.add_argument("--other", dest="other_path", help="second trace path for --mode diff")
+    analyze_trace.add_argument("--register", help="seed register (x0..x30/w0..w30/sp) for --mode slice")
+    analyze_trace.add_argument("--mem-addr", help="seed memory address (hex) for --mode slice")
+    analyze_trace.add_argument("--mem-size", type=int, default=8, help="seed memory byte width for --mode slice (default 8)")
+    analyze_trace.add_argument("--before-seq", type=int, help="upper sequence bound for --mode slice")
+    analyze_trace.add_argument("--max-scan", type=int, default=16384, help="max backward instructions scanned in --mode slice")
+    analyze_trace.add_argument("--include-address-deps", action="store_true", help="also taint memory base/index registers in --mode slice")
     return parser
 
 
@@ -596,6 +618,67 @@ def _run_call(args: argparse.Namespace) -> int:
             if args.process_generation:
                 tool_arguments["processGeneration"] = args.process_generation
             service = ApplicationService(_device_client(endpoint))
+            canonical_host_op = args.tool_name[4:] if args.tool_name.startswith("idh_") else args.tool_name
+            if canonical_host_op in {"quick_triage", "batch_operations", "read_memory_chain",
+                                     "list_capabilities", "list_processes"}:
+                bundle_arg = tool_arguments.get("bundleId") or tool_arguments.get("bundle_id")
+                gen_arg = tool_arguments.get("processGeneration") or tool_arguments.get("process_generation")
+                if canonical_host_op == "list_processes":
+                    targets = service.targets()
+                    result = {
+                        "ok": True,
+                        "processes": [
+                            {
+                                "bundleId": t.bundle_id,
+                                "pid": t.pid,
+                                "processGeneration": t.generation,
+                            }
+                            for t in targets
+                        ],
+                    }
+                elif canonical_host_op == "list_capabilities":
+                    target = service.select_process(bundle_arg, gen_arg) if (bundle_arg or gen_arg) else None
+                    result = service.catalogue(target)
+                elif canonical_host_op == "quick_triage":
+                    result = service.quick_triage(
+                        bundle_id=bundle_arg,
+                        generation=gen_arg,
+                        event_limit=int(tool_arguments.get("event_limit", 10)),
+                        include_images=bool(tool_arguments.get("include_images", True)),
+                        image_limit=int(tool_arguments.get("image_limit", 25)),
+                    )
+                elif canonical_host_op == "read_memory_chain":
+                    result = service.read_memory_chain(
+                        address=tool_arguments.get("address"),
+                        image=tool_arguments.get("image"),
+                        image_offset=tool_arguments.get("image_offset"),
+                        offsets=tool_arguments.get("offsets"),
+                        size=int(tool_arguments.get("size", 64)),
+                        strip_pac=bool(tool_arguments.get("strip_pac", True)),
+                        bundle_id=bundle_arg,
+                        generation=gen_arg,
+                    )
+                else:
+                    result = service.batch_operations(
+                        steps=tool_arguments.get("steps"),
+                        bundle_id=bundle_arg,
+                        generation=gen_arg,
+                        allow_mutation=bool(args.allow_mutation or tool_arguments.get("allow_mutation")),
+                        stop_on_error=bool(tool_arguments.get("stop_on_error", True)),
+                        resolve_unique_process=True,
+                    )
+                _print_json(result, args)
+                return 0
+            if canonical_host_op in {"pull_sandbox_file", "dump_memory_to_file", "pull_image"}:
+                cli_map = {
+                    "pull_sandbox_file": "idh pull-file <remote_path> -o <output>",
+                    "dump_memory_to_file": "idh dump-memory <address> <size> -o <output>",
+                    "pull_image": "idh pull-image [image] -o <output>",
+                }
+                raise DeviceError(
+                    "use_cli_subcommand",
+                    f"'{args.tool_name}' is a host file-streaming workflow; use `{cli_map[canonical_host_op]}`",
+                )
             prior_generations: set[str] = set()
             if getattr(args, "wait", False) and args.tool_name == "relaunch_app":
                 bundle_for_wait = tool_arguments.get("bundleId")
@@ -1046,6 +1129,60 @@ def _run_pull_image(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_pull_trace(args: argparse.Namespace) -> int:
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    try:
+        endpoint = connections.resolve_device(endpoints, args.target, command="pull-trace")
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if endpoint.kind != "device":
+        print("idh: pull-trace requires a jailbreak 2.0 device endpoint", file=sys.stderr)
+        return 2
+    try:
+        service = ApplicationService(_device_client(endpoint))
+        result = service.pull_live_trace(
+            args.trace_id,
+            args.output,
+            bundle_id=args.bundle_id,
+            generation=args.process_generation,
+            force=args.force,
+            page_size=args.page_size,
+            resolve_unique_process=True,
+        )
+    except DeviceError as error:
+        if args.json:
+            _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
+        else:
+            print(f"idh: {error.code}: {error.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        _print_json(result, args)
+    else:
+        print(f"pulled trace {result['traceId']} ({result['count']} insns, pages={result['pages']}, recordMem={result['recordMem']}) to {result['path']} (sha256={result['sha256']})")
+    return 0
+
+
+def _run_analyze_trace(args: argparse.Namespace) -> int:
+    try:
+        result = ApplicationService.analyze_trace(
+            args.path,
+            mode=args.mode,
+            other_path=args.other_path,
+            register=args.register,
+            mem_addr=args.mem_addr,
+            mem_size=args.mem_size,
+            before_seq=args.before_seq,
+            max_scan=args.max_scan,
+            include_address_deps=args.include_address_deps,
+        )
+    except DeviceError as error:
+        _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
+        return 1
+    _print_json(result, args)
+    return 0
+
+
 def _run_auto_update(args: argparse.Namespace) -> None:
     if getattr(args, "no_auto_update", False):
         return
@@ -1107,6 +1244,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_pull_file(args)
         if args.command == "pull-image":
             return _run_pull_image(args)
+        if args.command == "pull-trace":
+            return _run_pull_trace(args)
+        if args.command == "analyze-trace":
+            return _run_analyze_trace(args)
     except ValueError as exc:
         print(f"idh: {exc}", file=sys.stderr)
         return 2

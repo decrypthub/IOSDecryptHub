@@ -16,15 +16,32 @@
 #import "../session/idh_capability_result.h"
 #include <os/lock.h>
 #include <stdatomic.h>
+#include <time.h>
 
 static dispatch_source_t syncTimer;
 static dispatch_source_t syncWake;
+static dispatch_source_t presenceWake;
 static dispatch_queue_t capabilityQueue;
 static dispatch_queue_t fastReadQueue;
 static dispatch_queue_t waitQueue;
 static atomic_bool capabilityInFlight;
 static atomic_int fastReadInFlight;
 static atomic_bool waitInFlight;
+static atomic_uint_fast64_t activePollUntilNs;
+static atomic_bool burstPolling;
+
+static uint64_t monotonicNowNs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void setTimerBurstMode(BOOL burst) {
+    if (!syncTimer) return;
+    bool expected = !burst;
+    if (!atomic_compare_exchange_strong(&burstPolling, &expected, burst)) return;
+    uint64_t interval = burst ? (40ULL * NSEC_PER_MSEC) : (NSEC_PER_SEC / 2);
+    uint64_t leeway = burst ? (5ULL * NSEC_PER_MSEC) : (NSEC_PER_SEC / 10);
+    dispatch_source_set_timer(syncTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, leeway);
+}
 static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
 static atomic_bool recording;
 static NSMutableArray<NSDictionary *> *pending;
@@ -194,8 +211,15 @@ static void drain(void) {
 }
 
 static void sendCallResult(NSDictionary *call, NSDictionary *result) {
-    IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
-                        @"id": call[@"id"] ?: @"", @"result": result});
+    NSDictionary *ack = IDHSessionRequest(@{@"action": @"agent_result", @"processGeneration": DHProcessGeneration(),
+                                            @"id": call[@"id"] ?: @"", @"result": result});
+    // Briefly poll at 40ms for 2s after any completed call so sequential multi-chunk
+    // pulls (read_file / read_memory) do not stall 500ms between chunks, then return to idle 500ms.
+    atomic_store_explicit(&activePollUntilNs, monotonicNowNs() + 2ULL * NSEC_PER_SEC, memory_order_release);
+    setTimerBurstMode(YES);
+    if ([ack[@"hasPending"] isKindOfClass:NSNumber.class] && [ack[@"hasPending"] boolValue] && presenceWake) {
+        dispatch_source_merge_data(presenceWake, 1);
+    }
 }
 
 static BOOL isFastReadOperation(NSString *name) {
@@ -203,6 +227,7 @@ static BOOL isFastReadOperation(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         fastReads = [NSSet setWithArray:@[
+            @"capabilities.list",
             @"query_events", @"get_event", @"get_stats", @"list_hooks", @"agent_ping",
             @"get_capabilities", @"get_diag", @"get_capture_coverage", @"read_memory",
             @"symbolicate", @"list_loaded_images", @"list_images", @"list_imports",
@@ -377,6 +402,10 @@ static void tick(void) {
     int saved = dh_in_hook;
     dh_in_hook = 1;
     @try {
+        if (atomic_load_explicit(&burstPolling, memory_order_acquire) &&
+            monotonicNowNs() > atomic_load_explicit(&activePollUntilNs, memory_order_acquire)) {
+            setTimerBurstMode(NO);
+        }
         BOOL inScope = announcePresence();
         if (!inScope) {
             setRecordingEnabled(NO);
@@ -398,6 +427,9 @@ BOOL dh_session_agent_start(void) {
     syncWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, deliveryQueue);
     dispatch_source_set_event_handler(syncWake, ^{ drain(); });
     dispatch_resume(syncWake);
+    presenceWake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, heartbeatQueue);
+    dispatch_source_set_event_handler(presenceWake, ^{ (void)announcePresence(); });
+    dispatch_resume(presenceWake);
     syncTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, heartbeatQueue);
     dispatch_source_set_timer(syncTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
     dispatch_source_set_event_handler(syncTimer, ^{ tick(); });

@@ -587,19 +587,52 @@ int analysis_read_memory(uint64_t addr, size_t size, uint8_t *out_buf, size_t bu
     return (int)outsize;
 }
 
-int analysis_search_memory(uint64_t addr, size_t length,
-                           const uint8_t *pattern, size_t plen,
-                           uint64_t *out_hits, int max_hits) {
-    if (!pattern || plen == 0 || !out_hits || max_hits <= 0) return -1;
+static int range_overlaps_excluded(uint64_t hit_start, size_t plen,
+                                   const AnalysisExcludeRange *excludes, int count) {
+    uint64_t hit_end = hit_start + (uint64_t)plen;
+    if (hit_end < hit_start) hit_end = UINT64_MAX;
+    for (int i = 0; i < count; i++) {
+        if (excludes[i].end > excludes[i].start &&
+            hit_start < excludes[i].end && hit_end > excludes[i].start) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int analysis_search_memory_masked(uint64_t addr, size_t length,
+                                  const uint8_t *masked_pattern, size_t plen,
+                                  uint8_t xor_key,
+                                  const AnalysisExcludeRange *excludes, int exclude_count,
+                                  uint64_t *out_hits, int max_hits) {
+    if (!masked_pattern || plen == 0 || !out_hits || max_hits <= 0) return -1;
     if (length > ANALYSIS_MAX_SEARCH) length = ANALYSIS_MAX_SEARCH;
 
     const size_t CHUNK = 64 * 1024;
     uint8_t *buf = malloc(CHUNK);
     if (!buf) return -1;
 
+    // 始终排除扫描块缓冲与 pattern 自身，外加调用方传入的排除区间（避免命中工具堆缓冲）
+    AnalysisExcludeRange all_excludes[16];
+    int total_excludes = 0;
+    all_excludes[total_excludes++] = (AnalysisExcludeRange){
+        (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)buf + CHUNK
+    };
+    all_excludes[total_excludes++] = (AnalysisExcludeRange){
+        (uint64_t)(uintptr_t)masked_pattern, (uint64_t)(uintptr_t)masked_pattern + plen
+    };
+    if (excludes && exclude_count > 0) {
+        for (int i = 0; i < exclude_count && total_excludes < 16; i++) {
+            if (excludes[i].end > excludes[i].start) {
+                all_excludes[total_excludes++] = excludes[i];
+            }
+        }
+    }
+
+    const uint8_t first_byte = (uint8_t)(masked_pattern[0] ^ xor_key);
     int hits = 0;
     uint64_t pos = addr;
-    uint64_t end = addr + length;
+    uint64_t end = (addr + length >= addr) ? (addr + length) : UINT64_MAX;
     while (pos < end && hits < max_hits) {
         size_t want = (size_t)((end - pos) < CHUNK ? (end - pos) : CHUNK);
         vm_size_t got = 0;
@@ -608,27 +641,45 @@ int analysis_search_memory(uint64_t addr, size_t length,
                                              (vm_address_t)buf, &got);
         if (kr != KERN_SUCCESS || got == 0) {
             // 不可读页: 跳过整块继续 (跨该间隙的匹配会漏, 可接受)。
+            if (end - pos <= CHUNK) break;
             pos += CHUNK;
             continue;
         }
         if (got >= plen) {
-            const uint8_t *base = buf;
-            const uint8_t *hit;
-            size_t remain = (size_t)got;
-            while (hits < max_hits &&
-                   (hit = memmem(base, remain, pattern, plen)) != NULL) {
-                out_hits[hits++] = pos + (uint64_t)(hit - buf);
-                size_t consumed = (size_t)(hit - base) + 1;
-                base += consumed;
-                remain = (size_t)got - (size_t)(base - buf);
-                if (remain < plen) break;
+            size_t scan_end = (size_t)got - plen + 1;
+            size_t off = 0;
+            while (hits < max_hits && off < scan_end) {
+                const uint8_t *found = memchr(buf + off, first_byte, scan_end - off);
+                if (!found) break;
+                size_t idx = (size_t)(found - buf);
+                int match = 1;
+                for (size_t k = 1; k < plen; k++) {
+                    if (buf[idx + k] != (uint8_t)(masked_pattern[k] ^ xor_key)) {
+                        match = 0;
+                        break;
+                    }
+                }
+                if (match) {
+                    uint64_t hit_addr = pos + (uint64_t)idx;
+                    if (!range_overlaps_excluded(hit_addr, plen, all_excludes, total_excludes)) {
+                        out_hits[hits++] = hit_addr;
+                    }
+                }
+                off = idx + 1;
             }
         }
+        if (pos + (uint64_t)got >= end) break;
         // 重叠 plen-1 字节, 避免跨块边界漏匹配 (间隙块除外)。
         pos += (got > (plen - 1)) ? (got - (plen - 1)) : got;
     }
     free(buf);
     return hits;
+}
+
+int analysis_search_memory(uint64_t addr, size_t length,
+                           const uint8_t *pattern, size_t plen,
+                           uint64_t *out_hits, int max_hits) {
+    return analysis_search_memory_masked(addr, length, pattern, plen, 0, NULL, 0, out_hits, max_hits);
 }
 
 // ============================================================

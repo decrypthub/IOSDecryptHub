@@ -28,6 +28,11 @@ NSDictionary *DHLiveArmEx(int slot, uint64_t target, uint64_t original, unsigned
                          unsigned maxMilliseconds, uint64_t threadID, uint64_t skipInsns,
                          BOOL recordSimd, BOOL captureCallstack,
                          uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount);
+NSDictionary *DHLiveArmVmp(int slot, uint64_t target, uint64_t original, unsigned maxInstructions,
+                          unsigned maxMilliseconds, uint64_t threadID, uint64_t skipInsns,
+                          BOOL recordSimd, BOOL recordMem, BOOL captureCallstack,
+                          uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount,
+                          const uint64_t *onlyPcs, unsigned onlyPcCount);
 NSDictionary *DHLiveRead(NSString *traceID, unsigned offset, unsigned limit);
 NSDictionary *DHLiveCancel(NSString *traceID);
 // Separate native-control mode. Ordinary live-next-call keeps its explicit
@@ -37,6 +42,10 @@ NSDictionary *DHLiveControlArm(int slot,unsigned maxInstructions,unsigned maxMil
 NSDictionary *DHLiveControlArmEx(int slot,unsigned maxInstructions,unsigned maxMilliseconds,uint64_t threadID,
                                  uint64_t skipInsns, BOOL recordSimd, BOOL captureCallstack,
                                  uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount);
+NSDictionary *DHLiveControlArmVmp(int slot,unsigned maxInstructions,unsigned maxMilliseconds,uint64_t threadID,
+                                  uint64_t skipInsns, BOOL recordSimd, BOOL recordMem, BOOL captureCallstack,
+                                  uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount,
+                                  const uint64_t *onlyPcs, unsigned onlyPcCount);
 NSDictionary *DHLiveState(void);
 #endif
 #ifdef __cplusplus

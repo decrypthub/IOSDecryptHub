@@ -2,16 +2,16 @@
 
 [中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-v2.0.8-1f6feb)
+![Version](https://img.shields.io/badge/version-v2.0.9-1f6feb)
 ![Platform](https://img.shields.io/badge/platform-iOS%2015%2B%20Rootless%20%7C%20RootHide-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.1.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.2.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **IOSDecryptHub (IDH)** is an **Agent-first iOS jailbreak runtime forensics and reverse-analysis platform** for **iOS 15+ Rootless (`iphoneos-arm64`) and RootHide (`iphoneos-arm64e`)**.
 
 A single `.deb` package installs and keeps in sync the persistent `idhjd` daemon, native Manager app, injection Loader, and in-process Agent. On the device side, capabilities are exposed through a clean `idh.device/1` domain API. On the desktop side, the in-repo CLI ([`cli/`](cli/README.en.md), PyPI `ios-decrypt-hub`) turns all device capabilities into **standard stdio MCP, scriptable CLI commands, and 7 built-in AI reverse-engineering Skills** ready for Claude Code, Codex, Cursor, and other AI agents.
 
-- **Current release**: device package **v2.0.8** (**82 native capabilities**, `contractVersion: 4`, IPC 3), paired with **`ios-decrypt-hub 2.1.0`** (**10 stable MCP tools**, **7 built-in/auto-updated AI reverse-engineering Skills**).
+- **Current release**: device package **v2.0.9** (**82 native capabilities**, `contractVersion: 4`, IPC 3), paired with **`ios-decrypt-hub 2.2.0`** (**12 stable MCP tools**, **7 built-in/auto-updated AI reverse-engineering Skills**).
 - **Agent-first positioning**: the desktop web panel is retired; desktop interaction is unified around MCP and CLI. The TrollStore edition is maintained independently at [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore).
 
 Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
@@ -23,7 +23,7 @@ Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.
 - [Capabilities and Engineering Safeguards](#capabilities-and-engineering-safeguards)
 - [Architecture and Component Responsibilities](#architecture-and-component-responsibilities)
 - [Quick Start](#quick-start)
-- [Connecting AI Agents: 10 MCP Tools and 7 Built-in Skills](#connecting-ai-agents-10-mcp-tools-and-7-built-in-skills)
+- [Connecting AI Agents: 12 MCP Tools and 7 Built-in Skills](#connecting-ai-agents-12-mcp-tools-and-7-built-in-skills)
 - [Common CLI Commands and Data Semantics](#common-cli-commands-and-data-semantics)
 - [Building from Source and Testing](#building-from-source-and-testing)
 - [Project Layout](#project-layout)
@@ -64,7 +64,7 @@ The live operation catalogue returned by `idh tools` / `idh_list_capabilities` i
 ```text
 Desktop PC   AI Agent (Claude Code / Codex / Cursor)
                  │  stdio MCP (10 stable tools + 7 built-in Skills)
-             idh CLI (cli/, PyPI ios-decrypt-hub 2.1.0)
+             idh CLI (cli/, PyPI ios-decrypt-hub 2.2.0)
                  │  USB (usbmux, recommended) or opt-in LAN HTTP (enabled in Manager)
                  ▼
 iOS Device   idhjd LaunchDaemon (fixed port 8088, 127.0.0.1 by default)
@@ -92,7 +92,7 @@ iOS Device   idhjd LaunchDaemon (fixed port 8088, 127.0.0.1 by default)
 - **iOS device**: Jailbroken iOS 15.0+:
   - **Rootless** (e.g., Dopamine) → install `iphoneos-arm64`
   - **RootHide** → install `iphoneos-arm64e` (**do not mix** architectures)
-- **Desktop**: Windows / macOS / Linux with Python 3.10+ and `ios-decrypt-hub 2.1.0`.
+- **Desktop**: Windows / macOS / Linux with Python 3.10+ and `ios-decrypt-hub 2.2.0`.
 - **Transport**: **USB** via usbmux is recommended (no LAN needed); alternatively enable **LAN** explicitly on the Manager **Connections** tab.
 
 ### Step 1: Install the Device Package & Enable Target Injection
@@ -101,8 +101,8 @@ iOS Device   idhjd LaunchDaemon (fixed port 8088, 127.0.0.1 by default)
    ```text
    https://ios.decrypthub.com/
    ```
-2. Install **`com.iosdecrypthub`** (current release `v2.0.8`). The single `.deb` installs and updates `idhjd`, Manager, Loader, Agent, and resources together—no manual dylib assembly required.
-   - You can also download the Rootless or RootHide `.deb` directly from the [v2.0.8 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8).
+2. Install **`com.iosdecrypthub`** (current release `v2.0.9`). The single `.deb` installs and updates `idhjd`, Manager, Loader, Agent, and resources together—no manual dylib assembly required.
+   - You can also download the Rootless or RootHide `.deb` directly from the [v2.0.9 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.9).
 3. Open **IOSDecryptHub** Manager on the phone:
    - Go to **Apps**, toggle injection on for your target app (saving persists scope without auto-killing running apps);
    - **Cold-launch or restart** the target app (explicitly from the app status page or manually).
@@ -152,11 +152,11 @@ claude mcp add ios-decrypt-hub -- idh mcp
 
 ---
 
-## Connecting AI Agents: 10 MCP Tools and 7 Built-in Skills
+## Connecting AI Agents: 12 MCP Tools and 7 Built-in Skills
 
-### Why 10 Fixed MCP Tools + Dynamic Discovery?
+### Why 12 Fixed MCP Tools + Dynamic Discovery?
 
-Target apps start, restart, and exit continuously. Flattening 82 dynamic process capabilities into top-level MCP tools would stale out client caches whenever an app changes state. Instead, `idh mcp` exposes **10 stable tools**: discovery inspects the live schema of the connected device/process, and invocation/composite tools execute exact operation names safely without bloating context.
+Target apps start, restart, and exit continuously. Flattening 82 dynamic process capabilities into top-level MCP tools would stale out client caches whenever an app changes state. Instead, `idh mcp` exposes **12 stable tools**: discovery inspects the live schema of the connected device/process, while invocation, composite, and PC-side trace-analysis tools execute safely without bloating context.
 
 | MCP Tool | Purpose |
 |---|---|
@@ -168,6 +168,8 @@ Target apps start, restart, and exit continuously. Flattening 82 dynamic process
 | `idh_batch_operations` | Executes 1..16 domain operations sequentially in one round-trip, sharing process generation and preserving every per-step `allow_mutation=true` gate |
 | `idh_process_snapshot` | Captures process status, diagnostics, and full settings snapshot bound to the process generation |
 | `idh_export_events` | Exports archived events across a fixed `seq` boundary into an atomic local JSON file with path, SHA-256, and range metadata |
+| `idh_pull_trace` | Drains all pages of a completed live/control QBDI trace (registers + optional `mem[]`) to an atomic local JSONL + `.meta.json` sidecar |
+| `idh_analyze_trace` | Pure PC-side VMP trace analyzer (`vmp` dispatcher/handler folding, S-box/white-box LUT & VM state hotspot detection; `slice` memory-aware backward taint slicing across `str→ldr`; `diff` differential trace divergence) |
 | `idh_list_skills` | Lists the 7 built-in/auto-updated iOS reverse-engineering Skills (local read-only; never contacts the phone) |
 | `idh_get_skill` | Reads the full playbook for a specific Skill by name (local read-only) |
 
@@ -285,7 +287,7 @@ src/session/            Sessions, Mach IPC, process-generation identity, and HTT
 src/loader.m            Static UIKit Filter injection Loader
 daemon/                 Persistent idhjd LaunchDaemon, SQLite archive, and idh.device/1 API
 app/                    Native Manager app (UIKit / Objective-C)
-cli/                    idh CLI, stdio MCP gateway, and 7 AI reverse-engineering Skills (PyPI 2.1.0)
+cli/                    idh CLI, stdio MCP gateway, and 7 AI reverse-engineering Skills (PyPI 2.2.0)
 contracts/              Authoritative idh.device/1 contract (synced byte-for-byte with CLI)
 vendor/                 Dobby / QBDI build scripts and third-party notes
 repo/                   Signed APT repository and release metadata
@@ -301,7 +303,7 @@ docs/                   Architecture, decoupling, hooks/tracing, Manager, listen
 - **Uninstall behavior**:
   - `remove`: stops daemons, clears icons/caches, and **preserves** `/private/var/db/idhjd-v1` and user injection scope;
   - `purge`: removes all history databases, configuration, and updater state (including `/rootfs` cleanup on RootHide).
-- **Contract & compatibility policy**: `v2.0.8` and `ios-decrypt-hub 2.1.0` evolve on the `2.x.y` contract (preferring `contractVersion: 4`) without automatic v1 protocol fallback. GitHub's `releases/latest` intentionally remains pointed at `v1.27.5` for legacy single-engine updater compatibility; always get the latest release from [v2.0.8 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8) or the APT repo.
+- **Contract & compatibility policy**: `v2.0.9` and `ios-decrypt-hub 2.2.0` evolve on the `2.x.y` contract (preferring `contractVersion: 4`) without automatic v1 protocol fallback. GitHub's `releases/latest` intentionally remains pointed at `v1.27.5` for legacy single-engine updater compatibility; always get the latest release from [v2.0.9 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.9) or the APT repo.
 - **Repository history**: this repository succeeded `IOSDecryptHubJB` on 2026-11-16, and `decrypthub/idh-cli` was merged into [`cli/`](cli/) on 2026-12-21. See [repository consolidation notes](docs/REPOSITORY_CONSOLIDATION_2026-11-16.md).
 
 ---

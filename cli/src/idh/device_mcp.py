@@ -274,6 +274,32 @@ class DeviceMCPServer:
                             resolve_unique_process=True,
                         )
                         result = mcp_result(payload, error=(payload.get("ok") is False))
+                    elif name == "idh_pull_trace":
+                        if args.get("allow_mutation") is not True:
+                            raise DeviceError("mutation_confirmation_required", "Local trace file write requires allow_mutation=true", status=400)
+                        payload = self.application.pull_live_trace(
+                            args["trace_id"],
+                            args["output"],
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                            force=args.get("force", False),
+                            page_size=args.get("page_size", 512),
+                            resolve_unique_process=True,
+                        )
+                        result = mcp_result(payload)
+                    elif name == "idh_analyze_trace":
+                        payload = self.application.analyze_trace(
+                            args["path"],
+                            mode=args.get("mode", "vmp"),
+                            other_path=args.get("other_path"),
+                            register=args.get("register"),
+                            mem_addr=args.get("mem_addr"),
+                            mem_size=args.get("mem_size", 8),
+                            before_seq=args.get("before_seq"),
+                            max_scan=args.get("max_scan", 16384),
+                            include_address_deps=args.get("include_address_deps", False),
+                        )
+                        result = mcp_result(payload)
                     elif name in {"idh_process_snapshot", "idh_export_events"}:
                         forwarded = dict(args)
                         allow_mutation = forwarded.pop("allow_mutation", False)
@@ -426,6 +452,29 @@ class DeviceMCPServer:
                     "sinceTsMs": {"type": "integer", "minimum": 0}, "untilTsMs": {"type": "integer", "minimum": 0},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_pull_trace", "description": "Drain all pages of a completed live/control QBDI trace (trace_live_read) into a local atomic JSONL file + .meta.json sidecar with SHA-256 so up to 65536 instructions (with registers and optional mem[]) stay on PC disk instead of flooding chat context. Requires allow_mutation=true for local file write.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["trace_id", "output", "allow_mutation"], "properties": {
+                    "trace_id": {"type": "string", "description": "Completed traceId from trace_live_arm / trace_control_arm"},
+                    "output": {"type": "string", "description": "Local destination JSONL path on PC"},
+                    "force": {"type": "boolean", "description": "Overwrite existing output file (default false)"},
+                    "page_size": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Instructions per trace_live_read page (default 512)"},
+                    "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
+                    "allow_mutation": _CONFIRMATION}},
+             "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_analyze_trace", "description": "Pure PC-side VMP trace analyzer over any pulled IDH JSONL/JSON trace (never contacts the phone). mode='vmp' detects indirect-branch VMP dispatchers, folds handler execution sequences, finds read-only lookup-table candidates (S-box/T-table/white-box AES), VM state register-file hotspots and crypto-density windows; mode='slice' performs memory-aware backward taint slicing from register or mem_addr across str->ldr hops; mode='diff' compares two traces (path vs other_path) reporting first PC divergence, first register/memory data divergence and divergent memory writes.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["path"], "properties": {
+                    "path": {"type": "string", "description": "Local trace JSONL/JSON file path"},
+                    "mode": {"type": "string", "enum": ["vmp", "slice", "diff"], "description": "Analysis mode (default 'vmp')"},
+                    "other_path": {"type": "string", "description": "Comparison trace file path (required for mode='diff')"},
+                    "register": {"type": "string", "description": "Seed register x0..x30/w0..w30/sp for mode='slice'"},
+                    "mem_addr": {"type": "string", "description": "Seed memory address (hex) for mode='slice'"},
+                    "mem_size": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Seed memory byte width for mode='slice' (default 8)"},
+                    "before_seq": {"type": "integer", "minimum": 0, "description": "Upper sequence bound for mode='slice'"},
+                    "max_scan": {"type": "integer", "minimum": 1, "maximum": 131072, "description": "Max backward instructions scanned in mode='slice' (default 16384)"},
+                    "include_address_deps": {"type": "boolean", "description": "Also taint base/index registers on memory ops in mode='slice' (default false)"}}},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}},
         ]
 
     @staticmethod

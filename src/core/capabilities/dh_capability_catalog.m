@@ -478,13 +478,13 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"read_file",
-            @"description": @"Read a sandbox file (Documents/Library/tmp) or read-only bundle Info.plist. Supports auto text/plist/hexdump preview or exact raw chunks via encoding='base64'|'hex' with offset/limit (up to 256KB per raw chunk; follow next_offset for larger files such as objc_export_data or spill_to_file outputs).",
+            @"description": @"Read a sandbox file (Documents/Library/tmp) or read-only bundle Info.plist. Supports auto text/plist/hexdump preview or exact raw chunks via encoding='base64'|'hex' with offset/limit (up to 1MB per base64 chunk / 512KB hex; follow next_offset for larger files such as objc_export_data or spill_to_file outputs).",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
                     @"path": @{@"type": @"string", @"description": @"Relative sandbox file path (Documents/Library/tmp) or 'Info.plist'"},
                     @"offset": @{@"type": @"integer", @"minimum": @0, @"description": @"Byte offset to start reading from (default 0)"},
-                    @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @524288, @"description": @"Max bytes to read (default 4096 for auto, 262144 for base64/hex; max 262144 raw / 524288 auto)"},
+                    @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @1048576, @"description": @"Max bytes to read (default 4096 for auto, 262144 for base64/hex; max 1048576 base64 / 524288 hex or auto)"},
                     @"encoding": @{@"type": @"string", @"enum": @[@"auto", @"base64", @"hex"], @"description": @"Output format: auto (default text/plist/hexdump), base64, or hex"},
                 },
                 @"required": @[@"path"],
@@ -685,10 +685,12 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"max_insns": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Recording budget 1..65536; default 256"},
                     @"max_ms":    @{@"type": @"number", @"minimum": @50, @"maximum": @30000, @"description": @"Wall-clock budget 50..30000 ms; default 3000. The first trace in a process pays QBDI JIT warmup (observed >800 ms on a real app), so a small budget can end with stop_reason=time-limit on the first call."},
                     @"sret_size": @{@"type": @"integer", @"minimum": @0, @"maximum": @65536, @"description": @"Optional ARM64 indirect-return buffer size (bytes) allocated and passed in x8 (sret) for functions returning std::string or large structs; returned as sretHex."},
-                    @"skip_insns": @{@"type": @"integer", @"minimum": @0, @"maximum": @1000000, @"description": @"Optional number of leading instructions to execute without recording before capturing up to max_insns."},
+                    @"skip_insns": @{@"type": @"integer", @"minimum": @0, @"maximum": @5000000, @"description": @"Optional number of leading matching instructions to execute without recording before capturing up to max_insns."},
                     @"start_pc": @{@"type": @"string", @"description": @"Optional hex/numeric PC address; do not record instructions until execution reaches start_pc."},
+                    @"only_at_pcs": @{@"type": @"array", @"maxItems": @16, @"description": @"Optional VMP checkpoint PC filter (up to 16 hex/numeric addresses); only instructions whose PC equals one of these addresses are recorded (e.g. VMP dispatcher br x8 / handler entries).", @"items": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}},
                     @"pc_ranges": @{@"type": @"array", @"maxItems": @16, @"description": @"Optional PC address filter ranges [{start, end}]; only instructions inside at least one [start, end) range are recorded.", @"items": @{@"type": @"object", @"required": @[@"start", @"end"], @"properties": @{@"start": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}, @"end": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}}}},
                     @"record_regs": @{@"type": @"boolean", @"description": @"Include x0..x15 and sp snapshots on each recorded instruction (default false)."},
+                    @"record_mem": @{@"type": @"boolean", @"description": @"Record per-instruction memory reads/writes [{op,addr,size,val}] via QBDI POSTINST for VMP memory-aware taint slicing and lookup-table analysis (default false)."},
                 },
             },
         },
@@ -786,10 +788,12 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"slot",@"normal_return"],@"properties":@{
             @"process_generation":@{@"type":@"string"},@"slot":@{@"type":@"integer",@"minimum":@0,@"maximum":@255},
             @"normal_return":@{@"type":@"boolean"},@"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},
-            @"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},@"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@1000000},
+            @"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},@"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@5000000},
             @"start_pc":@{@"type":@"string",@"description":@"Optional hex/numeric PC; do not record until PC hits start_pc"},
+            @"only_at_pcs":@{@"type":@"array",@"maxItems":@16,@"description":@"Optional VMP checkpoint PC filter (up to 16 hex/numeric addresses); record only when PC matches one of these checkpoints (e.g. VMP dispatcher br x8)",@"items":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}},
             @"pc_ranges":@{@"type":@"array",@"maxItems":@16,@"description":@"Optional [{start,end}] ranges; record only instructions inside these ranges",@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
             @"record_simd":@{@"type":@"boolean",@"description":@"Record q0_q31 SIMD registers per instruction (default true when max_insns<=16384, false above to avoid OOM)"},
+            @"record_mem":@{@"type":@"boolean",@"description":@"Record per-instruction memory reads/writes [{op,addr,size,val}] via QBDI POSTINST for VMP memory-aware taint slicing and lookup-table detection (default false)"},
             @"capture_callstack":@{@"type":@"boolean",@"description":@"Capture libunwind call stack at trace entry (default true; set false for VMP/CFI-less functions)"},
             @"thread_id":@{@"type":@"string"}}}},
         @{@"name":@"trace_live_read",@"description":@"Read pending/completed actual-call trace and bounded instruction pages, entry/exit CPU, original stack bytes, synchronous unwind and recording truncation. Does not execute the target. Native execution outside the target module is counted as opaque transfers.",
@@ -840,10 +844,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"slot"],@"properties":@{
             @"process_generation":@{@"type":@"string"},@"slot":@{@"type":@"integer",@"minimum":@0,@"maximum":@255},
             @"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},@"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},
-            @"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@1000000},
+            @"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@5000000},
             @"start_pc":@{@"type":@"string"},
+            @"only_at_pcs":@{@"type":@"array",@"maxItems":@16,@"items":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}},
             @"pc_ranges":@{@"type":@"array",@"maxItems":@16,@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
-            @"record_simd":@{@"type":@"boolean"},@"capture_callstack":@{@"type":@"boolean"},@"thread_id":@{@"type":@"string"}}}},
+            @"record_simd":@{@"type":@"boolean"},@"record_mem":@{@"type":@"boolean"},@"capture_callstack":@{@"type":@"boolean"},@"thread_id":@{@"type":@"string"}}}},
         @{@"name":@"get_control_trace_state",@"description":@"Read native-control preparation/calibration, retained roots/continuations and the shared eight-session budget. Does not install or execute anything.",@"inputSchema":@{@"type":@"object",@"properties":@{}}},
         @{@"name":@"run_control_selftest",@"description":@"Run owned real native C++/ObjC inside/outside catches, destructor/finally, observed setjmp/longjmp/siglongjmp, mask and 0-to-1 behavior, recursive root, adjacent native calls, retained disabled forwarding, recording budget and cancellation. force_breakpoints:true independently exercises the owned Mach checkpoint backend. Requires a fresh process with eight unused sessions and no async window; restart afterward. Business functions are not called.",@"inputSchema":@{@"type":@"object",@"required":@[@"process_generation"],@"properties":@{@"process_generation":@{@"type":@"string"},@"force_breakpoints":@{@"type":@"boolean"}}}}
     ]];

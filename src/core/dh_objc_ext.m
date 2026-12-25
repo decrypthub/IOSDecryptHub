@@ -923,8 +923,12 @@ NSDictionary *dh_objc_call_execute(NSDictionary *args) {
                 } @catch (NSException *ex) {
                     desc = [NSString stringWithFormat:@"<%@: %@ (description threw %@)>", retClass, retAddr, ex.name];
                 }
-                if (desc.length > 4096) desc = [[desc substringToIndex:4096] stringByAppendingString:@"…"];
+                NSUInteger fullLen = desc.length;
+                BOOL resultTruncated = (fullLen > 16384);
+                if (resultTruncated) desc = [[desc substringToIndex:16384] stringByAppendingString:@"…"];
                 out[@"result"] = desc ?: @"";
+                out[@"result_length"] = @(fullLen);
+                out[@"result_truncated"] = @(resultTruncated);
             }
         }
     } else if (rc == '^' || rc == '*') {

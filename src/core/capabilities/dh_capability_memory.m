@@ -1,6 +1,7 @@
 // memory domain: owns runtime behavior, independent of transport and clients.
 #import "dh_capability_domains.h"
 #import "dh_capability_common.h"
+#import <CoreFoundation/CoreFoundation.h>
 #import "analysis.h"
 #import "dh_vm_map.h"
 #import "dh_event.h"
@@ -105,6 +106,13 @@ static NSDictionary *tool_read_memory(NSDictionary *args) {
     return tool_ok(out);
 }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 // search_memory —— 在 [address, address+length) 搜索 pattern(hex) 或 string
 static NSDictionary *tool_search_memory(NSDictionary *args) {
     NSString *addrStr = args[@"address"];
@@ -114,15 +122,62 @@ static NSDictionary *tool_search_memory(NSDictionary *args) {
     uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
     size_t length = (size_t)lenNum.unsignedLongLongValue;
 
-    NSData *pat = nil;
-    if ([args[@"string"] isKindOfClass:NSString.class])
-        pat = [args[@"string"] dataUsingEncoding:NSUTF8StringEncoding];
-    else if ([args[@"pattern"] isKindOfClass:NSString.class])
-        pat = DHDataFromHex(args[@"pattern"]);
-    if (pat.length == 0) return tool_err(@"provide 'string' or 'pattern' (hex)");
+    const uint8_t xorKey = 0x5A;
+    uint8_t *maskedPat = NULL;
+    size_t patLen = 0;
+    AnalysisExcludeRange excludes[4];
+    int excludeCount = 0;
+
+    if ([args[@"string"] isKindOfClass:NSString.class]) {
+        NSString *str = args[@"string"];
+        const char *utf8 = str.UTF8String;
+        size_t slen = utf8 ? strlen(utf8) : 0;
+        if (slen > 0) {
+            maskedPat = malloc(slen);
+            if (!maskedPat) return tool_err(@"out of memory");
+            for (size_t i = 0; i < slen; i++) maskedPat[i] = (uint8_t)utf8[i] ^ xorKey;
+            patLen = slen;
+            excludes[excludeCount++] = (AnalysisExcludeRange){
+                (uint64_t)(uintptr_t)utf8, (uint64_t)(uintptr_t)utf8 + slen
+            };
+            const char *direct = CFStringGetCStringPtr((__bridge CFStringRef)str, kCFStringEncodingUTF8);
+            if (direct && direct != utf8) {
+                excludes[excludeCount++] = (AnalysisExcludeRange){
+                    (uint64_t)(uintptr_t)direct, (uint64_t)(uintptr_t)direct + slen
+                };
+            }
+        }
+    } else if ([args[@"pattern"] isKindOfClass:NSString.class]) {
+        // 直接把 hex 解码为 XOR 掩码字节，绝不在目标进程堆上构造原始未掩码 NSData 副本
+        NSString *hex = args[@"pattern"];
+        const char *s = hex.UTF8String;
+        size_t hlen = s ? strlen(s) : 0;
+        if (hlen >= 2) {
+            maskedPat = malloc(hlen / 2);
+            if (!maskedPat) return tool_err(@"out of memory");
+            int hi = -1;
+            for (size_t i = 0; i < hlen; i++) {
+                int nib = hex_nibble(s[i]);
+                if (nib < 0) continue;
+                if (hi < 0) {
+                    hi = nib;
+                } else {
+                    maskedPat[patLen++] = (uint8_t)((hi << 4) | nib) ^ xorKey;
+                    hi = -1;
+                }
+            }
+            if (patLen == 0) { free(maskedPat); maskedPat = NULL; }
+        }
+    }
+    if (!maskedPat || patLen == 0) {
+        free(maskedPat);
+        return tool_err(@"provide 'string' or 'pattern' (hex)");
+    }
 
     uint64_t hits[256];
-    int n = analysis_search_memory(addr, length, pat.bytes, pat.length, hits, 256);
+    int n = analysis_search_memory_masked(addr, length, maskedPat, patLen, xorKey,
+                                          excludes, excludeCount, hits, 256);
+    free(maskedPat);
     if (n < 0) return tool_err(@"invalid arguments");
     NSInteger ctxBytes = [args[@"context_bytes"] isKindOfClass:NSNumber.class]
         ? [args[@"context_bytes"] integerValue] : 0;
@@ -136,7 +191,7 @@ static NSDictionary *tool_search_memory(NSDictionary *args) {
         [arr addObject:addrHex];
         if (ctxBytes > 0) {
             uint64_t start = hits[i] > (uint64_t)ctxBytes ? (hits[i] - (uint64_t)ctxBytes) : hits[i];
-            size_t want = (size_t)((hits[i] - start) + MIN(pat.length, (NSUInteger)256) + (size_t)ctxBytes);
+            size_t want = (size_t)((hits[i] - start) + MIN(patLen, (size_t)256) + (size_t)ctxBytes);
             if (want > 512) want = 512;
             uint8_t buf[512];
             int got = analysis_read_memory(start, want, buf, sizeof(buf));

@@ -34,6 +34,12 @@ NSDictionary *DHQBDITraceFunctionEx(NSString *module, NSString *symbol, uint64_t
     const uint64_t *args, int argc, int maxInsns, int maxMs, NSArray *buffers,
     NSUInteger sretSize, uint64_t skipInsns, BOOL recordRegs,
     uint64_t startPc, const DHTracePcRange *pcRanges, unsigned pcRangeCount);
+// VMP 增强 replay：增加 recordMem（QBDI POSTINST 内存读写地址与值记录）及 onlyPcs（最多 16 个检查点 PC 过滤）。
+NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_t addr,
+    const uint64_t *args, int argc, int maxInsns, int maxMs, NSArray *buffers,
+    NSUInteger sretSize, uint64_t skipInsns, BOOL recordRegs, BOOL recordMem,
+    uint64_t startPc, const DHTracePcRange *pcRanges, unsigned pcRangeCount,
+    const uint64_t *onlyPcs, unsigned onlyPcCount);
 
 // 当前切片是否实际链接 QBDI；arm64e 链接启用 QBDI_PTRAUTH 的独立构建。
 BOOL DHQBDIAvailable(void);

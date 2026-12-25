@@ -46,7 +46,9 @@ cp "$BUILD/libQBDI.a" "$REPO/vendor/qbdi/lib/$ARCH/"
 done
 xcrun lipo -create "$REPO/vendor/qbdi/lib/arm64/libQBDI.a" \
   "$REPO/vendor/qbdi/lib/arm64e/libQBDI.a" -output "$REPO/vendor/qbdi/lib/libQBDI.a"
-xcrun lipo "$REPO/vendor/qbdi/lib/libQBDI.a" -verify_arch arm64 arm64e
+for arch in arm64 arm64e; do
+  xcrun lipo "$REPO/vendor/qbdi/lib/libQBDI.a" -verify_arch "$arch"
+done
 cp "$SRC"/include/QBDI/*.h "$REPO/vendor/qbdi/include/QBDI/"
 # Config.h 按静态/动态库分别生成；本仓链接 libQBDI.a，使用静态配置。
 python3 "$REPO/tools/qbdi_universal_config.py" \

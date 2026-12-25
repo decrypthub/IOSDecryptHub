@@ -80,7 +80,7 @@ static NSDictionary *tool_get_capabilities(NSDictionary *args) {
         @"hookABI": @{@"fixedGPRStackForwarding": @YES, @"maxStackBytes": @256, @"maxArguments": @32,
             @"CPostRequiresDeclaration": @YES, @"floatAggregatePost": @NO, @"exceptionUnwind": @NO},
         @"stackUnwind":@{@"backend":dh_unwind_available()?@"system-libunwind":@"unavailable",@"maxFrames":@(DH_STACK_MAX),@"thunkCFI":@YES,@"symbolication":@"deferred",@"scope":@"synchronous-native-thread; metadata gaps and budgets reported"},
-        @"liveTrace":@{@"maxSessions":@8,@"maxInstructions":@8192,@"maxPage":@256,@"originalThreadAndStack":@YES,@"budgetAction":@"stop recording; continue original",@"normalReturnRequired":@YES},
+        @"liveTrace":@{@"maxSessions":@8,@"maxInstructions":@65536,@"maxPage":@1024,@"originalThreadAndStack":@YES,@"budgetAction":@"stop recording; continue original",@"normalReturnRequired":@YES},
         @"nativeControlTrace":@{@"linked":@(DHLiveAvailable() && inlineAvailable),@"explicitPreparationRequired":@YES,@"defaultEnabled":@NO,@"sharedSessionBudget":@8,@"nativeABI":@"darwin-fixed-gpr",@"arbitrarySwiftABI":@NO,@"state":DHControlBackendState()},
         @"variant":        @(dh_variant_id(v)),
         @"variantLabel":   @(dh_variant_label(v)),

@@ -964,10 +964,10 @@ static NSString *dh_describe_object_depth(id obj, uint64_t addr, NSDictionary **
                 };
                 return [NSString stringWithFormat:@"NSArray(%lu @0x%llx)", (unsigned long)count, addr];
             }
-            NSUInteger shown = MIN(count, (NSUInteger)16);
+            NSUInteger shown = MIN(count, (NSUInteger)64);
             NSMutableArray *itemSnaps = [NSMutableArray arrayWithCapacity:shown];
             NSMutableArray *itemDescs = [NSMutableArray arrayWithCapacity:shown];
-            int childCap = MIN((int)cap, 256);
+            int childCap = MIN((int)cap, 512);
             for (NSUInteger i = 0; i < shown; i++) {
                 id item = arr[i];
                 uint64_t itemAddr = (uint64_t)(uintptr_t)(__bridge void *)item;
@@ -983,11 +983,12 @@ static NSString *dh_describe_object_depth(id obj, uint64_t addr, NSDictionary **
                 @"truncated": @(shown < count),
                 @"items": itemSnaps,
             };
+            NSUInteger joinedCap = MAX((NSUInteger)8192, MIN((NSUInteger)cap * 4, (NSUInteger)16384));
             NSMutableString *joined = [NSMutableString stringWithFormat:@"NSArray(%lu) [", (unsigned long)count];
             for (NSUInteger i = 0; i < itemDescs.count; i++) {
                 if (i > 0) [joined appendString:@", "];
                 [joined appendString:itemDescs[i]];
-                if (joined.length > 2000) { [joined appendString:@", …"]; break; }
+                if (joined.length > joinedCap) { [joined appendString:@", …"]; break; }
             }
             if (shown < count && ![joined hasSuffix:@"…"]) [joined appendFormat:@", …(+%lu)", (unsigned long)(count - shown)];
             [joined appendString:@"]"];
@@ -1006,11 +1007,11 @@ static NSString *dh_describe_object_depth(id obj, uint64_t addr, NSDictionary **
                 return [NSString stringWithFormat:@"NSDictionary(%lu @0x%llx)", (unsigned long)count, addr];
             }
             NSUInteger shown = 0;
-            NSMutableArray *entrySnaps = [NSMutableArray arrayWithCapacity:MIN(count, (NSUInteger)16)];
-            NSMutableArray *entryDescs = [NSMutableArray arrayWithCapacity:MIN(count, (NSUInteger)16)];
-            int childCap = MIN((int)cap, 256);
+            NSMutableArray *entrySnaps = [NSMutableArray arrayWithCapacity:MIN(count, (NSUInteger)64)];
+            NSMutableArray *entryDescs = [NSMutableArray arrayWithCapacity:MIN(count, (NSUInteger)64)];
+            int childCap = MIN((int)cap, 512);
             for (id key in dict) {
-                if (shown >= 16) break;
+                if (shown >= 64) break;
                 shown++;
                 NSString *keyText = [key isKindOfClass:[NSString class]] ? key
                                   : [key isKindOfClass:[NSNumber class]] ? [key stringValue]
@@ -1031,11 +1032,12 @@ static NSString *dh_describe_object_depth(id obj, uint64_t addr, NSDictionary **
                 @"truncated": @(shown < count),
                 @"entries": entrySnaps,
             };
+            NSUInteger joinedCap = MAX((NSUInteger)8192, MIN((NSUInteger)cap * 4, (NSUInteger)16384));
             NSMutableString *joined = [NSMutableString stringWithFormat:@"NSDictionary(%lu) {", (unsigned long)count];
             for (NSUInteger i = 0; i < entryDescs.count; i++) {
                 if (i > 0) [joined appendString:@", "];
                 [joined appendString:entryDescs[i]];
-                if (joined.length > 2000) { [joined appendString:@", …"]; break; }
+                if (joined.length > joinedCap) { [joined appendString:@", …"]; break; }
             }
             if (shown < count && ![joined hasSuffix:@"…"]) [joined appendFormat:@", …(+%lu)", (unsigned long)(count - shown)];
             [joined appendString:@"}"];

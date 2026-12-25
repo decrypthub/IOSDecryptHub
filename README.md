@@ -2,16 +2,16 @@
 
 **中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.0.8-1f6feb)
+![Version](https://img.shields.io/badge/version-v2.0.9-1f6feb)
 ![Platform](https://img.shields.io/badge/platform-iOS%2015%2B%20Rootless%20%7C%20RootHide-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.1.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.2.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **IOSDecryptHub（IDH）** 是面向 AI Agent 的 iOS 越狱运行时取证与逆向分析平台，支持 **iOS 15+ Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）**。
 
 手机端以**单个 `.deb` 整包**交付常驻服务 `idhjd`、原生 Manager App、注入 Loader 与目标进程内 Agent，通过统一的 `idh.device/1` 设备领域接口暴露采集、Hook、Trace、反汇编、内存、符号、文件与砸壳能力；电脑端 CLI（仓内 [`cli/`](cli/README.md)，PyPI 包 `ios-decrypt-hub`）将这些能力封装为**标准 stdio MCP、脚本化命令行与 7 套 AI 逆向 Skill**，直接交给 Claude Code、Codex、Cursor 等 AI Agent 驱动。
 
-- **当前版本**：设备整包 **v2.0.8**（**82 项原生能力**，`contractVersion: 4`，IPC 3），配套 CLI **`ios-decrypt-hub 2.1.0`**（**10 项稳定 MCP 工具**、**7 套内置/热更新 AI 逆向 Skill**）。
+- **当前版本**：设备整包 **v2.0.9**（**82 项原生能力**，`contractVersion: 4`，IPC 3），配套 CLI **`ios-decrypt-hub 2.2.0`**（**12 项稳定 MCP 工具**、**7 套内置/热更新 AI 逆向 Skill**）。
 - **Agent-First 定位**：电脑端不提供面向人类操作的 Web 面板，所有分析与逆向流程收敛为 MCP 与 CLI；巨魔版由独立仓库 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) 维护。
 
 同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
@@ -23,7 +23,7 @@
 - [核心能力与工程保障](#核心能力与工程保障)
 - [架构与组件职责](#架构与组件职责)
 - [快速开始](#快速开始)
-- [连接 AI Agent：10 项 MCP 工具与 7 套内置 Skill](#连接-ai-agent10-项-mcp-工具与-7-套内置-skill)
+- [连接 AI Agent：12 项 MCP 工具与 7 套内置 Skill](#连接-ai-agent12-项-mcp-工具与-7-套内置-skill)
 - [常用 CLI 命令与数据口径](#常用-cli-命令与数据口径)
 - [从源码构建与测试](#从源码构建与测试)
 - [项目结构](#项目结构)
@@ -64,7 +64,7 @@
 ```text
 电脑 PC    AI Agent (Claude Code / Codex / Cursor)
                │  stdio MCP (10 项稳定工具 + 7 套内置 Skill)
-           idh CLI (cli/, PyPI ios-decrypt-hub 2.1.0)
+           idh CLI (cli/, PyPI ios-decrypt-hub 2.2.0)
                │  USB (usbmux，推荐) 或 局域网 HTTP (Manager 显式开启)
                ▼
 手机 iOS   idhjd LaunchDaemon (固定端口 8088，默认仅监听 127.0.0.1)
@@ -92,7 +92,7 @@
 - **手机端**：越狱 iOS 15.0+ 设备：
   - **Rootless** 越狱（如 Dopamine）→ 安装 `iphoneos-arm64` 包
   - **RootHide** 越狱 → 安装 `iphoneos-arm64e` 包（两种架构**不可混装**）
-- **电脑端**：Windows / macOS / Linux，安装 Python 3.10+ 与 `ios-decrypt-hub 2.1.0`。
+- **电脑端**：Windows / macOS / Linux，安装 Python 3.10+ 与 `ios-decrypt-hub 2.2.0`。
 - **连接方式**：推荐数据线 **USB**（由 `idh` 通过 usbmux 转发，无需开启 LAN）；或先在手机 Manager 的 **连接** 页显式开启 **局域网**。
 
 ### 第 1 步：在越狱 iPhone 上安装整包并开启注入
@@ -101,8 +101,8 @@
    ```text
    https://ios.decrypthub.com/
    ```
-2. 搜索并安装 **`com.iosdecrypthub`**（当前版本 `v2.0.8`）。整包会一次性安装并同步 `idhjd`、Manager、Loader、Agent 与配套资源，无需手工拼装 dylib。
-   - 也可直接从 [v2.0.8 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8) 下载对应架构的 `.deb` 手动安装。
+2. 搜索并安装 **`com.iosdecrypthub`**（当前版本 `v2.0.9`）。整包会一次性安装并同步 `idhjd`、Manager、Loader、Agent 与配套资源，无需手工拼装 dylib。
+   - 也可直接从 [v2.0.9 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.9) 下载对应架构的 `.deb` 手动安装。
 3. 打开桌面上的 **IOSDecryptHub** Manager：
    - 切到 **应用** 页，打开目标 App 的注入开关（保存即持久化，不会自动杀掉正在运行的应用）；
    - **冷启动或重启**目标 App（可在应用详情页显式点击重启，或手动划掉重开）。
@@ -152,11 +152,11 @@ claude mcp add ios-decrypt-hub -- idh mcp
 
 ---
 
-## 连接 AI Agent：10 项 MCP 工具与 7 套内置 Skill
+## 连接 AI Agent：12 项 MCP 工具与 7 套内置 Skill
 
-### 为什么对外暴露 10 项固定 MCP 工具？
+### 为什么对外暴露 12 项固定 MCP 工具？
 
-目标 App 可能随时启动、重启或离线。如果把 82 项进程级能力直接铺成动态 MCP 工具，AI 客户端缓存的工具列表很容易失效。因此 IDH 通过 `idh mcp` 对外提供 **10 项长期稳定的工具**：由发现工具读取当前设备的实时能力 schema，再由调用/组合工具按精确操作名执行，既不污染模型上下文，又能感知任意在线进程的真实能力。
+目标 App 可能随时启动、重启或离线。如果把 82 项进程级能力直接铺成动态 MCP 工具，AI 客户端缓存的工具列表很容易失效。因此 IDH 通过 `idh mcp` 对外提供 **12 项长期稳定的工具**：由发现工具读取当前设备的实时能力 schema，再由调用/组合/离线轨迹分析工具按精确操作名执行，既不污染模型上下文，又能感知任意在线进程的真实能力。
 
 | MCP 工具 | 用途 |
 |---|---|
@@ -168,6 +168,8 @@ claude mcp add ios-decrypt-hub -- idh mcp
 | `idh_batch_operations` | 单次往返顺序执行 1..16 个领域操作，共享进程代际并严格保留每步 `allow_mutation=true` 写门禁 |
 | `idh_process_snapshot` | 拉取目标进程状态、诊断与完整设置快照（绑定进程代际） |
 | `idh_export_events` | 按固定 `seq` 边界分页归档事件并原子落盘为本地 JSON 文件，返回路径、SHA-256 与导出范围 |
+| `idh_pull_trace` | 分页拉取完整 `trace_live_read` QBDI 轨迹（含寄存器与可选 `mem[]` 访存记录）并原子落盘为本地 JSONL + `.meta.json` |
+| `idh_analyze_trace` | 纯 PC 侧 VMP 轨迹离线分析引擎：`vmp`（识别间接跳转 Dispatcher、折叠 Handler、发现 S-box/白盒查表 LUT、VM 状态区与加密密度窗口）、`slice`（跨 `str→ldr` 内存感知反向污点切片）与 `diff`（差异轨迹首分叉定位） |
 | `idh_list_skills` | 列出内置/热更新的 7 套 iOS 逆向取证 Skill（纯本机只读，不触达手机） |
 | `idh_get_skill` | 按名称读取指定逆向 Skill 的完整 Playbook（纯本机只读） |
 
@@ -285,7 +287,7 @@ src/session/            会话管理、Mach IPC、进程代际身份与资源 HT
 src/loader.m            静态 UIKit Filter 注入 Loader
 daemon/                 idhjd LaunchDaemon 常驻服务、SQLite 归档与 idh.device/1 API
 app/                    Manager 原生管理客户端（UIKit / Objective-C）
-cli/                    idh CLI、stdio MCP 网关与 7 套 AI 逆向 Skill（PyPI ios-decrypt-hub 2.1.0）
+cli/                    idh CLI、stdio MCP 网关与 7 套 AI 逆向 Skill（PyPI ios-decrypt-hub 2.2.0）
 contracts/              idh.device/1 权威设备领域合同（与 CLI 逐字节同步）
 vendor/                 Dobby / QBDI 等第三方依赖构建脚本与说明
 repo/                   签名 APT 仓库与发布元数据
@@ -301,7 +303,7 @@ docs/                   产品架构、解耦设计、Hook/Trace、Manager、监
 - **卸载与清理语义**：
   - `remove`（普通卸载）：停止服务、清理桌面图标与缓存，**保留** `/private/var/db/idhjd-v1` 历史库与用户注入 scope，重装后无缝衔接；
   - `purge`（彻底清除）：连同历史数据库、配置与更新状态全部清空（RootHide 同步清理 `/rootfs` 维护残留）。
-- **协议与兼容策略**：当前主线 `v2.0.8` 与 `ios-decrypt-hub 2.1.0` 按 `2.x.y` 合同（首选 `contractVersion: 4`）演进，不保留旧 v1 协议自动降级。GitHub 的 `releases/latest` 仍刻意保留指向 `v1.27.5` 以兼容旧单引擎更新器，最新版请直接查看 [v2.0.8 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.8) 或 APT 源。
+- **协议与兼容策略**：当前主线 `v2.0.9` 与 `ios-decrypt-hub 2.2.0` 按 `2.x.y` 合同（首选 `contractVersion: 4`）演进，不保留旧 v1 协议自动降级。GitHub 的 `releases/latest` 仍刻意保留指向 `v1.27.5` 以兼容旧单引擎更新器，最新版请直接查看 [v2.0.9 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.9) 或 APT 源。
 - **仓属历史**：2026-11-16 本仓承接原 `IOSDecryptHubJB` 越狱主线；2026-12-21 原 `decrypthub/idh-cli` 并入本仓 [`cli/`](cli/)，详见 [仓库整合说明](docs/REPOSITORY_CONSOLIDATION_2026-11-16.md)。
 
 ---

@@ -188,7 +188,8 @@ NSDictionary *dh_files_read_dict(NSString *relPath, NSUInteger offset, NSUIntege
         return nil;
     }
     if (limit == 0) limit = rawMode ? 262144 : 65536;
-    NSUInteger maxCap = rawMode ? (256 * 1024) : (512 * 1024);
+    // base64 encodes 4/3 (~1.33 MiB for 1 MiB raw, safely under 4 MiB transport limit); hex encodes 2x.
+    NSUInteger maxCap = [enc isEqualToString:@"base64"] ? (1024 * 1024) : (512 * 1024);
     if (limit > maxCap) limit = maxCap;
 
     int saved = dh_in_hook; dh_in_hook = 1;
