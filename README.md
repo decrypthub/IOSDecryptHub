@@ -6,6 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-iOS%2015%2B%20Rootless%20%7C%20RootHide-3ddc84)
 ![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.2.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+[![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
 **IOSDecryptHub（IDH）** 是面向 AI Agent 的 iOS 越狱运行时取证与逆向分析平台，支持 **iOS 15+ Rootless（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）**。
 
@@ -14,7 +15,7 @@
 - **当前版本**：设备整包 **v2.0.9**（**82 项原生能力**，`contractVersion: 4`，IPC 3），配套 CLI **`ios-decrypt-hub 2.2.0`**（**12 项稳定 MCP 工具**、**7 套内置/热更新 AI 逆向 Skill**）。
 - **Agent-First 定位**：电脑端不提供面向人类操作的 Web 面板，所有分析与逆向流程收敛为 MCP 与 CLI；巨魔版由独立仓库 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) 维护。
 
-同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
+同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [Telegram 交流群](https://t.me/decrypthubteam) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
 ---
 
@@ -350,7 +351,7 @@ docs/                   产品架构、解耦设计、Hook/Trace、Manager、监
 
 ## DecryptHub 生态
 
-- [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [Telegram 交流群](https://t.me/decrypthubteam)
 - [IOSDecryptHub 官网与签名 APT 源](https://ios.decrypthub.com/)
 - [IOSDecryptHubTrollStore（巨魔版）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
 - [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)

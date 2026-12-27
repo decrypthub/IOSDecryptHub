@@ -6,6 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-iOS%2015%2B%20Rootless%20%7C%20RootHide-3ddc84)
 ![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.2.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+[![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
 **IOSDecryptHub (IDH)** is an **Agent-first iOS jailbreak runtime forensics and reverse-analysis platform** for **iOS 15+ Rootless (`iphoneos-arm64`) and RootHide (`iphoneos-arm64e`)**.
 
@@ -14,7 +15,7 @@ A single `.deb` package installs and keeps in sync the persistent `idhjd` daemon
 - **Current release**: device package **v2.0.9** (**82 native capabilities**, `contractVersion: 4`, IPC 3), paired with **`ios-decrypt-hub 2.2.0`** (**12 stable MCP tools**, **7 built-in/auto-updated AI reverse-engineering Skills**).
 - **Agent-first positioning**: the desktop web panel is retired; desktop interaction is unified around MCP and CLI. The TrollStore edition is maintained independently at [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore).
 
-Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
+Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
 ---
 
@@ -350,7 +351,7 @@ docs/                   Architecture, decoupling, hooks/tracing, Manager, listen
 
 ## DecryptHub Ecosystem
 
-- [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub)
+- [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam)
 - [IOSDecryptHub site & signed APT repository](https://ios.decrypthub.com/)
 - [IOSDecryptHubTrollStore (TrollStore edition)](https://github.com/decrypthub/IOSDecryptHubTrollStore)
 - [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)
