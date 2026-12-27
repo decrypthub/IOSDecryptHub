@@ -84,7 +84,7 @@ idh skills                                          # List 7 built-in analysis s
 
 ## Docs & development
 
-- [Website & Docs](https://ios.decrypthub.com/docs.html) · [5-min Quickstart](cli/QUICKSTART.md) · [CLI Reference](cli/README.en.md)
+- [Website & Docs](https://ios.decrypthub.com/docs.html) · [5-min Quickstart](cli/QUICKSTART.en.md) · [CLI Reference](cli/README.en.md)
 - Architecture & internals: [docs/INDEX.md](docs/INDEX.md) · [Product Architecture](docs/PRODUCT_ARCHITECTURE.md) · [Hook & Trace Design](docs/HOOK_AND_TRACE_DESIGN.md) · [Listener Boundary](docs/LISTENER_BOUNDARY.md)
 - Build from source (macOS + Xcode + `dpkg`/`ldid`/`cmake`/`ninja`): run `tools/build_dobby_ios.sh` and `tools/build_qbdi_ios.sh`, then `make deb`. CLI tests: `cd cli && python -m pytest tests -q`.
 

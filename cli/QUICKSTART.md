@@ -1,5 +1,7 @@
 # IDH 5 分钟上手指南
 
+**中文** | [English](QUICKSTART.en.md)
+
 手机装插件，电脑装 `idh`，几分钟就能把 iOS 运行时分析能力接进 Claude Code、Codex 或 Cursor。
 
 ## 1. 手机端安装（iOS 15+ 越狱）
