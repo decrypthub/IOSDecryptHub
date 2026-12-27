@@ -13,7 +13,7 @@
 手机端以**单个 `.deb` 整包**交付常驻服务 `idhjd`、原生 Manager App、注入 Loader 与目标进程内 Agent，通过统一的 `idh.device/1` 设备领域接口暴露采集、Hook、Trace、反汇编、内存、符号、文件与砸壳能力；电脑端 CLI（仓内 [`cli/`](cli/README.md)，PyPI 包 `ios-decrypt-hub`）将这些能力封装为**标准 stdio MCP、脚本化命令行与 7 套 AI 逆向 Skill**，直接交给 Claude Code、Codex、Cursor 等 AI Agent 驱动。
 
 - **当前版本**：设备整包 **v2.0.9**（**82 项原生能力**，`contractVersion: 4`，IPC 3），配套 CLI **`ios-decrypt-hub 2.2.0`**（**12 项稳定 MCP 工具**、**7 套内置/热更新 AI 逆向 Skill**）。
-- **Agent-First 定位**：电脑端不提供面向人类操作的 Web 面板，所有分析与逆向流程收敛为 MCP 与 CLI；巨魔版由独立仓库 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) 维护。
+- **Agent-First 定位**：电脑端不提供面向人类操作的 Web 面板，所有分析与逆向流程收敛为 MCP 与 CLI；巨魔版 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) 已归档停止维护。
 
 同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [Telegram 交流群](https://t.me/decrypthubteam) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
@@ -327,7 +327,7 @@ docs/                   产品架构、解耦设计、Hook/Trace、Manager、监
 | `idh_list_processes` 返回空列表 | 这不代表设备离线。确认在手机 Manager 已为目标 App 打开注入开关，并且**重启**了目标 App（开启开关不会热注入已运行进程） |
 | 报错 `stale_generation` | 目标 App 已重启、PID/代际已更新，IDH 主动拒绝旧句柄以防误操作。重新调 `idh_list_processes` 或 `idh_quick_triage` 获取新 `processGeneration` 即可 |
 | 写操作报错 `mutation_confirmation_required` | CLI 命令追加 `--allow-mutation`，MCP 调用参数传入 `"allow_mutation": true` |
-| 安装 `.deb` 报架构不匹配 | Rootless 越狱必须安装 `iphoneos-arm64`，RootHide 必须安装 `iphoneos-arm64e`，两种包不可混装；巨魔设备请使用 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) |
+| 安装 `.deb` 报架构不匹配 | Rootless 越狱必须安装 `iphoneos-arm64`，RootHide 必须安装 `iphoneos-arm64e`，两种包不可混装；巨魔版 [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) 已归档停止维护（仅留历史版本） |
 
 ---
 
@@ -353,7 +353,7 @@ docs/                   产品架构、解耦设计、Hook/Trace、Manager、监
 
 - [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [Telegram 交流群](https://t.me/decrypthubteam)
 - [IOSDecryptHub 官网与签名 APT 源](https://ios.decrypthub.com/)
-- [IOSDecryptHubTrollStore（巨魔版）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
+- [IOSDecryptHubTrollStore（巨魔版，已归档停止维护）](https://github.com/decrypthub/IOSDecryptHubTrollStore)
 - [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)
 - [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 

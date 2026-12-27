@@ -13,7 +13,7 @@
 A single `.deb` package installs and keeps in sync the persistent `idhjd` daemon, native Manager app, injection Loader, and in-process Agent. On the device side, capabilities are exposed through a clean `idh.device/1` domain API. On the desktop side, the in-repo CLI ([`cli/`](cli/README.en.md), PyPI `ios-decrypt-hub`) turns all device capabilities into **standard stdio MCP, scriptable CLI commands, and 7 built-in AI reverse-engineering Skills** ready for Claude Code, Codex, Cursor, and other AI agents.
 
 - **Current release**: device package **v2.0.9** (**82 native capabilities**, `contractVersion: 4`, IPC 3), paired with **`ios-decrypt-hub 2.2.0`** (**12 stable MCP tools**, **7 built-in/auto-updated AI reverse-engineering Skills**).
-- **Agent-first positioning**: the desktop web panel is retired; desktop interaction is unified around MCP and CLI. The TrollStore edition is maintained independently at [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore).
+- **Agent-first positioning**: the desktop web panel is retired; desktop interaction is unified around MCP and CLI. The TrollStore edition ([IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore)) is archived and no longer maintained.
 
 Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam) · [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
@@ -327,7 +327,7 @@ docs/                   Architecture, decoupling, hooks/tracing, Manager, listen
 | `idh_list_processes` returns an empty list | The device is online, but no injected app is active. Verify the app is toggled on in Manager and **cold-restart** it (toggling scope does not hot-inject an already running process) |
 | Error `stale_generation` | The target app restarted and has a new PID/generation; IDH rejects stale handles on purpose. Call `idh_list_processes` or `idh_quick_triage` to get the current `processGeneration` |
 | Error `mutation_confirmation_required` | Add `--allow-mutation` in CLI commands or `"allow_mutation": true` in MCP tool arguments |
-| `.deb` architecture mismatch on install | Rootless requires `iphoneos-arm64`, RootHide requires `iphoneos-arm64e` (never mix); TrollStore devices must use [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) |
+| `.deb` architecture mismatch on install | Rootless requires `iphoneos-arm64`, RootHide requires `iphoneos-arm64e` (never mix); the TrollStore edition ([IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore)) is archived and unmaintained |
 
 ---
 
@@ -353,7 +353,7 @@ docs/                   Architecture, decoupling, hooks/tracing, Manager, listen
 
 - [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam)
 - [IOSDecryptHub site & signed APT repository](https://ios.decrypthub.com/)
-- [IOSDecryptHubTrollStore (TrollStore edition)](https://github.com/decrypthub/IOSDecryptHubTrollStore)
+- [IOSDecryptHubTrollStore (TrollStore edition, archived / unmaintained)](https://github.com/decrypthub/IOSDecryptHubTrollStore)
 - [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)
 - [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
