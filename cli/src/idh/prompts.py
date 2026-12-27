@@ -212,7 +212,15 @@ class PromptStore:
                     continue
                 name = item.get("name")
                 file_name = item.get("file")
-                if not isinstance(name, str) or not name or not isinstance(file_name, str):
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or "/" in name
+                    or "\\" in name
+                    or name.startswith(".")
+                    or ".." in name
+                    or not isinstance(file_name, str)
+                ):
                     continue
                 content = self._fetch_text(registry, file_name, timeout)
                 if content is None:

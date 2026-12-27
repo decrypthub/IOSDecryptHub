@@ -36,7 +36,10 @@ static NSMutableDictionary<NSNumber *, NSString *> *gFdPath = nil;
 static dispatch_semaphore_t gFdLock = nil;
 static void file_state_init(void) {
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ gFdPath = [NSMutableDictionary dictionary]; gFdLock = dispatch_semaphore_create(1); });
+    dispatch_once(&once, ^{
+        gFdLock = dispatch_semaphore_create(1);
+        gFdPath = [NSMutableDictionary dictionary];
+    });
 }
 
 static NSString *flags_desc(int flags) {
@@ -223,24 +226,29 @@ static int hooked_close(int fd) {
 static int (*orig_unlink)(const char *);
 static int hooked_unlink(const char *path) {
     int r = orig_unlink(path);
+    int saved = errno;
     if (!dh_in_hook && dh_is_app_file(path) && dh_capture_operation_enabled(DH_OP_FILE_UNLINK)) {
         dh_in_hook = 1; file_log(@"unlink", path, @"删除"); dh_in_hook = 0;
     }
+    errno = saved;
     return r;
 }
 
 static int (*orig_rename)(const char *, const char *);
 static int hooked_rename(const char *from, const char *to) {
     int r = orig_rename(from, to);
+    int saved = errno;
     if (!dh_in_hook && (dh_is_app_file(from) || dh_is_app_file(to)) && dh_capture_operation_enabled(DH_OP_FILE_RENAME)) {
         dh_in_hook = 1;
         file_log(@"rename", to, [NSString stringWithFormat:@"%s -> %s", from ?: "?", to ?: "?"]);
         dh_in_hook = 0;
     }
+    errno = saved;
     return r;
 }
 
 void dh_install_file_hooks(void) {
+    file_state_init();
     struct rebinding r[] = {
         {"open",   hooked_open,   (void **)&orig_open},
         {"write",  hooked_write,  (void **)&orig_write},

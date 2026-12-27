@@ -482,6 +482,14 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
     char tc = enc[0];
     memset(slot, 0, sizeof(*slot));
 
+    if (tc == '{' || tc == '(' || tc == '[') {
+        if (errOut) {
+            *errOut = [NSString stringWithFormat:@"%@: aggregate/struct parameter type '%s' is not supported by objc_call",
+                       fallbackLabel, enc];
+        }
+        return NO;
+    }
+
     if ([value isKindOfClass:[NSNull class]] || !value) {
         if (tc == 'd' || tc == 'f') {
             [inv setArgument:slot atIndex:(NSInteger)invIndex];
@@ -818,10 +826,12 @@ NSDictionary *dh_objc_call_execute(NSDictionary *args) {
         @"return_type": @(retEnc),
     } mutableCopy];
 
-    BOOL isInit = !isClassMethod && dh_sel_is_init_family(selName);
-    BOOL returnsOwned = dh_sel_returns_owned(selName);
-    // init 家族方法会消耗一次 self 引用计数；如果 receiver 来自句柄池，先 CFRetain 一次保持池内引用平衡。
-    if (isInit && receiverFromHandle && receiver) {
+    BOOL isObjectReturn = (rc == '@' || rc == '#');
+    BOOL isInit = !isClassMethod && isObjectReturn && dh_sel_is_init_family(selName);
+    BOOL returnsOwned = isObjectReturn && dh_sel_returns_owned(selName);
+    // init 家族方法会消耗一次 self 引用计数；无论是句柄还是裸地址，局部 ARC 变量 receiver
+    // 均持有一份强引用，调用前先 CFRetain 一次保证退出作用域时引用计数平衡。
+    if (isInit && receiver) {
         CFRetain((__bridge CFTypeRef)receiver);
     }
 

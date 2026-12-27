@@ -90,6 +90,11 @@ int analysis_disassemble_stub(uint64_t address, size_t max_bytes, const char *ar
 int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64_t func_end,
                                       char *reason_out, size_t reason_len);
 
+// 检查目标是否为 ARM64 x30 相对内联跳转表分发器（如 `ldr wN, [x30, wM, uxtw #2]; add x30, x30, wN, uxtw; ret`）
+// 或直接调用此类分发器的扁平化 VMP 入口（QBDI 重编译会改写 x30 指向 JIT 缓存，inline patch 会破坏内联表导致崩溃）。
+// 安全返回 0；检测到危险返回 -1 并在 reason_out 写入具体原因。
+int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t reason_len);
+
 // ============================================================
 // 符号 / 内存
 // ============================================================

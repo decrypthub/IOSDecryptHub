@@ -80,7 +80,9 @@ static NSSet *idh_running_names(void) {
             char comm[MAXCOMLEN + 1];
             memcpy(comm, procs[i].kp_proc.p_comm, MAXCOMLEN);
             comm[MAXCOMLEN] = '\0';
-            [names addObject:[NSString stringWithUTF8String:comm]];
+            NSString *name = [NSString stringWithUTF8String:comm]
+                ?: [[NSString alloc] initWithBytes:comm length:strlen(comm) encoding:NSISOLatin1StringEncoding];
+            if (name) [names addObject:name];
         }
     }
     free(procs);
@@ -232,11 +234,15 @@ static BOOL idh_uiopen(NSString *bundleID, NSString *execName) {
     NSString *root = idh_bootstrap_root();
     if (root.length > 1) [paths addObject:[root stringByAppendingPathComponent:@"usr/bin/uiopen"]];
     for (int i = 0; candidates[i]; i++) [paths addObject:[NSString stringWithUTF8String:candidates[i]]];
-    const char *tool = NULL;
+    char tool[PATH_MAX];
+    BOOL foundTool = NO;
     for (NSString *path in paths) {
-        if (access(path.fileSystemRepresentation, X_OK) == 0) { tool = path.fileSystemRepresentation; break; }
+        if ([path getFileSystemRepresentation:tool maxLength:sizeof(tool)] && access(tool, X_OK) == 0) {
+            foundTool = YES;
+            break;
+        }
     }
-    if (!tool) return NO;
+    if (!foundTool) return NO;
     char bid[256];
     if (![bundleID getCString:bid maxLength:sizeof(bid) encoding:NSUTF8StringEncoding]) return NO;
     pid_t pid = fork();

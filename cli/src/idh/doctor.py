@@ -26,7 +26,11 @@ def _endpoint_hint(endpoint: AppEndpoint) -> str | None:
     error = str(endpoint.properties.get("error") or "unreachable")
     if error == "contract_mismatch":
         return "Protocol mismatch: update IOSDecryptHub on iPhone (https://ios.decrypthub.com/) and run `idh update` on desktop."
-    if endpoint.connection_id.startswith("usb://"):
+    if (
+        endpoint.properties.get("transport") == "usb"
+        or endpoint.properties.get("usb_udid")
+        or endpoint.connection_id.startswith("usb://")
+    ):
         return "USB device not reachable on port 8088: check cable/trust prompt and verify IOSDecryptHub 2.0+ is installed on iPhone."
     return "Device unreachable: prefer `idh connect usb`, or enable LAN access in iPhone Manager and verify same-subnet IP:8088."
 

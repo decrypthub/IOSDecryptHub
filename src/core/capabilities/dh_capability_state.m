@@ -124,11 +124,13 @@ static NSDictionary *tool_get_diag(NSDictionary *args) {
     else if ([b isEqualToString:@"file"])    board = DH_DIAG_FILE;
     else if ([b isEqualToString:@"sys"])     board = DH_DIAG_SYS;
     else if ([b isEqualToString:@"dump"])    board = DH_DIAG_DUMP;
-    const char *txt = dh_diag_dump(board);
+    char *txt = dh_diag_dump_copy(board);
     const char *unh = dh_health_hook_unhooked();
+    NSString *diagStr = (txt && txt[0]) ? @(txt) : @"";
+    free(txt);
     return tool_ok(@{
         @"board":    [b isKindOfClass:NSString.class] ? b : @"all",
-        @"diag":     (txt && txt[0]) ? @(txt) : @"",
+        @"diag":     diagStr,
         @"unhooked": (unh && unh[0]) ? @(unh) : @"",
         @"pipeline": [[DHLogStore shared] pipelineStats],
     });

@@ -63,24 +63,47 @@ static NSData *kc_value_data(CFDictionaryRef dict) {
 }
 
 // 从 CopyMatching 的 result 里提取 data(可能是单个 CFData, 也可能是含 kSecValueData 的字典 / 数组)。
-static NSData *kc_extract_result_data(CFTypeRef result) {
+// kSecMatchLimitAll 返回数组时，合并提取所有含 data 的条目（带上限防 OOM），避免丢弃首条之后的明文。
+static NSData *kc_extract_result_data(CFTypeRef result, NSUInteger *itemCountOut) {
+    if (itemCountOut) *itemCountOut = 0;
     if (!result) return nil;
     CFTypeID tid = CFGetTypeID(result);
     if (tid == CFDataGetTypeID()) {
+        if (itemCountOut) *itemCountOut = 1;
         return (__bridge NSData *)result;
     }
     if (tid == CFDictionaryGetTypeID()) {
-        return kc_value_data((CFDictionaryRef)result);
+        NSData *d = kc_value_data((CFDictionaryRef)result);
+        if (d && itemCountOut) *itemCountOut = 1;
+        return d;
     }
     if (tid == CFArrayGetTypeID()) {
         NSArray *arr = (__bridge NSArray *)result;
+        NSMutableArray<NSData *> *parts = [NSMutableArray array];
         for (id item in arr) {
-            if ([item isKindOfClass:[NSData class]]) return item;
-            if ([item isKindOfClass:[NSDictionary class]]) {
+            if ([item isKindOfClass:[NSData class]]) {
+                [parts addObject:item];
+            } else if ([item isKindOfClass:[NSDictionary class]]) {
                 id v = ((NSDictionary *)item)[(__bridge NSString *)kSecValueData];
-                if ([v isKindOfClass:[NSData class]]) return v;
+                if ([v isKindOfClass:[NSData class]]) [parts addObject:v];
             }
         }
+        if (itemCountOut) *itemCountOut = parts.count;
+        if (parts.count == 0) return nil;
+        if (parts.count == 1) return parts[0];
+        NSMutableData *combined = [NSMutableData data];
+        const NSUInteger maxBytes = 65536;
+        for (NSUInteger idx = 0; idx < parts.count && combined.length < maxBytes; idx++) {
+            NSData *part = parts[idx];
+            if (idx > 0) {
+                const char sep[] = "\n---\n";
+                if (combined.length + sizeof(sep) - 1 <= maxBytes) [combined appendBytes:sep length:sizeof(sep) - 1];
+            }
+            NSUInteger remain = maxBytes - combined.length;
+            NSUInteger take = MIN(part.length, remain);
+            if (take > 0) [combined appendBytes:part.bytes length:take];
+        }
+        return combined;
     }
     return nil;
 }
@@ -100,14 +123,18 @@ static void kc_log(NSString *api, NSString *summary, NSData *input, NSData *outp
 
 // ---------- SecItemCopyMatching ----------
 static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
-static _Atomic int g_kc_internal;   // 面板/工具自己的枚举查询不记成 hook 事件
+static _Thread_local int g_kc_internal;   // 面板/工具自己的枚举查询不记成 hook 事件（按线程隔离，不误伤并发业务线程）
 
 static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     OSStatus st = orig_SecItemCopyMatching(query, result);
-    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_QUERY) &&
-        atomic_load_explicit(&g_kc_internal, memory_order_relaxed) == 0) {
-        NSData *out = (st == errSecSuccess && result) ? kc_extract_result_data(*result) : nil;
-        kc_log(@"SecItemCopyMatching", kc_summarize(query), nil, out ? [out copy] : nil, st);
+    if (dh_capture_operation_enabled(DH_OP_KEYCHAIN_QUERY) && g_kc_internal == 0) {
+        NSUInteger matchedCount = 0;
+        NSData *out = (st == errSecSuccess && result) ? kc_extract_result_data(*result, &matchedCount) : nil;
+        NSString *summary = kc_summarize(query);
+        if (matchedCount > 1) {
+            summary = [NSString stringWithFormat:@"%@ (matched=%lu)", summary, (unsigned long)matchedCount];
+        }
+        kc_log(@"SecItemCopyMatching", summary, nil, out ? [out copy] : nil, st);
     }
     return st;
 }
@@ -163,11 +190,11 @@ void dh_install_keychain_hooks(void) {
 // ============================================================
 // Hook 记录留给 App 真实调用, 否则每次刷新枚举都会在列表里多出一条 SecItemCopyMatching。
 static OSStatus kc_query(CFDictionaryRef q, CFTypeRef *result) {
-    atomic_fetch_add_explicit(&g_kc_internal, 1, memory_order_relaxed);
+    g_kc_internal++;
     OSStatus st = orig_SecItemCopyMatching
         ? orig_SecItemCopyMatching(q, result)
         : SecItemCopyMatching(q, result);
-    atomic_fetch_sub_explicit(&g_kc_internal, 1, memory_order_relaxed);
+    g_kc_internal--;
     return st;
 }
 
@@ -244,16 +271,26 @@ NSDictionary *dh_keychain_items(NSInteger limit) {
             st = kc_query((__bridge CFDictionaryRef)q, &result);
         }
         statuses[kc_class_short((__bridge CFTypeRef)classes[i])] = @(st);
-        if (st != errSecSuccess || !result) continue;
-        for (id entry in (__bridge NSArray *)result) {
-            if (items.count >= (NSUInteger)limit) break;
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
-            NSData *data = hasData ? [entry[(__bridge NSString *)kSecValueData] isKindOfClass:[NSData class]]
-                                       ? entry[(__bridge NSString *)kSecValueData] : nil
-                                   : nil;
+        if (st != errSecSuccess || !result) {
+            if (result) CFRelease(result);
+            continue;
+        }
+        if (CFGetTypeID(result) == CFArrayGetTypeID()) {
+            for (id entry in (__bridge NSArray *)result) {
+                if (items.count >= (NSUInteger)limit) break;
+                if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                NSData *data = hasData ? [entry[(__bridge NSString *)kSecValueData] isKindOfClass:[NSData class]]
+                                           ? entry[(__bridge NSString *)kSecValueData] : nil
+                                       : nil;
+                [items addObject:kc_item_dict(entry, data, (__bridge CFTypeRef)classes[i])];
+            }
+        } else if (CFGetTypeID(result) == CFDictionaryGetTypeID() && items.count < (NSUInteger)limit) {
+            NSDictionary *entry = (__bridge NSDictionary *)result;
+            NSData *data = hasData && [entry[(__bridge NSString *)kSecValueData] isKindOfClass:[NSData class]]
+                               ? entry[(__bridge NSString *)kSecValueData] : nil;
             [items addObject:kc_item_dict(entry, data, (__bridge CFTypeRef)classes[i])];
         }
-        if (result) CFRelease(result);
+        CFRelease(result);
     }
     return @{@"ok": @YES, @"items": items, @"statuses": statuses, @"count": @(items.count)};
 }

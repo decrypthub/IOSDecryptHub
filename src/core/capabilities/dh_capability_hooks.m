@@ -193,10 +193,8 @@ static NSDictionary *dh_install_hook_ex(NSDictionary *args, dh_hook_kind kind, c
     if (options.target_image[0]) out[@"target_image"] = @(options.target_image);
     out[@"capture_return"] = @(options.capture_return); out[@"capture_after"] = @(options.capture_after);
     out[@"capture_multi"] = @(options.capture_multi); out[@"capture_ret_multi"] = @(options.capture_ret_multi);
-    out[@"describe_max_bytes"] = @(options.describe_max_bytes);
-    out[@"spill_to_file"] = @(options.spill_to_file != 0);
-    out[@"capture_callstack"] = @(options.disable_callstack == 0);
-    out[@"max_hits"] = @(options.max_hits);
+    out[@"describe_max_bytes"] = @(options.describe_max_bytes); out[@"spill_to_file"] = @(options.spill_to_file != 0);
+    out[@"capture_callstack"] = @(options.disable_callstack == 0); out[@"max_hits"] = @(options.max_hits);
     out[@"sample_every"] = @(options.sample_every ?: 1);
     if (options.arg_contains[0]) out[@"arg_contains"] = @(options.arg_contains);
     if (options.ptr_arg >= 0) {
@@ -291,6 +289,29 @@ static NSDictionary *tool_hook_import(NSDictionary *args) {
 
 // hook_inline — 对任意函数装只读内联 hook (Dobby)。复用 thunk 表做入口快照 + 尾调用原函数。
 // 目标可以是 module+symbol，也可以是绝对地址；对静态链接/模块内自研函数同样有效。
+static BOOL dh_parse_thread_id_arg(id raw, uint64_t *out) {
+    if (!raw) return NO;
+    if ([raw isKindOfClass:NSNumber.class]) {
+        if (CFGetTypeID((__bridge CFTypeRef)raw) == CFBooleanGetTypeID()) return NO;
+        long long sv = [raw longLongValue];
+        if (sv < 0) return NO;
+        *out = (uint64_t)sv;
+        return YES;
+    }
+    if ([raw isKindOfClass:NSString.class]) {
+        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length == 0 || [s hasPrefix:@"-"]) return NO;
+        const char *c = s.UTF8String;
+        char *end = NULL;
+        unsigned long long v = strtoull(c, &end, 0);
+        if (end == c || (end && *end != '\0')) return NO;
+        *out = (uint64_t)v;
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL dh_parse_addr_arg(id raw, uint64_t *out) {
     if (!raw) return NO;
     if ([raw isKindOfClass:NSNumber.class]) { *out = [raw unsignedLongLongValue]; return YES; }
@@ -536,6 +557,11 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
                 checkAddr, imgPath.lastPathComponent ?: imgPath ?: @"unknown"]);
         }
 
+        if (![args[@"allow_vmp_hazard"] boolValue]) {
+            char vmpReason[512] = {0};
+            if (analysis_check_vmp_dispatcher_hazard(checkAddr, vmpReason, sizeof(vmpReason)) != 0)
+                return tool_err([NSString stringWithFormat:@"refusing high-risk VMP inline hook: %s", vmpReason]);
+        }
         if (haveAi) {
             if (ai.has_function && ai.function_start && ai.function_start != ai.normalized_address) {
                 uint64_t funcRva = loadBase ? (ai.function_start - loadBase) : 0;
@@ -630,7 +656,12 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     uint64_t target = 0, original = 0, thread = 0;
     if (!isControl && !dh_thunk_live_target([args[@"slot"] intValue], &target, &original))
         return tool_err(@"slot must be an enabled Inline hook in this process");
-    if (args[@"thread_id"] && (![args[@"thread_id"] isKindOfClass:NSString.class] || !dh_parse_addr_arg(args[@"thread_id"], &thread)))
+    if (!isControl && target && ![args[@"allow_vmp_hazard"] boolValue]) {
+        char vmpReason[512] = {0};
+        if (analysis_check_vmp_dispatcher_hazard(target, vmpReason, sizeof(vmpReason)) != 0)
+            return tool_err([NSString stringWithFormat:@"refusing QBDI live trace on VMP x30-dispatcher hazard: %s", vmpReason]);
+    }
+    if (args[@"thread_id"] && !dh_parse_thread_id_arg(args[@"thread_id"], &thread))
         return tool_err(@"invalid thread_id");
     BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (maxInsns <= 16384);
     BOOL recordMem = args[@"record_mem"] ? [args[@"record_mem"] boolValue] : NO;
@@ -694,6 +725,11 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
     DHTracePcRange traceRanges[16];
     for (unsigned ri = 0; ri < rCount; ri++) { traceRanges[ri].start = rStarts[ri]; traceRanges[ri].end = rEnds[ri]; }
 
+    if (addr && ![args[@"allow_vmp_hazard"] boolValue]) {
+        char vmpReason[512] = {0};
+        if (analysis_check_vmp_dispatcher_hazard(addr, vmpReason, sizeof(vmpReason)) != 0)
+            return tool_err([NSString stringWithFormat:@"refusing QBDI trace_function on VMP x30-dispatcher hazard: %s", vmpReason]);
+    }
     NSDictionary *res = DHQBDITraceFunctionVmp(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"],
                                                sretSize, skipInsns, recordRegs, recordMem, startPc, rCount ? traceRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
     return [res[@"ok"] boolValue] ? tool_ok(res) : tool_err(res[@"error"] ?: @"QBDI trace failed");
@@ -718,24 +754,15 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
     NSMutableArray *arr = [NSMutableArray array];
     for (int i = 0; i < n; i++) {
         NSMutableDictionary *h = [@{
-            @"slot":    @(info[i].slot),
-            @"kind":    info[i].kind == DH_HOOK_METHOD ? @"method"
-                     : (info[i].kind == DH_HOOK_INLINE ? @"inline" : @"import"),
-            @"name":    info[i].name ? @(info[i].name) : @"",
-            @"hits":    @(info[i].hits),
-            @"hits_since_install": @(info[i].hits_since_install),
-            @"max_hits": @(info[i].max_hits),
-            @"sample_every": @(info[i].sample_every ?: 1),
-            @"auto_paused": info[i].auto_paused ? @YES : @NO,
-            @"partial": info[i].auto_paused ? @YES : @NO,
-            @"spill_to_file": info[i].spill_to_file ? @YES : @NO,
-            @"capture_callstack": info[i].capture_callstack ? @YES : @NO,
-            @"risky_target": info[i].risky_target ? @YES : @NO,
-            @"enabled": info[i].enabled ? @YES : @NO,
-            @"retired": info[i].retired ? @YES : @NO,
-            @"capture_return": info[i].capture_return ? @YES : @NO,
-            @"capture_after":  info[i].capture_after ? @YES : @NO,
-            @"capture_multi":  info[i].capture_multi[0] ? @(info[i].capture_multi) : @"",
+            @"slot": @(info[i].slot), @"kind": info[i].kind == DH_HOOK_METHOD ? @"method" : (info[i].kind == DH_HOOK_INLINE ? @"inline" : @"import"),
+            @"name": info[i].name ? @(info[i].name) : @"", @"hits": @(info[i].hits),
+            @"hits_since_install": @(info[i].hits_since_install), @"max_hits": @(info[i].max_hits),
+            @"sample_every": @(info[i].sample_every ?: 1), @"auto_paused": info[i].auto_paused ? @YES : @NO,
+            @"partial": info[i].auto_paused ? @YES : @NO, @"spill_to_file": info[i].spill_to_file ? @YES : @NO,
+            @"capture_callstack": info[i].capture_callstack ? @YES : @NO, @"risky_target": info[i].risky_target ? @YES : @NO,
+            @"enabled": info[i].enabled ? @YES : @NO, @"retired": info[i].retired ? @YES : @NO,
+            @"capture_return": info[i].capture_return ? @YES : @NO, @"capture_after": info[i].capture_after ? @YES : @NO,
+            @"capture_multi": info[i].capture_multi[0] ? @(info[i].capture_multi) : @"",
             @"capture_ret_multi": info[i].capture_ret_multi[0] ? @(info[i].capture_ret_multi) : @"",
         } mutableCopy];
         if (info[i].arg_contains[0]) h[@"arg_contains"] = @(info[i].arg_contains);
@@ -802,14 +829,9 @@ static NSDictionary *tool_unhook(NSDictionary *args) {
         note = @"Import hook recording stopped (soft unhook; hard_unhook_supported=false). Call relaunch_app to restore original GOT bindings.";
     }
     NSMutableDictionary *res = [@{
-        @"slot": slot,
-        @"enabled": @NO,
-        @"hard": hard ? @YES : @NO,
-        @"kind": @(kind),
-        @"hard_unhook_supported": hardSupported ? @YES : @NO,
-        @"restored": restored ? @YES : @NO,
-        @"retired": retired ? @YES : @NO,
-        @"relaunch_required_to_clear": relaunchRequired ? @YES : @NO,
+        @"slot": slot, @"enabled": @NO, @"hard": hard ? @YES : @NO, @"kind": @(kind),
+        @"hard_unhook_supported": hardSupported ? @YES : @NO, @"restored": restored ? @YES : @NO,
+        @"retired": retired ? @YES : @NO, @"relaunch_required_to_clear": relaunchRequired ? @YES : @NO,
         @"note": note,
     } mutableCopy];
     if (isInline && riskyTarget) {

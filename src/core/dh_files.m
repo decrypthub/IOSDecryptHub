@@ -207,10 +207,9 @@ NSDictionary *dh_files_read_dict(NSString *relPath, NSUInteger offset, NSUIntege
             if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"不能预览目录"}];
             return nil;
         }
-        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:abs error:nil];
-        unsigned long long total = attrs ? [(NSNumber *)attrs[NSFileSize] unsignedLongLongValue] : 0;
         NSData *data = [NSData dataWithContentsOfFile:abs options:NSDataReadingMappedIfSafe error:err];
         if (!data) return nil;
+        unsigned long long total = (unsigned long long)data.length;
         if (offset > data.length) {
             if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"offset 超过文件长度"}];
             return nil;
@@ -257,8 +256,11 @@ NSDictionary *dh_files_read_dict(NSString *relPath, NSUInteger offset, NSUIntege
                                                                               error:nil];
                 if (xmlData.length) {
                     BOOL xmlTrunc = xmlData.length > limit;
-                    NSData *xmlSlice = xmlTrunc ? [xmlData subdataWithRange:NSMakeRange(0, limit)] : xmlData;
-                    text = [[NSString alloc] initWithData:xmlSlice encoding:NSUTF8StringEncoding];
+                    NSUInteger xmlLen = xmlTrunc ? limit : xmlData.length;
+                    for (NSUInteger trim = 0; trim < 4 && xmlLen > trim && !text; trim++) {
+                        NSData *xmlSlice = [xmlData subdataWithRange:NSMakeRange(0, xmlLen - trim)];
+                        text = [[NSString alloc] initWithData:xmlSlice encoding:NSUTF8StringEncoding];
+                    }
                     if (text) {
                         format = @"plist_xml";
                         truncated = xmlTrunc;
@@ -268,7 +270,15 @@ NSDictionary *dh_files_read_dict(NSString *relPath, NSUInteger offset, NSUIntege
         }
         if (!text) {
             BOOL asText = !dh_files_looks_binary(slice) || dh_files_text_ext(name);
-            text = asText ? [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding] : nil;
+            if (asText) {
+                text = [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding];
+                if (!text && truncated && slice.length > 0) {
+                    for (NSUInteger trim = 1; trim < 4 && slice.length > trim && !text; trim++) {
+                        NSData *trimmed = [slice subdataWithRange:NSMakeRange(0, slice.length - trim)];
+                        text = [[NSString alloc] initWithData:trimmed encoding:NSUTF8StringEncoding];
+                    }
+                }
+            }
         }
         if (!text) {
             format = @"hex";

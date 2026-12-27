@@ -389,7 +389,9 @@ static NSString *diag_text(NSInteger board) {
     NSString *hs = (hsum && hsum[0]) ? [NSString stringWithUTF8String:hsum] : nil;
     [t appendFormat:@"健康摘要: %@\n", hs ?: @"正常"];
     [t appendFormat:@"---- 事件时间线 (%@) ----\n", board < 0 ? @"全部板块" : @"本板块"];
-    NSString *timeline = [NSString stringWithUTF8String:dh_diag_dump((int)board)];
+    char *rawDiag = dh_diag_dump_copy((int)board);
+    NSString *timeline = rawDiag ? ([NSString stringWithUTF8String:rawDiag] ?: @"") : @"";
+    free(rawDiag);
     [t appendString:timeline ?: @""];
     [t appendString:@"==== END ====\n"];
     return t;
@@ -677,7 +679,12 @@ static void handle_connection(int fd) {
     }
     if (!gotHeader) { close(fd); return; }
 
-    NSString *req = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
+    const void *he = memmem(buf.bytes, buf.length, "\r\n\r\n", 4);
+    if (!he) { close(fd); return; }
+    NSUInteger headerLen = (NSUInteger)((const char *)he - (const char *)buf.bytes) + 4;
+    NSData *headerData = [NSData dataWithBytesNoCopy:(void *)buf.bytes length:headerLen freeWhenDone:NO];
+    NSString *req = [[NSString alloc] initWithData:headerData encoding:NSUTF8StringEncoding]
+        ?: [[NSString alloc] initWithData:headerData encoding:NSISOLatin1StringEncoding];
     if (!req) { close(fd); return; }
     NSArray *lines = [req componentsSeparatedByString:@"\r\n"];
     if (lines.count == 0) { close(fd); return; }
@@ -708,25 +715,32 @@ static void handle_connection(int fd) {
     // 读取请求体(POST import 等需要): 头部已在 buf 中(以 \r\n\r\n 分隔), 按 Content-Length 补齐剩余字节。
     NSString *reqBody = @"";
     if ([method isEqualToString:@"POST"]) {
-        const void *he = memmem(buf.bytes, buf.length, "\r\n\r\n", 4);
-        if (he) {
-            NSUInteger headerLen = (const char *)he - (const char *)buf.bytes + 4;
-            NSUInteger clen = 0;
-            for (NSString *line in lines) {
-                if ([[line lowercaseString] hasPrefix:@"content-length:"])
-                    { clen = (NSUInteger)[[line substringFromIndex:15] integerValue]; break; }
+        NSUInteger clen = 0;
+        for (NSString *line in lines) {
+            if (line.length == 0) break;
+            if ([[line lowercaseString] hasPrefix:@"content-length:"]) {
+                NSString *val = [[line substringFromIndex:15] stringByTrimmingCharactersInSet:
+                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                char *endp = NULL;
+                long long parsedLen = strtoll(val.UTF8String ?: "", &endp, 10);
+                if (endp == NULL || *endp != '\0' || parsedLen < 0) {
+                    send_text(fd, 400, @"invalid content-length");
+                    close(fd);
+                    return;
+                }
+                clen = (NSUInteger)MIN((unsigned long long)parsedLen, (unsigned long long)DH_HTTP_MAX_BODY);
+                break;
             }
-            if (clen > DH_HTTP_MAX_BODY) clen = DH_HTTP_MAX_BODY;
-            NSMutableData *bodyData = [NSMutableData dataWithBytes:(const char *)buf.bytes + headerLen
-                                                           length:buf.length - headerLen];
-            while (bodyData.length < clen) {
-                ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-                if (n < 0) { if (errno == EINTR) continue; break; }
-                if (n == 0) break;
-                [bodyData appendBytes:tmp length:(NSUInteger)n];
-            }
-            if (bodyData.length) reqBody = [[NSString alloc] initWithData:bodyData encoding:NSUTF8StringEncoding] ?: @"";
         }
+        NSMutableData *bodyData = [NSMutableData dataWithBytes:(const char *)buf.bytes + headerLen
+                                                       length:buf.length - headerLen];
+        while (bodyData.length < clen) {
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+            if (n < 0) { if (errno == EINTR) continue; break; }
+            if (n == 0) break;
+            [bodyData appendBytes:tmp length:(NSUInteger)n];
+        }
+        if (bodyData.length) reqBody = [[NSString alloc] initWithData:bodyData encoding:NSUTF8StringEncoding] ?: @"";
     }
 
     @try {

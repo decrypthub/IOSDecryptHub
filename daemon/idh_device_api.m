@@ -52,6 +52,33 @@ static NSArray *device_definitions(void) {
         @{@"name":@"stop_app",@"description":@"Explicitly stop one installed application after exact executable ownership checks. Optional processGenerations fences the observed process set; never restarts or shells out.",@"inputSchema":@{@"type":@"object",@"required":@[@"bundleId"],@"additionalProperties":@NO,@"properties":@{@"bundleId":@{@"type":@"string"},@"processGenerations":@{@"type":@"array",@"maxItems":@32,@"uniqueItems":@YES,@"items":@{@"type":@"string"}}}}},
         @{@"name":@"get_session_settings",@"description":@"Read persisted device-session limits and revision.",@"inputSchema":@{@"type":@"object",@"additionalProperties":@NO,@"properties":@{}}},
         @{@"name":@"set_session_settings",@"description":@"Persist device-session limits using the observed revision; never change injection or application capture settings.",@"inputSchema":@{@"type":@"object",@"required":@[@"revision",@"deviceSession"],@"additionalProperties":@NO,@"properties":@{@"revision":@{@"type":@"string"},@"deviceSession":@{@"type":@"object"}}}},
+        @{@"name":@"oop_memory_read",@"description":@"Mode-0 out-of-process root Mach memory read (mach_vm_read_overwrite) up to 256 KiB without dylib injection.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid",@"addr",@"size"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"addr":@{@"type":@"string",@"pattern":@"^0x[0-9a-fA-F]{1,16}$"},
+              @"size":@{@"type":@"integer",@"minimum":@1,@"maximum":@262144},
+          }}},
+        @{@"name":@"oop_scan_crypto",@"description":@"Mode-0 out-of-process Mach VM scan for live AES-128/256 key schedules, crypto constants, and 16KB-512KB high-entropy white-box LUTs without injection.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"max_regions":@{@"type":@"integer",@"minimum":@1,@"maximum":@1024},
+              @"max_hits":@{@"type":@"integer",@"minimum":@1,@"maximum":@128},
+          }}},
+        @{@"name":@"oop_sample_threads",@"description":@"Mode-0 out-of-process ARM64 thread_get_state PC/LR/SP hotspot sampler to locate VMP dispatchers with zero __TEXT modification.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"samples":@{@"type":@"integer",@"minimum":@1,@"maximum":@100},
+              @"interval_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@100},
+          }}},
+        @{@"name":@"oop_hw_watch",@"description":@"Mode-0 out-of-process ARM64 hardware execution/data breakpoint via idhjd Mach exception port and ARM_DEBUG_STATE64 (zero __TEXT patch, zero x30 corruption).",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid",@"addr"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"addr":@{@"type":@"string",@"pattern":@"^0x[0-9a-fA-F]{1,16}$"},
+              @"mode":@{@"type":@"string",@"enum":@[@"x",@"r",@"w",@"rw"]},
+              @"width":@{@"type":@"integer",@"minimum":@1,@"maximum":@8},
+              @"max_hits":@{@"type":@"integer",@"minimum":@1,@"maximum":@128},
+              @"duration_ms":@{@"type":@"integer",@"minimum":@50,@"maximum":@10000},
+          }}},
     ];
 }
 
@@ -59,7 +86,7 @@ NSArray<NSDictionary *> *IDHDeviceOperations(void) {
     static NSArray *operations;static dispatch_once_t once;
     dispatch_once(&once, ^{
     NSMutableArray *out = [NSMutableArray new];
-    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings"]];
+    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings",@"oop_memory_read",@"oop_scan_crypto",@"oop_sample_threads",@"oop_hw_watch"]];
     for(NSDictionary *d in device_definitions())
         [out addObject:@{@"name":d[@"name"],@"description":d[@"description"],@"inputSchema":IDHCapabilityStrictSchema(d[@"inputSchema"]),
             @"readOnly":[reads containsObject:d[@"name"]]?@YES:@NO,@"requiresProcess":@NO,@"origin":@"device"}];

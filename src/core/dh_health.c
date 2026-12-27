@@ -148,6 +148,27 @@ const char *dh_diag_dump(int board) {
     return g_diag_out;
 }
 
+char *dh_diag_dump_copy(int board) {
+    pthread_mutex_lock(&g_lock);
+    g_diag_out[0] = '\0';
+    size_t pos = 0;
+    if (board >= 0 && board < DH_DIAG_BOARD_COUNT) {
+        dump_one_board(board, &pos);
+    } else {
+        for (int b = 0; b < DH_DIAG_BOARD_COUNT; b++) {
+            if (g_diag_count[b] == 0) continue;
+            char hdr[64];
+            int n = snprintf(hdr, sizeof(hdr), "==== [%s] ====\n", kBoardName[b]);
+            if (n > 0 && pos + (size_t)n + 1 < sizeof(g_diag_out)) { memcpy(g_diag_out + pos, hdr, (size_t)n); pos += (size_t)n; }
+            dump_one_board(b, &pos);
+        }
+    }
+    g_diag_out[pos] = '\0';
+    char *copy = strdup(g_diag_out);
+    pthread_mutex_unlock(&g_lock);
+    return copy;
+}
+
 const char *dh_health_hook_unhooked(void) {
     return g_hook_names;   // 只读; 拼接发生在 hook_fail 的锁内, 读取时是稳定字符串
 }

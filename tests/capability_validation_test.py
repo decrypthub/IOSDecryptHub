@@ -48,8 +48,11 @@ fixture = r'''
 static unsigned executions;
 static BOOL throwInsideRPC;
 static const char *dh_diag_dump_fixture(__unused int board){return "controlled diagnostic";}
+static char *dh_diag_dump_copy_fixture(__unused int board){return strdup("controlled diagnostic");}
 static const char *dh_unhooked_fixture(void){return "";}
+__attribute__((unused)) static const void *_dh_keep_diag_ref = (const void *)&dh_diag_dump_fixture;
 #define dh_diag_dump dh_diag_dump_fixture
+#define dh_diag_dump_copy dh_diag_dump_copy_fixture
 #define dh_health_hook_unhooked dh_unhooked_fixture
 @interface DHLogStore : NSObject
 + (instancetype)shared;
@@ -96,7 +99,7 @@ static id validValue(NSDictionary *schema){
 }
 int main(void){@autoreleasepool{
  if(PROBE_ONLY){NSDictionary *r=[DHCapabilityDispatcher execute:@"get_diag" arguments:@{@"board":NSNull.null}];NSData *json=[NSJSONSerialization dataWithJSONObject:r options:0 error:NULL];fwrite(json.bytes,1,json.length,stdout);putchar(10);return [r[@"error"][@"code"] isEqual:@"invalid_arguments"]?0:1;}
- NSMutableArray *definitions=[[DHCapabilityDispatcher operations] mutableCopy];[definitions addObjectsFromArray:IDHDeviceOperations()];CHECK(definitions.count==95);
+ NSMutableArray *definitions=[[DHCapabilityDispatcher operations] mutableCopy];[definitions addObjectsFromArray:IDHDeviceOperations()];CHECK(definitions.count==99);
  unsigned invalidCases=0;
  for(NSDictionary *definition in definitions){
   NSDictionary *schema=definition[@"inputSchema"];NSDictionary *valid=validValue(schema);

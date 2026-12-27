@@ -21,7 +21,7 @@ from typing import Any
 
 from .device_api import DeviceClient, DeviceError, validate_catalogue
 from .archive_policy import ARCHIVE_BUDGET
-from .archive_export import export_archive_file
+from .archive_export import export_archive_file, publish_temp_file
 from .trace_analysis import (
     analyze_vmp_rows,
     diff_trace_rows,
@@ -45,6 +45,80 @@ class ProcessTarget:
 
     def arguments(self) -> dict[str, Any]:
         return {"bundleId": self.bundle_id, "processGeneration": self.generation}
+
+
+_HANDLE_STR_RE = re.compile(r"^h_\d+_[0-9a-fA-F]{6,}$")
+_OBJC_ALLOWED_TYPED_ARG_KINDS = frozenset({
+    "nsstring", "cstr", "nsdata_b64", "nsdata", "handle", "ptr",
+    "int", "uint", "double", "bool", "null", "nil", "selector", "class", "block",
+})
+
+
+def _guard_objc_call_args(args: dict[str, Any]) -> None:
+    """Strong-typed guard & validator for `objc_call.args`:
+    1. Rejects accidental bare IDH handle_id strings (`h_<n>_<hex>`) unless `allow_bare_handle_string=True`.
+    2. Validates typed arg objects (`{"type": "nsstring"|"cstr"|"nsdata_b64"|"handle"|"ptr"|"null"|"block"|...}`)
+       before marshalling to the iOS runtime so bad types/base64/pointers never crash the target app.
+    """
+    allow_bare = args.get("allow_bare_handle_string") is True
+    call_args = args.get("args")
+    if not isinstance(call_args, list):
+        return
+    for idx, item in enumerate(call_args):
+        if isinstance(item, str) and not allow_bare and _HANDLE_STR_RE.match(item):
+            raise DeviceError(
+                "invalid_arguments",
+                f"objc_call args[{idx}] looks like a bare IDH handle_id ({item!r}); passing it as a plain string "
+                "marshals it as NSString* and can crash the target app. Wrap it as "
+                f'{{"type":"handle","value":{json.dumps(item)}}} '
+                "(or set allow_bare_handle_string=true if you intentionally want a literal NSString).",
+                {"path": f"$.args[{idx}]", "handleId": item},
+            )
+        if isinstance(item, dict) and "type" in item:
+            kind = str(item.get("type") or "").lower()
+            if kind not in _OBJC_ALLOWED_TYPED_ARG_KINDS:
+                raise DeviceError(
+                    "invalid_arguments",
+                    f"objc_call args[{idx}] has unsupported typed arg kind {kind!r}; "
+                    f"allowed: {sorted(_OBJC_ALLOWED_TYPED_ARG_KINDS)}",
+                    {"path": f"$.args[{idx}].type", "kind": kind},
+                )
+            val = item.get("value")
+            if kind == "handle":
+                if not isinstance(val, str) or not val:
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] handle requires non-empty string value",
+                                      {"path": f"$.args[{idx}].value"})
+            elif kind in {"nsstring", "cstr", "selector", "class"}:
+                if not isinstance(val, str):
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires string value",
+                                      {"path": f"$.args[{idx}].value"})
+            elif kind in {"nsdata_b64", "nsdata"}:
+                if not isinstance(val, str):
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires base64 string value",
+                                      {"path": f"$.args[{idx}].value"})
+                try:
+                    base64.b64decode(val.encode("ascii"), validate=True)
+                except Exception as exc:
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] invalid base64 for {kind}: {exc}",
+                                      {"path": f"$.args[{idx}].value"}) from exc
+            elif kind == "ptr":
+                if isinstance(val, str):
+                    try:
+                        int(val, 0)
+                    except ValueError as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] ptr must be hex/int string or int",
+                                          {"path": f"$.args[{idx}].value"}) from exc
+                elif type(val) is not int or val < 0:
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] ptr must be non-negative int or hex string",
+                                      {"path": f"$.args[{idx}].value"})
+            elif kind in {"int", "uint"}:
+                if type(val) is not int or (kind == "uint" and val < 0):
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires integer value",
+                                      {"path": f"$.args[{idx}].value"})
+            elif kind == "bool":
+                if type(val) is not bool:
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] bool requires boolean value",
+                                      {"path": f"$.args[{idx}].value"})
 
 
 class ApplicationService:
@@ -232,6 +306,8 @@ class ApplicationService:
         if entry["readOnly"] is False and allow_mutation is not True:
             raise DeviceError("mutation_confirmation_required", "Explicit confirmation is required", {
                 "operation": operation})
+        if operation == "objc_call":
+            _guard_objc_call_args(args)
         return self.client.call(operation, args)
 
     def process_snapshot(self, bundle_id: str, section: str, *, generation: str | None = None,
@@ -372,12 +448,17 @@ class ApplicationService:
         return {"events": sorted(events, key=lambda e: e["seq"], reverse=True), "coverage": coverage}
 
     @staticmethod
+    def _validate_output_path(output: str | Path) -> Path:
+        if isinstance(output, str):
+            if not output.strip():
+                raise DeviceError("invalid_arguments", "output path must be a non-empty string")
+        elif not isinstance(output, Path):
+            raise DeviceError("invalid_arguments", "output path must be a path or string")
+        return Path(output).expanduser().resolve()
+
+    @staticmethod
     def _publish_temp_file(temporary: Path, destination: Path, *, force: bool) -> None:
-        if force:
-            os.replace(temporary, destination)
-        else:
-            os.link(temporary, destination)
-            temporary.unlink()
+        publish_temp_file(temporary, destination, force=force)
 
     def dump_memory_to_file(self, address: str | int, size: int, output: str | Path, *,
                             bundle_id: str | None = None, generation: str | None = None,
@@ -397,7 +478,7 @@ class ApplicationService:
         if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 262144:
             raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 262144")
 
-        destination = Path(output).expanduser().resolve()
+        destination = self._validate_output_path(output)
         if destination.exists() and not force:
             raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
         target = self.select_process(bundle_id, generation)
@@ -453,6 +534,10 @@ class ApplicationService:
                 os.fsync(handle.fileno())
             self._publish_temp_file(temporary, destination, force=force)
             temporary = None
+        except FileExistsError as error:
+            raise DeviceError("output_exists", f"Output appeared during dump: {destination}") from error
+        except OSError as error:
+            raise DeviceError("file_write_failed", str(error)) from error
         finally:
             if temporary is not None:
                 try:
@@ -480,7 +565,7 @@ class ApplicationService:
             raise DeviceError("invalid_arguments", "remote_path is required")
         if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 1048576:
             raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 1048576")
-        destination = Path(output).expanduser().resolve()
+        destination = self._validate_output_path(output)
         if destination.exists() and not force:
             raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
         target = self.select_process(bundle_id, generation)
@@ -523,6 +608,10 @@ class ApplicationService:
                 os.fsync(handle.fileno())
             self._publish_temp_file(temporary, destination, force=force)
             temporary = None
+        except FileExistsError as error:
+            raise DeviceError("output_exists", f"Output appeared during pull: {destination}") from error
+        except OSError as error:
+            raise DeviceError("file_write_failed", str(error)) from error
         finally:
             if temporary is not None:
                 try:
@@ -977,23 +1066,23 @@ class ApplicationService:
             raise DeviceError("invalid_arguments", "trace_id must be a non-empty string")
         if type(page_size) is not int or not 1 <= page_size <= 1024:
             raise DeviceError("invalid_arguments", "page_size must be an integer in 1..1024")
-        dest = Path(output).expanduser()
+        dest = self._validate_output_path(output)
         if dest.exists() and not force:
             raise DeviceError("output_exists", f"Output file already exists: {dest} (pass force=true to overwrite)")
-        if bundle_id is None and generation is None and resolve_unique_process:
-            target = self.select_process(None, None)
-        else:
-            target = self.select_process(bundle_id, generation)
+        if not resolve_unique_process and (not bundle_id or not generation):
+            raise DeviceError("process_generation_required", "Pass an observed bundleId and processGeneration")
+        target = self.select_process(bundle_id, generation)
 
         offset = 0
         pages = 0
         total_written = 0
         first_meta: dict[str, Any] | None = None
-        dest.parent.mkdir(parents=True, exist_ok=True)
         hasher = hashlib.sha256()
-        fd, tmp_name = tempfile.mkstemp(prefix=".idh-trace-", suffix=".jsonl.tmp", dir=str(dest.parent))
-        tmp_path = Path(tmp_name)
+        tmp_path: Path | None = None
         try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".idh-trace-", suffix=".jsonl.tmp", dir=str(dest.parent))
+            tmp_path = Path(tmp_name)
             with os.fdopen(fd, "wb") as handle:
                 while True:
                     page = self.invoke(
@@ -1032,13 +1121,18 @@ class ApplicationService:
                     offset = next_offset
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, dest)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+            self._publish_temp_file(tmp_path, dest, force=force)
+            tmp_path = None
+        except FileExistsError as error:
+            raise DeviceError("output_exists", f"Output appeared during trace pull: {dest}") from error
+        except OSError as error:
+            raise DeviceError("file_write_failed", str(error)) from error
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         digest = hasher.hexdigest()
         meta_path = Path(str(dest) + ".meta.json")
@@ -1052,9 +1146,24 @@ class ApplicationService:
             "pages": pages,
             "sha256": digest,
         }
-        meta_tmp = Path(str(meta_path) + ".tmp")
-        meta_tmp.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(meta_tmp, meta_path)
+        meta_tmp: Path | None = None
+        try:
+            mfd, mtmp_name = tempfile.mkstemp(prefix=".idh-trace-meta-", suffix=".json.tmp", dir=str(dest.parent))
+            meta_tmp = Path(mtmp_name)
+            with os.fdopen(mfd, "w", encoding="utf-8") as mf:
+                mf.write(json.dumps(meta_payload, ensure_ascii=False, indent=2))
+                mf.flush()
+                os.fsync(mf.fileno())
+            os.replace(meta_tmp, meta_path)
+            meta_tmp = None
+        except OSError as error:
+            raise DeviceError("file_write_failed", str(error)) from error
+        finally:
+            if meta_tmp is not None:
+                try:
+                    meta_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return {
             "ok": True,
             "traceId": trace_id,
@@ -1083,6 +1192,7 @@ class ApplicationService:
         before_seq: int | None = None,
         max_scan: int = 16384,
         include_address_deps: bool = False,
+        track_simd: bool = False,
     ) -> dict[str, Any]:
         """Run local PC-side VMP analysis (dispatcher/LUT/crypto, memory-aware backward slice, or diff)."""
         if mode not in {"vmp", "slice", "diff"}:
@@ -1103,6 +1213,7 @@ class ApplicationService:
                     before_seq=before_seq,
                     max_scan=max_scan,
                     include_address_deps=include_address_deps,
+                    track_simd=track_simd,
                 )
             except ValueError as exc:
                 raise DeviceError("invalid_arguments", str(exc)) from exc
@@ -1120,3 +1231,14 @@ class ApplicationService:
             "otherPath": str(other_path),
             **diff_trace_rows(rows, rows_b),
         }
+
+    @staticmethod
+    def analyze_binary(path: str | Path) -> dict[str, Any]:
+        """Run local PC-side ELF/Mach-O VMP static analysis (x30 dispatchers, indirect branches, syscalls, white-box LUTs)."""
+        try:
+            from .binary_vmp import analyze_binary_vmp
+            return {"ok": True, **analyze_binary_vmp(path)}
+        except ImportError as exc:
+            raise DeviceError("missing_dependency", f"analyze-binary requires optional packages (capstone/pyelftools): {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise DeviceError("binary_analysis_error", str(exc)) from exc

@@ -278,6 +278,19 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_trace.add_argument("--before-seq", type=int, help="upper sequence bound for --mode slice")
     analyze_trace.add_argument("--max-scan", type=int, default=16384, help="max backward instructions scanned in --mode slice")
     analyze_trace.add_argument("--include-address-deps", action="store_true", help="also taint memory base/index registers in --mode slice")
+    analyze_trace.add_argument("--track-simd", action="store_true", help="also propagate taint through NEON/ARMv8-crypto vector registers (v0..v31/q0..q31)")
+
+    analyze_bin = subparsers.add_parser("analyze-binary", help="run local PC-side offline ELF/Mach-O VMP & crypto static indexer (x30 dispatchers, white-box LUTs, syscalls)")
+    analyze_bin.add_argument("path", help="local Mach-O or ELF ARM64 binary path")
+
+    emu_run = subparsers.add_parser("emu-run", help="execute an ARM64 function offline in Unicorn with optional VMP trace & live AES key-schedule scanning")
+    emu_run.add_argument("path", help="local Mach-O or ELF ARM64 binary path")
+    emu_run.add_argument("target", help="symbol name or hex address to invoke")
+    emu_run.add_argument("--args", default="[]", help="JSON list of integer register args x0..x7 (default [])")
+    emu_run.add_argument("--max-insns", type=int, default=2000000, help="instruction budget (default 2000000)")
+    emu_run.add_argument("--trace-out", help="optional JSONL output path to save executed instructions (+ memory accesses)")
+    emu_run.add_argument("--record-mem", action="store_true", help="record memory reads/writes in --trace-out")
+    emu_run.add_argument("--tracer-pid", type=int, default=0, help="synthetic TracerPid returned by /proc/self/status")
     return parser
 
 
@@ -643,18 +656,22 @@ def _run_call(args: argparse.Namespace) -> int:
                     result = service.quick_triage(
                         bundle_id=bundle_arg,
                         generation=gen_arg,
-                        event_limit=int(tool_arguments.get("event_limit", 10)),
-                        include_images=bool(tool_arguments.get("include_images", True)),
-                        image_limit=int(tool_arguments.get("image_limit", 25)),
                     )
                 elif canonical_host_op == "read_memory_chain":
+                    addr_arg = tool_arguments.get("address")
+                    if addr_arg is None and tool_arguments.get("image"):
+                        img_name = str(tool_arguments["image"])
+                        img_off = tool_arguments.get("image_offset")
+                        addr_arg = f"{img_name}+{img_off}" if img_off is not None else img_name
+                    strip_pac_arg = tool_arguments.get(
+                        "stripPac",
+                        tool_arguments.get("strip_pac", True),
+                    )
                     result = service.read_memory_chain(
-                        address=tool_arguments.get("address"),
-                        image=tool_arguments.get("image"),
-                        image_offset=tool_arguments.get("image_offset"),
+                        addr_arg,
                         offsets=tool_arguments.get("offsets"),
-                        size=int(tool_arguments.get("size", 64)),
-                        strip_pac=bool(tool_arguments.get("strip_pac", True)),
+                        size=tool_arguments.get("size", 64),
+                        strip_pac=strip_pac_arg,
                         bundle_id=bundle_arg,
                         generation=gen_arg,
                     )
@@ -663,7 +680,7 @@ def _run_call(args: argparse.Namespace) -> int:
                         steps=tool_arguments.get("steps"),
                         bundle_id=bundle_arg,
                         generation=gen_arg,
-                        allow_mutation=bool(args.allow_mutation or tool_arguments.get("allow_mutation")),
+                        allow_mutation=(args.allow_mutation is True or tool_arguments.get("allow_mutation") is True),
                         stop_on_error=bool(tool_arguments.get("stop_on_error", True)),
                         resolve_unique_process=True,
                     )
@@ -1175,12 +1192,51 @@ def _run_analyze_trace(args: argparse.Namespace) -> int:
             before_seq=args.before_seq,
             max_scan=args.max_scan,
             include_address_deps=args.include_address_deps,
+            track_simd=bool(getattr(args, "track_simd", False)),
         )
     except DeviceError as error:
         _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
         return 1
     _print_json(result, args)
     return 0
+
+
+def _run_analyze_binary(args: argparse.Namespace) -> int:
+    try:
+        result = ApplicationService.analyze_binary(args.path)
+    except DeviceError as error:
+        _print_json({"ok": False, "error": {"code": error.code, "message": error.message}}, args)
+        return 1
+    _print_json(result, args)
+    return 0
+
+
+def _run_emu_run(args: argparse.Namespace) -> int:
+    try:
+        from .emu_workbench import Arm64EmuWorkbench
+        parsed_args = json.loads(args.args)
+        if not isinstance(parsed_args, list):
+            raise ValueError("--args must be a JSON array of integers")
+        emu = Arm64EmuWorkbench(args.path, tracer_pid=args.tracer_pid)
+        res = emu.run_call(
+            args.target,
+            [int(x, 0) if isinstance(x, str) else int(x) for x in parsed_args],
+            max_insns=args.max_insns,
+            record_trace=bool(args.trace_out),
+            record_mem=bool(args.record_mem),
+        )
+        rows = res.pop("traceRows", [])
+        if args.trace_out:
+            out_p = Path(args.trace_out).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+            res["tracePath"] = str(out_p)
+            res["traceCount"] = len(rows)
+        _print_json({"ok": True, **res}, args)
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": {"code": "emu_run_error", "message": str(exc)}}, args)
+        return 1
 
 
 def _run_auto_update(args: argparse.Namespace) -> None:
@@ -1248,6 +1304,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_pull_trace(args)
         if args.command == "analyze-trace":
             return _run_analyze_trace(args)
+        if args.command == "analyze-binary":
+            return _run_analyze_binary(args)
+        if args.command == "emu-run":
+            return _run_emu_run(args)
     except ValueError as exc:
         print(f"idh: {exc}", file=sys.stderr)
         return 2

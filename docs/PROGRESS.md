@@ -1,3 +1,59 @@
+# 2026-12-27 IDH VMP 架构重构与 Mac + 双越狱真机全链路闭环验证（Rootless iPhone X + RootHide iPhone 11 全绿）
+
+- **M1 统一 PC 侧 VMP 引擎与 MCP 闭环（`cli/src/idh/vmp_core/`、`cli/src/idh/device_mcp.py`）**：
+  - 将 PC 侧 VMP 分析与仿真核心收敛为 8 模块包 `cli/src/idh/vmp_core/`（含离线 `stdio_server.py`），经 `ADH/AndroidDecryptHub/cli/scripts/sync_vmp_core.py --check` 保持与 ADH 逐字节一致（`PARITY_OK files=8`），原顶层模块保留兼容重导出；原生暴露全部 9 个 `vmp_*` MCP 工具（CLI-local MCP 工具 12→21，含 Claude Code / ACP 黑盒闭环自测驱动补齐的 `vmp_disasm`、`.data.rel.ro` `R_AARCH64_RELATIVE` 重定位表静态还原、ARM64/Darwin syscall 符号名、`hook_pcs` 零开销断点+指针解引用、`memoryMap`/密钥区域标注、`handlerDisasm` 与 `vmp_probe_crypto` 多参/反调试敏感性探测），支持传 `pid` 走 Mode-0 `oop_memory_read` 回退。
+  - **实测真 Mach-O 修复**：在 Xcode 实编 `libidhvmp_bench.dylib` 上发现 Mach-O `__TEXT,__const` 继承 `__TEXT` 段 `initprot` 执行位导致 `ro_sections()` 漏扫白盒表；已修正 `_load_macho()` 严格按 `S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS` 判定代码节并纳入 `__DATA_CONST`，实测精确检出 `x30`（4 states/4 blocks）、151,552B 白盒 LUT、`br`、ARMv8 加密页与 3 程序聚类。
+- **M4 `idhjd` Mode-0 零注入 Mach 观测 + Keep-Alive SDK + 强类型 `objc_call`（`daemon/idhjd-entitlements.plist`、`daemon/idh_oop_observer.{h,inc.m}`、`daemon/idh_device_api.m`、`daemon/idh_session_service.m`、`cli/src/idh/device_api.py`、`cli/src/idh/application.py`）**：
+  - `idhjd-entitlements.plist` 增补 `task_for_pid-allow` 与 `com.apple.system-task-ports`；`idh_oop_observer.{h,inc.m}` 实现 4 项零注入根级只读观测（`oop_memory_read`/`oop_scan_crypto`/`oop_sample_threads`/`oop_hw_watch`），在 `idh_session_service.m` 置于 `stateQueue` 外执行，设备操作 13→17（总能力 95→99）。
+  - **Mac 编译与双真机实测发现并根治的 5 项真实问题**：
+    1. `dh_thunk.m`：补回前次审计误删的 `g_pending_options` 声明，并将 `dh_self_image_init` 限定为 `mh->filetype == MH_DYLIB` 消除 `hook_runtime_test` 自过滤失败；
+    2. `tests/capability_validation_test.py`：补齐 `dh_diag_dump_copy` 测试桩消除 `-Werror,-Wunused-function`；
+    3. `idh_oop_observer.inc.m`：改用现代 `mach_port_mod_refs` 替代已废弃 `mach_port_destroy`（`-Wall -Wextra -Werror` 零警告），放开非共享缓存 `__TEXT,__const`（`< 0x180000000`）扫描使活体 `oop_scan_crypto` 检出 151KB 白盒表，并在 ARM64e 改用硬件 `xpaci`（`__builtin_ptrauth_strip`）修复 iOS `T0SZ=25` `[63:39]` PAC 位截断；
+    4. `tests/vmp_benchmark/src/vmp_l2_x30_wb.c` & `vmp_l3_vm.c`：适配 ARM64e `blraaz` 与 `__builtin_ptrauth_strip`，消除 iPhone 11 `arm64e` PAC `SIGSEGV`；
+    5. `tests/device_service_test.py` / `device_api_contract_test.m` / `capability_validation_test.py` 同步 17/99 能力数。
+  - `device_api.py` 为 `DeviceClient` 升级线程安全 HTTP/1.1 Keep-Alive 连接池并公开 `IDHSession` SDK；`application.py` 扩展 `_guard_objc_call_args()` 强类型参数校验。
+- **Mac + 双越狱真机全量验证证据（隔离目录编译与 `/tmp` 测试，测试完已清理，未替换线上系统 `idhjd`/未发版）**：
+  - **Mac（远程 macOS 构建机, Xcode `iPhoneOS27.3.sdk`）**：
+    - 编译通过：`decrypt_helper.dylib`（Rootless `arm64` + RootHide `arm64/arm64e`）、`idhjd`（Rootless `arm64` + RootHide `arm64/arm64e`，含新 entitlements 签名）、`idh_oop_selftest`（`-Wall -Wextra -Werror`）、`libidhvmp_bench.dylib`、`idh_vmp_bench_cli`（`arm64` & `arm64+arm64e`）。
+    - 原生测试全绿：`test-device-api`（含 `device_api_contract_test` 17 ops、`capability_validation_test` 99 schemas 1,188 例、`device_service_test`、`process_control_test`、`capability_transport_test`）、`test-capability-contract`、`test-session-contract`、`test-product-contract`、`test-app-settings`、`test-dlsym-redirect`、`test-capture-policy`、`test-capture-operations`、`test-capture-bindings`、`test-startup-policy`、`test-hook-runtime`、`test-unwind-runtime`、`test-operation-runtime`。
+  - **双越狱真机实测（`tests/vmp_benchmark/tools/run_ios_device_e2e.py`）**：
+    - **iPhone X Rootless（`iPhone10,3`, `arm64`）**：L1/L2(`x30`+151KB 白盒)/L3/L3t/L4 100% Oracle 一致且 `tamper=0`；`oop_memory_read` 32B 活体令牌逐字节一致；`oop_scan_crypto` 零注入检出活体 AES-128 密钥 `7a448dc9...` + 151,552B 白盒 LUT（熵 `7.989`）+ 3 常量；`oop_sample_threads` 10 次采样；`oop_hw_watch` 在 `vmp_l3_sign` 触发真实 `ARM_DEBUG_STATE64` 硬件执行断点（0 `__TEXT` 补丁、完整现场寄存器、解绑后进程 `ALIVE`）。
+    - **iPhone 11 RootHide（`iPhone12,1`, `arm64e` PAC）**：L1–L4 100% Oracle 一致且 `tamper=0`；`oop_memory_read` 32B 一致；`oop_scan_crypto` 检出活体 AES-128 密钥 + 151,552B 白盒 LUT（熵 `7.992`）+ 3 常量；`oop_sample_threads` 10 次采样；`oop_hw_watch` 接收原始 ARM64e PAC 指针 `0x7b452e8102c8db74` 经硬件 `xpaci` 去标签为 `0x102c8db74` 命中硬件断点且解绑后进程 `ALIVE`。
+  - **Windows CLI 与文档门禁**：全量 CLI `pytest` **231 passed / 0 failed**、`oop_observer_m4_20261227_test.py`、`device_rest_boundary_test.py`、`vmp_hazard_guard_20261227_test.py`、`audit_fixes_20261227_test.py`、`sync_vmp_core.py --check` 与 `IDH/docs/tools/check_idh_docs.py --check` 全绿。
+  - **未执行范围**：本次未打 `.deb` 安装包、未覆盖替换两台测试机上已安装的正式系统 `idhjd`/`decrypt_helper.dylib`、未发布 APT/PyPI。
+
+# 2026-12-27 IDH 复杂 VMP 能力升级与跨平台编译型基准镜像（PC 侧全绿 + 原生源码契约全绿，待 Mac 编译与真机复测）
+
+- **PC 侧离线静态 VMP 反虚拟化与 Unicorn 仿真工作台（`cli/src/idh/binary_vmp.py`、`cli/src/idh/emu_workbench.py`、`cli/src/idh/cli.py`、`cli/src/idh/application.py`）**：
+  - 新增 `binary_vmp.py`：统一 Mach-O 64 / ELF64 ARM64 静态分析器，自动解码 Mach-O `__cfstring` 与 chained fixups、识别 `x30`-相对内联跳转表分发器（含 1 跳 `__stubs`/`.plt` 解析）并做 BFS 块反虚拟化、扫描 `br xN` 间接分支分发器 / 直接 `svc #0` / ARMv8 加密指令、常见加解密常量以及滑动窗口高熵白盒 LUT 候选区（自动检出 151KB 级白盒 AES 表）。
+  - 新增 `emu_workbench.py`（`Arm64EmuWorkbench`）：内置 Unicorn ARM64 仿真工作台，支持空闲链表堆分配、TLS 栈金丝雀（`tpidr_el0+0x28`）、完整常用 libc/fortify 与 AAPCS64 `va_list` `vsnprintf` 桩、真实 `HWCAP`、无双步进 `svc #0` 模拟、`emu_bundle/` 快照加载、指令/访存轨迹录制，以及运行时堆+栈+清零前自动捕获 FIPS-197 44-word AES-128 密钥调度表。
+  - CLI 接入 `idh analyze-binary`（静态 VMP 体检与 `x30` 反虚拟化）与 `idh emu-run`（离线 Unicorn 仿真、轨迹导出与 `--scan-aes` 密钥自动提取）。
+- **PC 侧轨迹分析增强与 `objc_call` 裸句柄防崩守卫（`cli/src/idh/trace_analysis.py`、`cli/src/idh/application.py`）**：
+  - `trace_analysis.py` 新增 `x30`-改写 `ret` 分发器识别（`kind: "x30-ret-table"`），将白盒 LUT 连续页合并上限由 `64 KiB` 提至 `512 KiB`（覆盖 151KB–192KB 白盒 AES 表），将 `vmStateRegionCandidates` 唯一偏移上限由 `256` 提至 `1024`，并新增可选 `track_simd=True`（CLI `--track-simd`）追踪 `v0..v31`/`q0..q31`、`ldp/stp q` 与 `aese`/`aesmc`/`sha256h` 污点（默认保持兼容既有 non-GPR store barrier）。
+  - `application.py` 新增 `_guard_objc_call_args()`：在向设备发送 `objc_call` 前拦截直接塞进 `args` 的裸 `h_<gen>_<hex>` 句柄字符串（避免被按 `NSString*` 编组致崩），明确提示包装为 `{"type":"handle","value":...}`（支持 `allow_bare_handle_string:true` 显式放行）。
+- **原生端 VMP `x30` 危险预检与 iOS 编译型基准镜像（`src/core/analysis.{h,m}`、`src/core/capabilities/dh_capability_hooks.m`、`dh_capability_catalog.m`、`tests/vmp_benchmark/`）**：
+  - 新增 `analysis_check_vmp_dispatcher_hazard()`，在 `hook_inline`、`trace_live_arm`、`trace_function` 执行前识别 `x30`-相对内联跳转表分发器及其直接 `bl` 调用方并默认拦截（防 QBDI 重写 `x30` 触发目标 App 崩溃，提供 `allow_vmp_hazard:true` 覆写），保持 `dh_capability_hooks.m` 满足编译域 `<900` 行约束。
+  - 新增 `tests/vmp_benchmark/`（共享 L1/L2/L3 C99+ARM64 核心、Python Oracle `vmp_cc.py`、`IDHVmpBenchmark.m` 与 `Makefile.ios`），用于后续 Mac/真机实测与 AI Agent 黑盒评分。
+- **验证状态与边界**：
+  - 本机 Windows 全量 CLI `pytest` **228 passed / 0 failed**（含新增 `cli/tests/test_vmp_upgrades_20261227.py`，覆盖 `libadhvmp_bench.so` 实编 ELF 的静态检测 + Unicorn 15 向量与 Oracle 逐字节对齐 + AES 双密钥自动提取 + `x30-ret-table`/512KB LUT/`track_simd` + `objc_call` 裸句柄守卫）；
+  - 主仓源码/契约测试全绿：`tests/vmp_hazard_guard_20261227_test.py`（2/2）、`tests/vmp_batch2_20261225_test.py`（4/4）、`tests/capability_domains_test.py`（43/43）、`tests/audit_fixes_20261227_test.py`（5/5）；
+  - 文档索引门禁 `IDH/docs/tools/check_idh_docs.py --check` 通过；
+  - **未在本机验证**：原生 ObjC/C 修改与 `tests/vmp_benchmark/Makefile.ios` 需在 macOS Xcode iOS SDK 下编译并做真机验证，本次不冒充原生编译或真机验收。
+
+# 2026-12-27 IDH 全栈缺陷深度审计与集中修复（本地源码修复 + CLI/源码测试验证，待 Mac 编译与真机复测）
+
+- **Native Agent & Daemon（`src/core/*`、`src/trace/qbdi_trace.m`、`src/hooks/behavior/*`、`src/server/http_server.m`、`daemon/*`）**：
+  - `dh_thunk.m`：将自身 `__TEXT` 范围初始化前移至 constructor 消除 `hook_import("dladdr")` 的 `dispatch_once` 自死锁；补齐 `dh_thunk_install_method`/`dh_thunk_uninstall` 的 ARM64e PAC 签名（`dh_slot_imp`）与 `ptrauth_strip` 比对；修复 `capture_multi` seqlock、`dh_thunk_post_handler` 非原子读与 `s->name` 发布前格式化。
+  - `dh_objc_ext.m`：修复 `init` 家族 ARC 引用计数失衡（限定对象返回、裸地址亦平衡 `CFRetain`）；在 `dh_set_invocation_arg` 拒绝结构体/聚合类型防 `NSInvocation setArgument:` 栈越界读。
+  - `dh_session_agent.m`：修复 `announcePresence()` 排空后多拉第 5 条调用并静默丢弃导致 `agent_timeout`；将 `normalizeForwardedArguments()` 自动填充 `process_generation` 限定为仅 `required`（不再过滤 `query_events`/`wait_events` 历史事件）；用 `os_unfair_lock` 修复 `setTimerBurstMode()` 跨队列竞态。
+  - `analysis.m` / `dh_capability_hooks.m` / `qbdi_trace.m`：为 4 个二进制扫描函数命中 `max_results` 时补齐 `has_more`/`scan_end`/`next_scan_offset`；`thread_id` 改为 base-0 解析支持十进制；`qbdi_trace.m` 超时检查提前至入队前、修正 `next_skip_insns` 为 `ctx.skipped + ctx.count` 并上调 `response-budget` 字节估算防 4 MiB `too_large`。
+  - `hook_file.m` / `hook_network.m` / `hook_keychain.m` / `dh_files.m` / `dh_health.c` / `http_server.m` / `idh_device_apps.m` / `idh_session_store.m`：修复 `hook_file.m` 初始化竞态与 `unlink`/`rename` `errno` 破坏、`hook_network.m` SNI 43 字节越界读、`hook_keychain.m` `_Thread_local g_kc_internal` / `CFRelease` 泄漏 / `kSecMatchLimitAll` 全条目提取、`dh_files.m` UTF-8 截断回退与符号链接大小、`dh_health.c` 线程安全 `dh_diag_dump_copy()`、`http_server.m` 头部隔离解码与负 `Content-Length` 拒绝、`idh_device_apps.m` 非 UTF-8 `p_comm` 判空回退与 `idh_uiopen` `char tool[PATH_MAX]`、`idh_session_store.m` `categories` 去重与 `seq_field="agent"` 空结果回落 `@0`。
+- **CLI & PC 侧 VMP 轨迹分析器（`cli/src/idh/*`）**：
+  - 修复 `cli.py` `idh call quick_triage`/`read_memory_chain` 传参不匹配必抛 `TypeError` 与 `batch_operations` `allow_mutation` 严格布尔门禁。
+  - 修复 `trace_analysis.py` 多行美化 JSON/BOM 加载崩溃、`_HARMLESS_RE` 补充 `br`/`braa*`/`brab*`/`retaa`/`retab`/`bti` 使反向切片可跨 VMP 分发器、SIMD 存储输出 barrier、追踪 `cset`/`csel`/`adc`/`sbc` NZCV 标志与 `bfm` 依赖、`_parse_int_addr` 十进制解析、`normalize_trace_row` null/整型 `sp` 处理、`analyze_vmp_rows` 非反转窗口与跨 4KB 页白盒 LUT 合并。
+  - 修复 `archive_export.py` / `application.py` Windows 受限环境/非 NTFS 卷 `os.link` 失败问题（回退原子无覆写 `os.rename`）、统一包装 `OSError`/`FileExistsError` 为 `DeviceError`、`pull_live_trace` `resolve_unique_process=False` 死分支与空路径校验；修复 `prompts.py` 路径穿越防护、`doctor.py` USB 提示判定及 `usbmux.py` 按 `(udid, device_port)` 复用转发端口。
+- **验证状态**：本机 Windows 全量 CLI `pytest`（含新增 `cli/tests/test_audit_fixes_20261227.py`）、12 项主仓源码/契约测试（含新增 `tests/audit_fixes_20261227_test.py`）与 `IDH/docs/tools/check_idh_docs.py --check` 全部通过；原生 ObjC/C 改动需在 Mac 上编译与双机验证，本次不以主机源码检查冒充原生编译或真机验收。
+
 # 2026-12-22 v2.0.7 & idh-cli 2.0.5 实战复盘集中修复与发布
 
 - **P0-1 VMP / 无标准帧指针防崩与 `capture_callstack` 开关**：`dh_unwind.m` 在 `walk_cursor` 调用 `stepCursor` 前增加 `arm64_step_frame_safe`（校验 `sp`/`fp` 处于线程栈范围且可读，DWARF 显式 CFI 帧保持放行，FRAME/无压缩展开帧严格拦截 `fp==0` 触发 `libunwind` 读 `0xfffffffffffffff8` 崩溃），新增 `DH_UNWIND_UNSAFE_FRAME` / `DH_UNWIND_SKIPPED` 停止原因；`dh_thunk.m` 将 `s->enabled`/`max_hits`/`sample_every` 检查提前至 `dh_unwind_capture` 之前，并为 inline/import/method Hook 与 `trace_live_arm` 接入 `capture_callstack:false` 开关。

@@ -1,0 +1,26 @@
+# Cross-platform VMP Benchmark (L1 / L2 / L3 / L4) — iOS ARM64 Build
+# Run on macOS with Xcode iOS SDK to produce libidhvmp_bench.dylib and idh_vmp_bench_cli.
+SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
+CC  := $(shell xcrun --sdk iphoneos --find clang)
+ARCHS ?= arm64
+ARCH_FLAGS := $(foreach A,$(ARCHS),-arch $(A))
+CFLAGS = $(ARCH_FLAGS) -isysroot $(SDK) -miphoneos-version-min=15.0 -O2 -Wall -Wextra -fno-omit-frame-pointer -Isrc
+CORE_SRCS = src/vmp_crypto_priv.c src/vmp_l1_obf.c src/vmp_l2_x30_wb.c src/vmp_l3_vm.c src/vmp_l4_chain.c
+DYLIB_SRCS = $(CORE_SRCS) src/IDHVmpBenchmark.m
+CLI_SRCS = $(CORE_SRCS) src/vmp_cli_main.c
+
+all: build/libidhvmp_bench.dylib build/idh_vmp_bench_cli
+
+src/generated_vmp_assets.h: tools/vmp_cc.py
+	python3 tools/vmp_cc.py --gen-header $@
+
+build/libidhvmp_bench.dylib: $(DYLIB_SRCS) src/generated_vmp_assets.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -dynamiclib -framework Foundation $(DYLIB_SRCS) -o $@
+
+build/idh_vmp_bench_cli: $(CLI_SRCS) src/generated_vmp_assets.h
+	mkdir -p build
+	$(CC) $(CFLAGS) $(CLI_SRCS) -o $@
+
+clean:
+	rm -rf build

@@ -43,3 +43,6 @@ __pycache__/
 
 # AI 工具配置
 .claude/
+
+# 编译型 VMP 基准自动生成头（由 tools/vmp_cc.py 生成）
+tests/vmp_benchmark/src/generated_vmp_assets.h

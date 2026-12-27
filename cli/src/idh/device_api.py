@@ -1,6 +1,7 @@
 """The versioned device capability transport. No MCP messages cross this boundary."""
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import threading
@@ -8,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import __version__
@@ -63,6 +65,7 @@ class _NoRedirects(HTTPRedirectHandler):
 
 
 _DIRECT_OPEN = build_opener(ProxyHandler({}), _NoRedirects()).open
+_DEFAULT_DIRECT_OPEN = _DIRECT_OPEN
 
 
 def _object_pairs(pairs):
@@ -116,33 +119,143 @@ def decode_result(value: Any, request_id: str) -> dict[str, Any]:
 
 
 class DeviceClient:
-    """A bounded HTTP client; an optional requester permits deterministic host tests."""
+    """A bounded HTTP/1.1 Keep-Alive client; an optional requester permits deterministic host tests."""
 
     def __init__(self, endpoint: AppEndpoint, *, timeout: float = 15.0,
                  requester: Requester | None = None, verify_contract: bool = True,
-                 rpc_timeout: float = DEVICE_RPC_TIMEOUT_SECONDS):
+                 rpc_timeout: float = DEVICE_RPC_TIMEOUT_SECONDS,
+                 keep_alive: bool = True):
         self.endpoint = resolve_endpoint(endpoint)
         self.timeout = timeout
         self.rpc_timeout = rpc_timeout
         self._requester = requester
         self._verify_contract = verify_contract
+        self._keep_alive = keep_alive
         self._sequence = 0
         self._client_id = uuid.uuid4().hex
         self._lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self.connection_reuse_count = 0
         self.last_health: dict[str, Any] | None = None
+
+    def close(self) -> None:
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def __enter__(self) -> "DeviceClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _open_connection(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        parts = urlsplit(self.endpoint.base_url)
+        scheme = (parts.scheme or "http").lower()
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or (443 if scheme == "https" else 80)
+        if self._conn is not None and self._conn.sock is not None:
+            self._conn.timeout = timeout
+            try:
+                self._conn.sock.settimeout(timeout)
+            except OSError:
+                pass
+            return self._conn, True
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        self._conn = conn
+        return conn, False
+
+    def _http_pool_request(self, path: str, *, body: bytes | None, timeout: float, is_rpc: bool) -> tuple[int, object]:
+        parts = urlsplit(self.endpoint.base_url)
+        base_path = parts.path.rstrip("/")
+        req_target = f"{base_path}{path}"
+        method = "POST" if body is not None else "GET"
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"idh/{__version__}",
+            "Connection": "keep-alive" if self._keep_alive else "close",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+
+        with self._conn_lock:
+            for attempt in range(2):
+                conn, reused = self._open_connection(timeout)
+                try:
+                    conn.request(method, req_target, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    payload = resp.read(MAX_RESPONSE_BYTES + 1)
+                    status = int(resp.status)
+                    resp_conn = (resp.getheader("Connection") or "").lower()
+                    if reused:
+                        self.connection_reuse_count += 1
+                    if not self._keep_alive or resp.will_close or "close" in resp_conn:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if len(payload) > MAX_RESPONSE_BYTES:
+                        raise DeviceError("device_response_too_large", details={"limitBytes": MAX_RESPONSE_BYTES})
+                    return status, read_json_bytes(payload) if payload else None
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as error:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    # Safe to retry once on a stale pooled keep-alive socket only when reused & idempotent (or before response on fresh reconnect)
+                    if reused and attempt == 0 and (body is None or isinstance(error, (BrokenPipeError, ConnectionResetError))):
+                        continue
+                    raise DeviceError("device_unavailable", str(error)) from error
+                except TimeoutError as error:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    raise DeviceError("device_timeout", "Device request timed out; operation completion is unconfirmed", {
+                        "phase": "rpc" if is_rpc else "http", "timeoutSeconds": timeout,
+                        "operationMayContinue": is_rpc}, status=504) from error
+                except (http.client.HTTPException, OSError) as error:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    raise DeviceError("device_unavailable", str(error)) from error
+        raise DeviceError("device_unavailable", "Exhausted HTTP connection attempts")
 
     def _request_json(self, path: str, *, body: bytes | None = None) -> tuple[int, object]:
         if path not in {"/health", DEVICE_PATH}:
             raise DeviceError("invalid_device_path")
         if self._requester is not None:
             return self._requester(self.endpoint, path, body=body)
+        is_rpc = path.partition("?")[0] == DEVICE_PATH
+        timeout = self.rpc_timeout if is_rpc else self.timeout
+        # Honor test monkeypatches of _DIRECT_OPEN while using persistent Keep-Alive pooling in production.
+        if _DIRECT_OPEN is _DEFAULT_DIRECT_OPEN:
+            return self._http_pool_request(path, body=body, timeout=timeout, is_rpc=is_rpc)
         headers = {"Accept": "application/json", "User-Agent": f"idh/{__version__}"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         request = Request(self.endpoint.base_url + path, data=body, headers=headers,
                           method="POST" if body is not None else "GET")
-        is_rpc = path.partition("?")[0] == DEVICE_PATH
-        timeout = self.rpc_timeout if is_rpc else self.timeout
         try:
             with _DIRECT_OPEN(request, timeout=timeout) as response:
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
@@ -249,3 +362,57 @@ def validate_catalogue(value: dict[str, Any]) -> dict[str, Any]:
             raise DeviceError("invalid_capability_catalogue")
         names.add(operation["name"])
     return value
+
+
+class IDHSession:
+    """High-throughput persistent HTTP Keep-Alive Python SDK session for IDH VMP scripting.
+
+    Avoids per-call subprocess spawns and TCP reconnect churn during multi-vector oracle loops
+    and exposes direct helpers for Mode-0 out-of-process Mach observation (`oop_*`).
+    """
+
+    def __init__(self, url: str | AppEndpoint, *, timeout: float = 15.0,
+                 rpc_timeout: float = DEVICE_RPC_TIMEOUT_SECONDS,
+                 verify_contract: bool = True, requester: Requester | None = None):
+        ep = url if isinstance(url, AppEndpoint) else AppEndpoint.from_url(url).with_kind("device")
+        self.client = DeviceClient(
+            ep, timeout=timeout, rpc_timeout=rpc_timeout,
+            verify_contract=verify_contract, requester=requester, keep_alive=True,
+        )
+
+    def __enter__(self) -> "IDHSession":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.client.close()
+
+    def health(self) -> dict[str, Any]:
+        return self.client.health()
+
+    def call(self, operation: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.client.call(operation, arguments)
+
+    def oop_memory_read(self, pid: int, addr: int | str, size: int) -> dict[str, Any]:
+        addr_hex = hex(addr) if isinstance(addr, int) else str(addr)
+        return self.client.call("oop_memory_read", {"pid": int(pid), "addr": addr_hex, "size": int(size)})
+
+    def oop_scan_crypto(self, pid: int, *, max_regions: int = 256, max_hits: int = 32) -> dict[str, Any]:
+        return self.client.call("oop_scan_crypto", {
+            "pid": int(pid), "max_regions": int(max_regions), "max_hits": int(max_hits),
+        })
+
+    def oop_sample_threads(self, pid: int, *, samples: int = 10, interval_ms: int = 5) -> dict[str, Any]:
+        return self.client.call("oop_sample_threads", {
+            "pid": int(pid), "samples": int(samples), "interval_ms": int(interval_ms),
+        })
+
+    def oop_hw_watch(self, pid: int, addr: int | str, *, mode: str = "x", width: int = 4,
+                     max_hits: int = 8, duration_ms: int = 2000) -> dict[str, Any]:
+        addr_hex = hex(addr) if isinstance(addr, int) else str(addr)
+        return self.client.call("oop_hw_watch", {
+            "pid": int(pid), "addr": addr_hex, "mode": mode,
+            "width": int(width), "max_hits": int(max_hits), "duration_ms": int(duration_ms),
+        })

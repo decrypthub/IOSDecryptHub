@@ -29,6 +29,7 @@ static atomic_int fastReadInFlight;
 static atomic_bool waitInFlight;
 static atomic_uint_fast64_t activePollUntilNs;
 static atomic_bool burstPolling;
+static os_unfair_lock timerBurstLock = OS_UNFAIR_LOCK_INIT;
 
 static uint64_t monotonicNowNs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -36,11 +37,17 @@ static uint64_t monotonicNowNs(void) {
 
 static void setTimerBurstMode(BOOL burst) {
     if (!syncTimer) return;
-    bool expected = !burst;
-    if (!atomic_compare_exchange_strong(&burstPolling, &expected, burst)) return;
+    os_unfair_lock_lock(&timerBurstLock);
+    bool cur = atomic_load_explicit(&burstPolling, memory_order_relaxed);
+    if (cur == (bool)burst) {
+        os_unfair_lock_unlock(&timerBurstLock);
+        return;
+    }
+    atomic_store_explicit(&burstPolling, (bool)burst, memory_order_release);
     uint64_t interval = burst ? (40ULL * NSEC_PER_MSEC) : (NSEC_PER_SEC / 2);
     uint64_t leeway = burst ? (5ULL * NSEC_PER_MSEC) : (NSEC_PER_SEC / 10);
     dispatch_source_set_timer(syncTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, leeway);
+    os_unfair_lock_unlock(&timerBurstLock);
 }
 static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
 static atomic_bool recording;
@@ -269,12 +276,13 @@ static NSDictionary *normalizeForwardedArguments(NSString *name, NSDictionary *r
             if (![def[@"name"] isEqualToString:name]) continue;
             NSDictionary *props = def[@"inputSchema"][@"properties"];
             NSArray *req = def[@"inputSchema"][@"required"];
-            BOOL wantsPG = ([req isKindOfClass:NSArray.class] && [req containsObject:@"process_generation"]) ||
-                           ([props isKindOfClass:NSDictionary.class] && props[@"process_generation"] != nil);
-            if (wantsPG && current[@"process_generation"] == nil) {
+            BOOL isRequiredPG = ([req isKindOfClass:NSArray.class] && [req containsObject:@"process_generation"]);
+            BOOL isAllowedPG = isRequiredPG ||
+                               ([props isKindOfClass:NSDictionary.class] && props[@"process_generation"] != nil);
+            if (isRequiredPG && current[@"process_generation"] == nil) {
                 if (!filled) filled = [current mutableCopy];
                 filled[@"process_generation"] = generation;
-            } else if (!wantsPG && current[@"process_generation"] != nil &&
+            } else if (!isAllowedPG && current[@"process_generation"] != nil &&
                        [current[@"process_generation"] isEqual:generation]) {
                 if (!filled) filled = [current mutableCopy];
                 [filled removeObjectForKey:@"process_generation"];
@@ -382,8 +390,9 @@ static BOOL announcePresence(void) {
             } else appSettingsRevision=[revision copy];
         }
         NSDictionary *call = [reply[@"call"] isKindOfClass:NSDictionary.class] ? reply[@"call"] : nil;
-        for (int drained = 0; call && drained < 4; drained++) {
+        for (int drained = 0; call && drained < 6; drained++) {
             enqueueCall(call);
+            if (drained + 1 >= 6) break;
             NSDictionary *nextReply = IDHSessionRequest(presence);
             call = [nextReply[@"call"] isKindOfClass:NSDictionary.class] ? nextReply[@"call"] : nil;
         }

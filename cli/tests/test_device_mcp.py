@@ -34,6 +34,15 @@ def test_stable_tools_discover_real_directory_with_explicit_context():
         "idh_analyze_trace",
         "idh_list_skills",
         "idh_get_skill",
+        "vmp_analyze_binary",
+        "vmp_disasm",
+        "vmp_snapshot_for_emu",
+        "vmp_emu_run",
+        "vmp_emu_dispatch",
+        "vmp_emu_diff",
+        "vmp_analyze_trace",
+        "vmp_probe_crypto",
+        "vmp_verify_oracle",
     }
     directory = call(server, "tools/call", {"name": "idh_list_capabilities", "arguments": {"detail": "full"}})["result"]["structuredContent"]
     hook = next(t for t in directory["operations"] if t["name"] == "hook_native")

@@ -1,6 +1,7 @@
 """The CLI-owned MCP adapter over reusable, non-MCP application services."""
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from typing import Any
@@ -10,6 +11,12 @@ from .application import ApplicationService
 from .device_api import DeviceError
 from .mcp_protocol import protocol_version
 from .prompts import PromptStore
+from .vmp_core.mcp_tools import (
+    LiveBridge,
+    VMP_TOOL_NAMES,
+    dispatch_vmp_tool,
+    vmp_tool_definitions,
+)
 
 _CONFIRMATION = {"type": "boolean", "description": "CLI-local confirmation of the user's explicit state-changing request. Not sent to the phone."}
 
@@ -143,12 +150,12 @@ class DeviceMCPServer:
                 result = {}
             elif method == "tools/list":
                 # This list is deliberately stable even when Apps start/stop. Clients may cache it.
-                result = {"tools": [self._process_tool(), *self._discovery_tools(), *self._workflow_tools(), *self._skill_tools()]}
+                result = {"tools": [self._process_tool(), *self._discovery_tools(), *self._workflow_tools(), *self._vmp_tools(), *self._skill_tools()]}
             elif method == "tools/call":
                 name, args = params.get("name"), params.get("arguments", {})
                 if not isinstance(name, str) or not isinstance(args, dict):
                     return self._error(identity, -32602, "Invalid tool arguments")
-                tool = next((t for t in [self._process_tool(), *self._discovery_tools(), *self._workflow_tools(), *self._skill_tools()]
+                tool = next((t for t in [self._process_tool(), *self._discovery_tools(), *self._workflow_tools(), *self._vmp_tools(), *self._skill_tools()]
                              if t["name"] == name), None)
                 if tool is None:
                     return self._error(identity, -32602, "Unknown CLI tool; use idh_list_capabilities and idh_call_operation")
@@ -298,8 +305,15 @@ class DeviceMCPServer:
                             before_seq=args.get("before_seq"),
                             max_scan=args.get("max_scan", 16384),
                             include_address_deps=args.get("include_address_deps", False),
+                            track_simd=args.get("track_simd", False),
                         )
                         result = mcp_result(payload)
+                    elif name in VMP_TOOL_NAMES:
+                        try:
+                            payload = dispatch_vmp_tool(name, args, bridge=self._build_vmp_live_bridge(args))
+                        except Exception as exc:
+                            raise DeviceError("vmp_tool_error", str(exc), status=400) from exc
+                        result = mcp_result(payload, error=(payload.get("ok") is False))
                     elif name in {"idh_process_snapshot", "idh_export_events"}:
                         forwarded = dict(args)
                         allow_mutation = forwarded.pop("allow_mutation", False)
@@ -473,9 +487,58 @@ class DeviceMCPServer:
                     "mem_size": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Seed memory byte width for mode='slice' (default 8)"},
                     "before_seq": {"type": "integer", "minimum": 0, "description": "Upper sequence bound for mode='slice'"},
                     "max_scan": {"type": "integer", "minimum": 1, "maximum": 131072, "description": "Max backward instructions scanned in mode='slice' (default 16384)"},
-                    "include_address_deps": {"type": "boolean", "description": "Also taint base/index registers on memory ops in mode='slice' (default false)"}}},
+                    "include_address_deps": {"type": "boolean", "description": "Also taint base/index registers on memory ops in mode='slice' (default false)"},
+                    "track_simd": {"type": "boolean", "description": "Propagate taint across ARMv8 crypto/NEON v0..v31/q0..q31 registers in mode='slice' (default false)"}}},
              "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}},
         ]
+
+    @staticmethod
+    def _vmp_tools() -> list[dict[str, Any]]:
+        return vmp_tool_definitions()
+
+    def _build_vmp_live_bridge(self, tool_args: dict[str, Any]) -> LiveBridge:
+        bundle_id = tool_args.get("bundleId")
+        generation = tool_args.get("processGeneration")
+        explicit_pid = tool_args.get("pid")
+
+        def _read_mem(va: int, size: int) -> bytes | None:
+            # Prefer Mode-0 out-of-process Mach read when an explicit pid is given (no injection needed)
+            if isinstance(explicit_pid, int) and explicit_pid >= 2:
+                try:
+                    res = self.application.invoke(
+                        "oop_memory_read",
+                        {"pid": explicit_pid, "addr": hex(va), "size": int(size)},
+                        allow_mutation=False,
+                    )
+                    if isinstance(res, dict) and isinstance(res.get("base64"), str) and res["base64"]:
+                        return base64.b64decode(res["base64"])
+                except Exception:
+                    pass
+            op_args: dict[str, Any] = {"addr": hex(va), "size": int(size), "encoding": "base64", "include_hexdump": False}
+            if isinstance(bundle_id, str) and bundle_id:
+                op_args["bundleId"] = bundle_id
+            if isinstance(generation, str) and generation:
+                op_args["processGeneration"] = generation
+            try:
+                res = self.application.invoke("read_memory", op_args, allow_mutation=False, resolve_unique_process=True)
+            except Exception:
+                return None
+            if isinstance(res, dict):
+                b64 = res.get("base64") or res.get("data_base64")
+                if isinstance(b64, str) and b64:
+                    try:
+                        return base64.b64decode(b64)
+                    except Exception:
+                        pass
+                hx = res.get("hex") or res.get("data")
+                if isinstance(hx, str) and hx:
+                    try:
+                        return bytes.fromhex(hx.replace(" ", "").replace("\n", ""))
+                    except ValueError:
+                        pass
+            return None
+
+        return LiveBridge(platform="ios", read_mem=_read_mem)
 
     @staticmethod
     def _skill_tools() -> list[dict[str, Any]]:

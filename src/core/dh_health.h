@@ -82,6 +82,7 @@ void dh_diag_append(int board, const char *level, const char *msg);
 // 返回诊断全文(board>=0 仅该板块; board<0 全部板块, 每段带小标题)。
 // 每行 "[HH:MM:SS] LEVEL: msg"。返回内部静态缓冲, 调用方应尽快拷贝。
 const char *dh_diag_dump(int board);
+char *dh_diag_dump_copy(int board);
 // 未挂上的符号清单(逗号分隔), 供诊断头部展示; 无则返回 ""。
 const char *dh_health_hook_unhooked(void);
 

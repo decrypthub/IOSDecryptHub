@@ -527,6 +527,71 @@ int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64
     return 0;
 }
 
+static int is_x30_inline_dispatcher_words(const uint32_t *w, size_t count) {
+    if (!w || count < 3) return 0;
+    for (size_t i = 1; i + 1 < count; i++) {
+        // `add x30, x30, wN, uxtw`: 0x8b2043de | (Rm << 16)
+        if ((w[i] & 0xFFE0FFFFU) != 0x8B2043DEU) continue;
+        uint32_t rm = (w[i] >> 16) & 0x1FU;
+        // preceding `ldr wN, [x30, wM, uxtw #2]`: 0xb8605bc0 | (Rm_idx << 16) | Rt
+        uint32_t prev = w[i - 1];
+        if ((prev & 0xFFE0FFE0U) != 0xB8605BC0U) continue;
+        if ((prev & 0x1FU) != rm) continue;
+        for (size_t k = 1; k <= 4 && i + k < count; k++) {
+            if (w[i + k] == 0xD65F03C0U) return 1; // `ret`
+        }
+    }
+    return 0;
+}
+
+int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t reason_len) {
+    if (reason_out && reason_len) reason_out[0] = '\0';
+    if (!addr || (addr % 4) != 0) return 0;
+
+    uint32_t words[16] = {0};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(words),
+                          (vm_address_t)words, &got) != KERN_SUCCESS || got < 12) {
+        return 0;
+    }
+    size_t nwords = (size_t)(got / 4);
+    if (is_x30_inline_dispatcher_words(words, nwords > 8 ? 8 : nwords)) {
+        if (reason_out && reason_len) {
+            snprintf(reason_out, reason_len,
+                     "target 0x%llx is an ARM64 x30-relative inline jump-table dispatcher (ldr [x30,...]; add x30,...; ret); inline-patching or QBDI tracing corrupts x30 and crashes the app — use `idh analyze-binary` + offline `idh emu-run`, or pass allow_vmp_hazard:true to override",
+                     (unsigned long long)addr);
+        }
+        return -1;
+    }
+
+    // Check leading 12 instructions for `bl <target>` followed immediately by an inline u32 offset table
+    // or calling an x30-relative dispatcher.
+    size_t scan = nwords > 12 ? 12 : nwords;
+    for (size_t i = 0; i + 1 < scan; i++) {
+        uint32_t ins = words[i];
+        if ((ins & 0xFC000000U) != 0x94000000U) continue; // not `bl`
+        int32_t imm26 = (int32_t)(ins & 0x03FFFFFFU);
+        if (imm26 & (1 << 25)) imm26 |= ~0x03FFFFFF;
+        uint64_t bl_pc = addr + (uint64_t)(i * 4);
+        uint64_t target = (uint64_t)((int64_t)bl_pc + ((int64_t)imm26 << 2));
+
+        uint32_t tgt_words[8] = {0};
+        vm_size_t tgot = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)target, sizeof(tgt_words),
+                              (vm_address_t)tgt_words, &tgot) == KERN_SUCCESS && tgot >= 12) {
+            if (is_x30_inline_dispatcher_words(tgt_words, (size_t)(tgot / 4))) {
+                if (reason_out && reason_len) {
+                    snprintf(reason_out, reason_len,
+                             "target 0x%llx calls x30-relative inline jump-table dispatcher 0x%llx at +0x%zx (bl 0x%llx followed by inline offset table); QBDI rewrites x30 to JIT cache and crashes the app — use `idh analyze-binary` + offline `idh emu-run` or hook an outer caller, or pass allow_vmp_hazard:true to override",
+                             (unsigned long long)addr, (unsigned long long)target, i * 4, (unsigned long long)target);
+                }
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 // ============================================================
 // 符号 / 内存
 // ============================================================
@@ -1619,7 +1684,13 @@ int analysis_find_xrefs(const char *image_query,
         }
         if (!addr_match && !name_match) continue;
 
-        if (found >= max_results) { scan.result_limit_reached = 1; break; }
+        if (found >= max_results) {
+            scan.result_limit_reached = 1;
+            scan.has_more = 1;
+            scan.scan_end = insn->address;
+            scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+            break;
+        }
         AnalysisXref *r = &out[found++];
         r->call_site = insn->address;
         r->target = tgt;
@@ -1858,7 +1929,13 @@ int analysis_find_string_refs(const char *image_query,
                 else if (query_str && query_str[0]) match = (strstr(sbuf, query_str) != NULL);
             }
             if (match && insn->address >= scan.scan_start) {
-                if (found >= max_results) { scan.result_limit_reached = 1; break; }
+                if (found >= max_results) {
+                    scan.result_limit_reached = 1;
+                    scan.has_more = 1;
+                    scan.scan_end = insn->address;
+                    scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+                    break;
+                }
                 AnalysisStringRef *r = &out[found++];
                 r->ref_site = insn->address;
                 r->string_addr = str_addr;
@@ -2089,7 +2166,13 @@ int analysis_find_selector_refs(const char *image_query,
             char sel[256]; uint64_t sslot = 0;
             if (objc_stub_selector(hs, sinsn, stubt, sr_lo, sr_hi, sel, sizeof(sel), &sslot) &&
                 sel_match(sel, selector_q, match_mode) && insn->address >= scan.scan_start) {
-                if (found >= max_results) { scan.result_limit_reached = 1; break; }
+                if (found >= max_results) {
+                    scan.result_limit_reached = 1;
+                    scan.has_more = 1;
+                    scan.scan_end = insn->address;
+                    scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+                    break;
+                }
                 AnalysisSelectorRef *r = &out[found++];
                 memset(r, 0, sizeof(*r));
                 r->call_site = insn->address;
@@ -2120,7 +2203,13 @@ int analysis_find_selector_refs(const char *image_query,
             }
             if (variant && sel_match(sel_state[x1].sel, selector_q, match_mode) &&
                 insn->address >= scan.scan_start) {
-                if (found >= max_results) { scan.result_limit_reached = 1; break; }
+                if (found >= max_results) {
+                    scan.result_limit_reached = 1;
+                    scan.has_more = 1;
+                    scan.scan_end = insn->address;
+                    scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+                    break;
+                }
                 AnalysisSelectorRef *r = &out[found++];
                 memset(r, 0, sizeof(*r));
                 r->call_site = insn->address;
@@ -2289,7 +2378,13 @@ int analysis_find_function_refs(const char *image_query,
             int rel_caller = (pass == 0);
             if (rel_caller && !is_caller) continue;
             if (!rel_caller && !is_callee) continue;
-            if (found >= max_results) { scan.result_limit_reached = 1; break; }
+            if (found >= max_results) {
+                scan.result_limit_reached = 1;
+                scan.has_more = 1;
+                scan.scan_end = insn->address;
+                scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+                break;
+            }
             AnalysisFuncRef *r = &out[found++];
             memset(r, 0, sizeof(*r));
             strncpy(r->relation, rel_caller ? "caller" : "callee", sizeof(r->relation) - 1);

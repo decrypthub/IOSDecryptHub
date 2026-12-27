@@ -130,9 +130,9 @@ def _connect(device_id: int, device_port: int, timeout: float) -> socket.socket:
         raise
 
 
-def _pump(client: socket.socket, udid: str) -> None:
+def _pump(client: socket.socket, udid: str, device_port: int = IDH_DEVICE_PORT) -> None:
     try:
-        remote = _connect(_device_id(udid, 2.0), IDH_DEVICE_PORT, 2.0)
+        remote = _connect(_device_id(udid, 2.0), device_port, 2.0)
     except OSError:
         client.close()
         return
@@ -163,20 +163,22 @@ def _pump(client: socket.socket, udid: str) -> None:
     threading.Thread(target=forward, args=(remote, client), daemon=True).start()
 
 
-_forwarders: dict[str, int] = {}
+_forwarders: dict[tuple[str, int], int] = {}
 _forwarders_lock = threading.Lock()
 
 
-def _forward_port(udid: str) -> int:
-    return 18400 + int.from_bytes(hashlib.sha256(udid.encode()).digest()[:2], "big") % 400
+def _forward_port(udid: str, device_port: int = IDH_DEVICE_PORT) -> int:
+    key = udid if device_port == IDH_DEVICE_PORT else f"{udid}:{device_port}"
+    return 18400 + int.from_bytes(hashlib.sha256(key.encode()).digest()[:2], "big") % 400
 
 
 def ensure_usb_forwarder(udid: str, device_port: int = IDH_DEVICE_PORT) -> int:
     """Bind a loopback forwarder for a USB device; return its local port."""
+    key = (udid, device_port)
     with _forwarders_lock:
-        if udid in _forwarders:
-            return _forwarders[udid]
-        port = _forward_port(udid)
+        if key in _forwarders:
+            return _forwarders[key]
+        port = _forward_port(udid, device_port)
         for _ in range(200):
             listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
@@ -197,10 +199,10 @@ def ensure_usb_forwarder(udid: str, device_port: int = IDH_DEVICE_PORT) -> int:
                     client, _ = listener.accept()
                 except OSError:
                     return
-                threading.Thread(target=_pump, args=(client, udid), daemon=True).start()
+                threading.Thread(target=_pump, args=(client, udid, device_port), daemon=True).start()
 
         threading.Thread(target=serve, daemon=True).start()
-        _forwarders[udid] = port
+        _forwarders[key] = port
         return port
 
 

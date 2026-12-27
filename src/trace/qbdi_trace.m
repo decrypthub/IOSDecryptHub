@@ -131,11 +131,16 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
         }
         return QBDI_CONTINUE;
     }
+    if (dh_trace_now_ns() > c->deadline) {
+        c->truncated = YES;
+        c->stop = "time-limit";
+        return QBDI_STOP;
+    }
     const InstAnalysis *a = qbdi_getInstAnalysis(
         vm, (AnalysisType)(QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY));
     if (a) {
-        size_t est = (c->recordRegs && gpr ? 380u : 104u)
-                   + (c->recordMem ? 120u : 0u)
+        size_t est = (c->recordRegs && gpr ? 460u : 112u)
+                   + (c->recordMem ? 210u : 0u)
                    + (a->mnemonic ? strlen(a->mnemonic) : 0u)
                    + (a->disassembly ? strlen(a->disassembly) : 0u);
         if (c->count > 0 && c->estJsonBytes + est > DH_TRACE_MAX_JSON_BYTES) {
@@ -169,11 +174,6 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
         }
     }
     c->count++;
-    if (dh_trace_now_ns() > c->deadline) {
-        c->truncated = YES;
-        c->stop = "time-limit";
-        return QBDI_STOP;
-    }
     return QBDI_CONTINUE;
 }
 
@@ -484,7 +484,7 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
         @"record_mem": @(recordMem ? YES : NO),
         @"truncated": ctx.truncated ? @YES : @NO,
         @"stop_reason": ctx.stop ? @(ctx.stop) : @"completed",
-        @"next_skip_insns": ctx.truncated ? @(skipInsns + ctx.count) : (id)[NSNull null],
+        @"next_skip_insns": ctx.truncated ? @(ctx.skipped + ctx.count) : (id)[NSNull null],
         @"duration_ms": @(elapsedMs),
         @"instructions": insns,
         @"buffers": bufferResults,

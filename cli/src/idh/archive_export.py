@@ -1,6 +1,7 @@
 """Bounded, atomic local exports using the shared archive reader."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,37 @@ from typing import Any
 
 from .archive_policy import ARCHIVE_BUDGET
 from .device_api import DeviceError
+
+
+def publish_temp_file(temporary: Path, destination: Path, *, force: bool) -> None:
+    """Atomically publish temporary -> destination without overwriting unless force=True."""
+    if force:
+        os.replace(temporary, destination)
+        return
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        winerr = getattr(exc, "winerror", None)
+        hardlink_unsupported = (
+            exc.errno in {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL}
+            or winerr in {1, 5, 50}
+        )
+        if not hardlink_unsupported:
+            raise
+        if os.name == "nt":
+            # MoveFileW via os.rename is atomic and raises FileExistsError if destination exists.
+            os.rename(temporary, destination)
+            return
+        if destination.exists():
+            raise FileExistsError(f"Output exists: {destination}") from exc
+        os.replace(temporary, destination)
+        return
+    try:
+        temporary.unlink()
+    except OSError:
+        pass
 
 
 def export_archive_file(application: Any, bundle_id: str, *, output: str | None = None,
@@ -97,12 +129,7 @@ def export_archive_file(application: Any, bundle_id: str, *, output: str | None 
             write('],"count":' + str(count) + ',"coverage":' + json.dumps(result["coverage"]) + "}\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if force:
-            os.replace(temporary, destination)
-        else:
-            # Atomic no-overwrite publication, including a file created during export.
-            os.link(temporary, destination)
-            temporary.unlink()
+        publish_temp_file(temporary, destination, force=force)
         temporary = None
         digest = hashlib.sha256()
         observed_bytes = 0

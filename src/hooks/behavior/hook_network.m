@@ -1038,7 +1038,7 @@ static NSString *dh_sni_from_client_hello(const uint8_t *b, size_t n) {
     if (b[0] != 0x16 || b[1] != 0x03) return nil;    // TLS handshake record
     if (b[5] != 0x01) return nil;                    // ClientHello
     size_t i = 9;                                    // record(5) + handshake header(4)
-    if (i + 34 > n) return nil;
+    if (i + 35 > n) return nil;
     i += 2 + 32;                                     // client_version + random
     i += 1 + (size_t)b[i];                           // session_id
     if (i + 2 > n) return nil;

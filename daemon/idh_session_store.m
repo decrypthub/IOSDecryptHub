@@ -236,19 +236,21 @@ static NSDictionary *emptySummary(NSString *bundle) {
     if (!bundle.length || !limit || limit > 500) return nil;
     BOOL useAgentSeq = [seqField isKindOfClass:NSString.class] && [seqField isEqualToString:@"agent"];
     NSMutableString *catClause = [NSMutableString string];
-    if (categories.count > 0 && categories.count < 9) {
-        NSMutableArray<NSString *> *nums = [NSMutableArray array];
+    if (categories.count > 0) {
+        NSMutableOrderedSet<NSString *> *uniq = [NSMutableOrderedSet orderedSet];
         for (NSNumber *n in categories) {
             int c = n.intValue;
-            if (c >= 0 && c <= 8) [nums addObject:[NSString stringWithFormat:@"%d", c]];
+            if (c >= 0 && c <= 8) [uniq addObject:[NSString stringWithFormat:@"%d", c]];
         }
-        if (!nums.count) {
+        if (!uniq.count) {
             NSDictionary *summary = [self appSummaryForBundle:bundle];
             return @{@"ok": @YES, @"events": @[], @"hasOlder": @NO, @"hasMore": @NO,
                      @"seqField": useAgentSeq ? @"agent" : @"archive",
-                     @"oldestSeq": @0, @"latestSeq": summary[@"lastSeq"], @"next": @0, @"summary": summary};
+                     @"oldestSeq": @0, @"latestSeq": useAgentSeq ? @0 : summary[@"lastSeq"], @"next": @0, @"summary": summary};
         }
-        [catClause appendFormat:@" AND category IN (%@)", [nums componentsJoinedByString:@","]];
+        if (uniq.count < 9) {
+            [catClause appendFormat:@" AND category IN (%@)", [[uniq array] componentsJoinedByString:@","]];
+        }
     }
 
     BOOL forward = (after != nil);
@@ -318,7 +320,7 @@ static NSDictionary *emptySummary(NSString *bundle) {
     NSDictionary *summary = [self appSummaryForBundle:bundle];
     NSString *seqKey = useAgentSeq ? @"agentSeq" : @"seq";
     NSNumber *oldest = events.firstObject[seqKey] ?: @0;
-    NSNumber *latest = events.lastObject[seqKey] ?: (forward ? after : summary[@"lastSeq"]);
+    NSNumber *latest = events.lastObject[seqKey] ?: (forward ? after : (useAgentSeq ? @0 : summary[@"lastSeq"]));
     return @{
         @"ok": @YES,
         @"events": events,

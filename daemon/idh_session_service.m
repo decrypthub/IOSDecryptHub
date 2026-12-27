@@ -17,6 +17,8 @@
 #import "idh_session_store.h"
 #import "idh_device_apps.h"
 #import "idh_app_settings.h"
+#import "idh_oop_observer.h"
+#import "idh_oop_observer.inc.m"
 #import "../src/core/dh_capture_schema.h"
 #import "../src/core/dh_app_settings_schema.h"
 #import "../src/session/idh_product_contract.h"
@@ -623,6 +625,14 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
         arguments = normalizeDeviceArguments(arguments, [props isKindOfClass:NSDictionary.class] ? props : nil);
         NSDictionary *error=IDHCapabilityArgumentError(arguments,definition[@"inputSchema"]);
         if(error)return IDHDeviceResponse(requestId,IDHCapabilityError(@"invalid_arguments",error));
+        // Mode-0 out-of-process Mach observers touch zero daemon ivars and may block up to 10s (oop_hw_watch);
+        // execute them off stateQueue so Agent presence/heartbeats and /health never stall.
+        if([operation hasPrefix:@"oop_"]) {
+            NSDictionary *result = IDHCapabilityExecuteSafely(operation, ^{
+                return IDHDomainFromBusinessResult([self read:operation arguments:arguments]);
+            });
+            return IDHDeviceResponse(requestId, result);
+        }
         __block NSDictionary *result;
         dispatch_sync(queue, ^{result=IDHCapabilityExecuteSafely(operation, ^{
             return IDHDomainFromBusinessResult([self read:operation arguments:arguments]);
@@ -991,6 +1001,10 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
                                                     after:after before:before seqField:seqField limit:limit.unsignedIntegerValue];
         return page ?: failure(@"storage_error");
     }
+    if ([tool isEqualToString:@"oop_memory_read"]) return IDHOopMemoryRead(arguments);
+    if ([tool isEqualToString:@"oop_scan_crypto"]) return IDHOopScanCrypto(arguments);
+    if ([tool isEqualToString:@"oop_sample_threads"]) return IDHOopSampleThreads(arguments);
+    if ([tool isEqualToString:@"oop_hw_watch"]) return IDHOopHwWatch(arguments);
     return failure(@"unknown_tool");
 }
 @end
