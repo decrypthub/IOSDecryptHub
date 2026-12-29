@@ -1,6 +1,6 @@
-# IDH Cross-Platform Compiled VMP Benchmark (iOS ARM64 Mirror)
+# IDH Self-Contained Compiled VMP Benchmark (ARM64)
 
-本目录为 `ADH/AndroidDecryptHub/vmp-benchmark/` 的 iOS ARM64 镜像副本，共享同一份 C99 / ARM64 汇编核心实现与 Python Ground-Truth Oracle（`tools/vmp_cc.py`），并额外提供 Objective-C 桥接类 `src/IDHVmpBenchmark.m` 以便集成到测试 App 或通过 `idh` 的 `objc_call` / `hook_method` / `hook_inline` / `trace_function` 实测。
+本目录为 `IOSDecryptHub` 仓内自包含的 ARM64 编译型 VMP 基准套件（L1–L4），包含 C99 / ARM64 汇编实现、Python Ground-Truth Oracle（`tools/vmp_cc.py`）、按需自举构建器（`tools/ensure_bench_binary.py`）与 Objective-C 桥接类 `src/IDHVmpBenchmark.m`，不依赖任何外部兄弟仓库。
 
 ## 在 macOS 构建（需要 Xcode iOS SDK）
 

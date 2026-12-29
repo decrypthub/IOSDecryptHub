@@ -1,3 +1,25 @@
+# 2026-12-29 IDH 架构去债与线程/GCD 队列池可观测性加固（零 unwind 前置线程池过滤 + 安全 UTF-8 线程/队列元数据 + 三端强类型参数 SSOT 契约测试；待 Mac 编译与真机复测）
+
+- **Native Agent 线程与 GCD 队列池可观测性及前置过滤（`src/core/dh_event.m`、`src/core/dh_thunk.{h,m}`、`src/core/capabilities/dh_capability_{hooks,events,catalog}.m`）**：
+  - `DHStampEvent`（`dh_event.m`）：自动补齐 `event.threadId`（`pthread_threadid_np`），并通过防非法 UTF-8 崩溃的 `dh_safe_utf8_cstr()`（回退 Latin-1 / 空串，杜绝 `NSDictionary` 插入 `nil` 触发 `NSInvalidArgumentException`）统一写入 `threadId`、`isMainThread`（`pthread_main_np() == 1`）、`threadName`（`pthread_getname_np`）与 `dispatchQueue`（`dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL)`）。
+  - 零 `libunwind` 开销的命中级线程/队列池过滤（`dh_thunk.{h,m}`、`dh_capability_hooks.m`）：为 `hook_import` / `hook_method` / `hook_inline` 新增 `exclude_main_thread`、`thread_name` 与 `exclude_thread_name`（同时不区分大小写匹配 pthread 线程名与当前 GCD 队列标签），在 `dh_thunk_handler` 进入 `dh_unwind_capture` 与消耗 `max_hits` 预算**之前**纯 C 零分配过滤并累计 `filtered_hits`（在 `list_hooks` 回显，且保持 `dh_capability_hooks.m` 893 行 `<= 900` 行域上限）。
+  - `query_events` / `wait_events` 线程池筛选与聚合（`dh_capability_events.m`）：支持 `exclude_main_thread`、`thread_name`、`dispatch_queue` 过滤，并为 `query_events` 新增 `group_by_thread:true` 输出 `thread_pools` 聚合摘要。
+- **跨语言单一真源（SSOT）契约测试（`tests/audit_fixes_20261229_test.py`）**：
+  - 通过 AST + 正则自动提取并校验 `src/core/dh_objc_ext.m` `argType` 分支、`src/core/capabilities/dh_capability_catalog.m` Schema 与 `cli/src/idh/application.py` `_OBJC_ALLOWED_TYPED_ARG_KINDS` 三端集合严格相等，以及 `dh_hit_passes_thread_filter` 位于 `dh_unwind_capture` 之前的调用顺序不变量。
+
+# 2026-12-29 IDH 实战日志缺陷集中修复（Claude Code 逆向会话复盘驱动；PC 侧 CLI 与原生契约测试全绿，待 Mac 编译与真机复测）
+
+- **Native Agent（`src/core/dh_objc_ext.m`、`src/core/dh_files.m`、`src/core/analysis.m`、`src/core/capabilities/dh_capability_catalog.m`）**：
+  - **`objc_call` 参数编组统一与防崩修复（`dh_objc_ext.m`、`dh_capability_catalog.m`）**：对齐 CLI 校验与原生编组支持的全部强类型描述（`string`/`nsstring`、`cstr`、`data`/`nsdata`/`nsdata_b64`、`pointer`/`ptr`、`object`、`handle`、`int`/`i32`/`i64`、`uint`/`u32`/`u64`、`float`/`double`、`bool`、`sel`/`selector`、`class`、`block`/`noop_block`、`null`/`nil`），消除 `nsstring`/`cstr`/`nsdata_b64`/`ptr`/`class` 在原生端报 `unsupported arg type` 或 `string`/`data`/`pointer`/`object`/`float`/`sel` 在 CLI 端被拒的割裂；同时修复裸 `NSString` 落入 `const char*`（`*`，如 `+[NSString stringWithUTF8String:]`）直接传 `NSString*` 致崩问题（改为安全 NUL 结尾 UTF-8 缓冲）、`#`（`Class`）走 `objc_getClass`、标量整/浮/布尔与强类型 `int`/`uint`/`float`/`double`/`bool`/`pointer`/`hex` 全部走严格解析 fail-loud（拒绝非法串静默归零），以及落入裸指针（`^`，如 `+[NSData dataWithBytes:length:]`）时硬拒并给出 `{type:'data'|'cstr'|'pointer'|'null'}` 指导（`data`/`nsdata`/`nsdata_b64` 传入 `^`/`*` 参数时自动安全传 `d.bytes`）。
+  - **沙盒绝对路径支持（`dh_files.m`）**：新增 `dh_files_strip_container_prefix()`，识别并剥离当前 App 容器前缀（同时兼容 `/var/...` 与 `/private/var/...` 软链路径），使 `dump_status` 等工具返回的容器内绝对路径可直接喂给 `read_file` / `list_files` / `idh pull-file`，同时保持 `..`、NUL 与容器外路径严格 400/403 拒绝并收紧根目录前缀边界判断。
+  - **VMP 入口内联字面量与 `x30` 分发器预检升级（`analysis.m`）**：在 `analysis_check_vmp_dispatcher_hazard()` 中新增 16B 内联补丁窗口内 `udf`/数据字（`(w & 0xFFFF0000U) == 0`）与目标落入 `[addr, addr+16)` 的 PC-relative `ldr` 字面量池检测（覆盖入口 `stp; ldr w0, #+8; b #+8; udf #0xd; bl dispatcher` 崩溃模式），并扩展 `is_x30_inline_dispatcher_words()` 识别 `sxtw` / `add x30, x30, xN` / `ldrsw` 及 `bl` 后紧随双 `udf` 偏移表，同时保持 `dh_capability_hooks.m` 满足 `<900` 行编译域上限。
+- **CLI & Python SDK（`cli/src/idh/application.py`、`cli/src/idh/cli.py`、`cli/src/idh/device_api.py`）**：
+  - `application.py`：同步扩充 `_OBJC_ALLOWED_TYPED_ARG_KINDS` 与 `_guard_objc_call_args()`；将流式写盘的 `dump_memory_to_file()` 上限由 `64 MiB` 放宽至 `512 MiB`（支持 140 MiB+ 大型商业 Mach-O `__TEXT`），并为 `pull_image()` 新增 `offset` 分段拉取参数。
+  - `cli.py` & `device_api.py`：`idh pull-image` 新增 `--offset`；`idh status` 新增 `--target` 过滤单设备；`idh call` 新增 `--timeout` 并在 `--wait` 且 `--wait-timeout > 18` 时自动抬升 RPC 超时防 `relaunch_app --wait --wait-timeout 30` 在 18s 提前超时；`IDHSession` 新增 `list_processes()` 便捷方法（由 `/health` 派生）。
+- **验证状态与边界**：
+  - 本机 Windows 全量 CLI `pytest`（含新增 `cli/tests/test_audit_fixes_20261229.py`）、主仓原生源码/契约测试（含新增 `tests/audit_fixes_20261229_test.py`、`vmp_hazard_guard_20261227_test.py`、`capability_domains_test.py`、`audit_fixes_20261227_test.py`、`device_rest_boundary_test.py`）与 `IDH/docs/tools/check_idh_docs.py --check` 全部通过；
+  - **未在本机验证**：`src/core/dh_objc_ext.m`、`src/core/dh_files.m`、`src/core/analysis.m`、`src/core/capabilities/dh_capability_catalog.m` 需在 macOS Xcode iOS SDK 下编译并做越狱真机复测，本次未冒充原生编译或真机验收。
+
 # 2026-12-27 IDH VMP 架构重构与 Mac + 双越狱真机全链路闭环验证（Rootless iPhone X + RootHide iPhone 11 全绿）
 
 - **M1 统一 PC 侧 VMP 引擎与 MCP 闭环（`cli/src/idh/vmp_core/`、`cli/src/idh/device_mcp.py`）**：

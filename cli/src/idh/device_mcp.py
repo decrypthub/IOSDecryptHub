@@ -352,7 +352,7 @@ class DeviceMCPServer:
     @staticmethod
     def _discovery_tools() -> list[dict[str, Any]]:
         return [
-            {"name": "idh_list_capabilities", "description": "Discover the selected device's actual current operation catalogue. Re-run after Apps start/stop; no process operations are invented while offline. Prefer names=['op1','op2'] with detail='full' (or offset/limit paging) instead of fetching all 95 full schemas at once.",
+            {"name": "idh_list_capabilities", "description": "Discover the selected device's actual current operation catalogue. Re-run after Apps start/stop; no process operations are invented while offline. Prefer names=['op1','op2'] with detail='full' (or offset/limit paging) instead of fetching all 99 full schemas at once.",
              "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
                  "names": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string"},
                            "description": "Exact operation name(s) to fetch, e.g. [\"read_memory\", \"unhook\"]"},

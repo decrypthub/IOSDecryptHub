@@ -1,514 +1,105 @@
-"""PC-side VMP trace analysis engine for IDH (and compatible ARM64 JSONL traces).
+"""PC-side VMP trace orchestrator, skeleton/CFG/bytecode profiler & unified public façade.
 
-Provides memory-aware backward taint slicing across str->ldr memory hops,
-differential trace comparison (PC + register + memory-write divergence),
-VMP dispatcher/handler detection & folding, and lookup-table / VM-state / crypto-density analysis.
+Submodules:
+- `trace_io.py`:         ARM64 token canonicalization & streaming JSONL trace loader
+- `trace_slicer.py`:     Memory-aware backward taint slicer (`slice_trace_rows`) & diff (`diff_trace_rows`)
+- `ssa_expr.py`:         Symbolic SSA AST, linear-MBA simplifier & `lift_trace_slice`
+- `vm_handler_lifter.py`: Dispatcher-prelude decoder & symbolic VM handler lifter
+- `tracedb.py`:          xdec-compatible TraceDB exporter (`export_tracedb`), `merge_tracedbs` & IDA/Ghidra scripts
 """
 from __future__ import annotations
 
-import json
 import math
-import re
+from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
-_REG_TOKEN_RE = re.compile(r"\b(?:[xw](?:[12]?[0-9]|30|zr)|wsp|sp|fp|lr)\b")
-_VEC_TOKEN_RE = re.compile(r"\b(?:[vqdshb](?:3[01]|[12]?[0-9]))(?:\.[0-9]*[bhsdq])?\b")
-_CANON_REG_RE = re.compile(r"^(?:x(?:[0-9]|[12][0-9]|30)|sp)$")
-_CANON_VEC_RE = re.compile(r"^v(?:3[01]|[12]?[0-9])$")
-_HARMLESS_RE = re.compile(
-    r"^(?:nop|hint|ret|retaa|retab|bti|b|b\.[a-z]+|br|braa|braaz|brab|brabz|cbz|cbnz|tbz|tbnz|dmb|dsb|isb|prfm)$"
+from .ssa_expr import (
+    _MASK32,
+    _MASK64,
+    _apply_shift_mod,
+    _bin_e,
+    _collect_syms_consts,
+    _const_e,
+    _expr_size,
+    _fmt_expr,
+    _match_twice,
+    _pair_set,
+    _parse_arm_operand,
+    _sym_e,
+    _un_e,
+    lift_trace_slice,
 )
-_FLAG_ONLY_SET_RE = re.compile(r"^(?:cmp|cmn|tst|ccmp|ccmn)$")
-_FLAG_ALU_SET_RE = re.compile(r"^(?:adds|subs|ands|bics|negs|adcs|sbcs)$")
-_FLAG_READ_RE = re.compile(r"^(?:csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg|adc|adcs|sbc|sbcs)$")
-_STORE_RE = re.compile(r"^(?:str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh|st1|st2|st3|st4)$")
-_LOAD_RE = re.compile(r"^(?:ldr|ldrb|ldrh|ldrsw|ldrsh|ldrsb|ldur|ldurb|ldurh|ldursw|ldursh|ldursb|ldp|ldnp|ldar|ldarb|ldarh|ld1|ld2|ld3|ld4)$")
-_SUPPORTED_ALU_RE = re.compile(
-    r"^(?:mov|movz|movn|movk|add|adds|sub|subs|adc|adcs|sbc|sbcs|neg|negs|eor|eon|and|ands|"
-    r"orr|orn|bic|bics|mvn|lsl|lsr|asr|ror|extr|rev|rev16|rev32|rbit|uxtb|uxth|uxtw|sxtb|"
-    r"sxth|sxtw|ubfx|sbfx|bfi|bfxil|ubfm|sbfm|bfm|adr|adrp|mul|madd|msub|smull|umull|"
-    r"umulh|smulh|udiv|sdiv|csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg)$"
+from .trace_io import (
+    _CANON_REG_RE,
+    _CANON_VEC_RE,
+    _CRYPTO_OP_RE,
+    _FLAG_ALU_SET_RE,
+    _FLAG_ONLY_SET_RE,
+    _FLAG_READ_RE,
+    _HARMLESS_RE,
+    _INDIRECT_BRANCH_RE,
+    _INVERT_COND,
+    _LOAD_RE,
+    _LR_WRITE_RE,
+    _REG_TOKEN_RE,
+    _RET_OP_RE,
+    _SIGNED_CONDS,
+    _SIMD_CRYPTO_OP_RE,
+    _STORE_RE,
+    _SUPPORTED_ALU_RE,
+    _VEC_TOKEN_RE,
+    _canon_reg,
+    _dispatcher_rank_key,
+    _extract_regs,
+    _hex64,
+    _is_lr_compute_insn,
+    _is_valid_reg,
+    _is_zero_reg,
+    _iter_rows,
+    _parse_int_addr,
+    _resolve_indirect_target_from_regs,
+    load_trace_file,
+    load_trace_iter,
+    normalize_trace_row,
 )
-_SIMD_CRYPTO_OP_RE = re.compile(
-    r"^(?:aese|aesd|aesmc|aesimc|sha1c|sha1p|sha1m|sha1h|sha1su0|sha1su1|"
-    r"sha256h|sha256h2|sha256su0|sha256su1|pmull|pmull2|"
-    r"eor|orr|and|bic|not|mvn|mov|movi|dup|ext|tbl|tbx|ins|umov|smov|fmov|rev16|rev32|rev64|shl|ushr|sshr|add|sub)$"
+from .trace_slicer import (
+    _add_bytes,
+    _clear_bytes,
+    _merge_byte_ranges,
+    _overlaps_bytes,
+    diff_trace_rows,
+    slice_trace_rows,
 )
-_INDIRECT_BRANCH_RE = re.compile(r"^(?:br|blr|braa|braaz|brab|brabz|blraa|blraaz|blrab|blrabz)$")
-_RET_OP_RE = re.compile(r"^(?:ret|retaa|retab)$")
-_LR_WRITE_RE = re.compile(r"^(?:add|adds|sub|subs|mov|adr|adrp|ldr|ldur|orr|eor)\s+(?:x30|lr)\b")
-_CRYPTO_OP_RE = re.compile(
-    r"^(?:eor|eon|ror|lsl|lsr|asr|and|ands|orr|orn|bic|bics|madd|msub|mul|umull|smull|"
-    r"rev|rev16|rev32|rbit|aese|aesd|aesmc|aesimc|sha256h|sha256h2|sha256su0|sha256su1|"
-    r"sha1c|sha1p|sha1m|sha1su0|sha1su1|pmull|pmull2)$"
+from .tracedb import (
+    _write_tracedb_disasm_scripts,
+    export_tracedb,
+    merge_tracedbs,
 )
-
-
-def _canon_reg(token: str) -> str:
-    low = token.strip().lower().split(".", 1)[0]
-    if len(low) >= 2 and low[0] == "w" and low[1:].isdigit():
-        return "x" + low[1:]
-    if len(low) >= 2 and low[0] in {"v", "q", "d", "s", "h", "b"} and low[1:].isdigit():
-        idx = int(low[1:])
-        if 0 <= idx <= 31:
-            return f"v{idx}"
-    if low == "wsp":
-        return "sp"
-    if low == "fp":
-        return "x29"
-    if low == "lr":
-        return "x30"
-    return low
-
-
-def _is_valid_reg(reg: str, track_simd: bool = False) -> bool:
-    return bool(_CANON_REG_RE.match(reg) or (track_simd and _CANON_VEC_RE.match(reg)))
-
-
-def _extract_regs(text: str, track_simd: bool = False) -> list[str]:
-    out = list(_REG_TOKEN_RE.findall(text))
-    if track_simd:
-        # Preserve textual order of GPR + vector tokens
-        tokens: list[tuple[int, str]] = []
-        for m in _REG_TOKEN_RE.finditer(text):
-            tokens.append((m.start(), m.group(0)))
-        for m in _VEC_TOKEN_RE.finditer(text):
-            tokens.append((m.start(), m.group(0)))
-        tokens.sort(key=lambda kv: kv[0])
-        out = [tok for _, tok in tokens]
-    return out
-
-
-def _is_zero_reg(token: str) -> bool:
-    return token.strip().lower() in {"xzr", "wzr"}
-
-
-def _parse_int_addr(value: Any) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    text = str(value).strip()
-    if text.lower().startswith(("0x", "-0x", "+0x")):
-        return int(text, 16)
-    if re.search(r"[a-fA-F]", text):
-        return int(text, 16)
-    return int(text, 10)
-
-
-def _hex64(value: Any) -> str:
-    return hex(_parse_int_addr(value))
-
-
-def normalize_trace_row(raw: dict[str, Any], default_seq: int) -> dict[str, Any]:
-    """Normalize IDH trace_live_read / trace_function / ADH JSONL rows into one uniform shape."""
-    if not isinstance(raw, dict):
-        raise ValueError("trace row must be a JSON object")
-    seq = raw.get("seq")
-    if not isinstance(seq, int) or isinstance(seq, bool):
-        idx_val = raw.get("index")
-        seq = idx_val if (isinstance(idx_val, int) and not isinstance(idx_val, bool)) else default_seq
-    pc_val = raw.get("addr") if raw.get("addr") is not None else raw.get("pc")
-    if pc_val is None:
-        pc_val = 0
-    addr = _hex64(pc_val)
-    text = str(raw.get("text") or raw.get("disassembly") or raw.get("disasm") or raw.get("mnemonic") or "").strip()
-    row: dict[str, Any] = {"seq": seq, "addr": addr, "text": text}
-    mem = raw.get("mem")
-    if isinstance(mem, list) and mem:
-        norm_mem = []
-        for acc in mem[:2]:
-            if not isinstance(acc, dict) or acc.get("addr") is None:
-                continue
-            op = acc.get("op", "r")
-            val_raw = acc.get("val")
-            norm_mem.append({
-                "op": op if op in {"r", "w", "rw"} else "r",
-                "addr": _hex64(acc["addr"]),
-                "size": int(acc.get("size", 0) or 0),
-                "val": _hex64(val_raw if val_raw is not None else 0),
-            })
-        if norm_mem:
-            row["mem"] = norm_mem
-    sp = raw.get("sp")
-    if isinstance(sp, (str, int)) and not isinstance(sp, bool):
-        row["sp"] = _hex64(sp)
-    regs = raw.get("regs") or raw.get("x0_x30") or raw.get("x0_x15")
-    if isinstance(regs, list):
-        row["regs"] = [_hex64(r if r is not None else 0) for r in regs[:31]]
-    return row
-
-
-def load_trace_file(path: str | Path, *, max_rows: int = 131072) -> list[dict[str, Any]]:
-    file_path = Path(path).expanduser()
-    text = file_path.read_text(encoding="utf-8-sig")
-    stripped = text.lstrip()
-    rows: list[dict[str, Any]] = []
-    if not stripped:
-        return rows
-    if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
-            obj = None
-        if isinstance(obj, dict):
-            if isinstance(obj.get("instructions"), list):
-                for idx, item in enumerate(obj["instructions"][:max_rows]):
-                    if isinstance(item, dict):
-                        rows.append(normalize_trace_row(item, idx))
-                return rows
-            return [normalize_trace_row(obj, 0)]
-    if stripped.startswith("["):
-        arr = json.loads(stripped)
-        if not isinstance(arr, list):
-            raise ValueError("JSON trace root array is invalid")
-        for idx, item in enumerate(arr[:max_rows]):
-            if isinstance(item, dict):
-                rows.append(normalize_trace_row(item, idx))
-        return rows
-    for idx, line in enumerate(text.splitlines()):
-        line = line.strip()
-        if not line:
-            continue
-        parsed = json.loads(line)
-        if not isinstance(parsed, dict):
-            raise ValueError(f"JSONL trace line {idx + 1} must be a JSON object")
-        rows.append(normalize_trace_row(parsed, idx))
-        if len(rows) >= max_rows:
-            break
-    return rows
-
-
-def _add_bytes(target: set[int], base: int, size: int) -> None:
-    for i in range(max(1, min(size, 64))):
-        target.add(base + i)
-
-
-def _overlaps_bytes(target: set[int], base: int, size: int) -> bool:
-    return any((base + i) in target for i in range(max(1, min(size, 64))))
-
-
-def _clear_bytes(target: set[int], base: int, size: int) -> None:
-    for i in range(max(1, min(size, 64))):
-        target.discard(base + i)
-
-
-def _merge_byte_ranges(addrs: set[int]) -> list[dict[str, Any]]:
-    if not addrs:
-        return []
-    ordered = sorted(addrs)
-    ranges: list[dict[str, Any]] = []
-    start = prev = ordered[0]
-    for cur in ordered[1:]:
-        if cur == prev + 1:
-            prev = cur
-        else:
-            ranges.append({"addr": hex(start), "size": prev - start + 1})
-            start = prev = cur
-    ranges.append({"addr": hex(start), "size": prev - start + 1})
-    return ranges
-
-
-def slice_trace_rows(
-    rows: list[dict[str, Any]],
-    *,
-    register: str | None = None,
-    mem_addr: str | None = None,
-    mem_size: int = 8,
-    before_seq: int | None = None,
-    max_scan: int = 16384,
-    include_address_deps: bool = False,
-    track_simd: bool = False,
-) -> dict[str, Any]:
-    needed_regs: set[str] = set()
-    needed_bytes: set[int] = set()
-    seed_reg: str | None = None
-    seed_mem: dict[str, Any] | None = None
-
-    if register:
-        reg = _canon_reg(register)
-        if not _is_valid_reg(reg, track_simd=track_simd):
-            raise ValueError("register must be x0..x30/w0..w30/sp (or v0..v31/q0..q31 with track_simd=True)")
-        needed_regs.add(reg)
-        seed_reg = reg
-    if mem_addr:
-        if not 1 <= mem_size <= 64:
-            raise ValueError("mem_size must be 1..64")
-        base = _parse_int_addr(mem_addr)
-        _add_bytes(needed_bytes, base, mem_size)
-        seed_mem = {"addr": hex(base), "size": mem_size}
-    if not seed_reg and not seed_mem:
-        raise ValueError("slice requires register or mem_addr")
-
-    window = [r for r in rows if before_seq is None or r["seq"] < before_seq]
-    if max_scan > 0 and len(window) > max_scan:
-        window = window[-max_scan:]
-
-    selected: list[dict[str, Any]] = []
-    barrier: dict[str, Any] | None = None
-    memory_hops = 0
-    needed_flags = False
-
-    for row in reversed(window):
-        if not needed_regs and not needed_bytes and not needed_flags:
-            break
-        parts = row["text"].strip().lower().split()
-        mnem = parts[0] if parts else ""
-        operands = " ".join(parts[1:])
-        bidx = operands.find("[")
-        pre_bracket = operands[:bidx] if bidx >= 0 else operands
-        in_bracket = operands[bidx:] if bidx >= 0 else ""
-        pre_regs = _extract_regs(pre_bracket, track_simd=track_simd)
-        addr_regs = [_canon_reg(t) for t in _REG_TOKEN_RE.findall(in_bracket) if not _is_zero_reg(t)]
-        addr_regs = [r for r in addr_regs if _CANON_REG_RE.match(r)]
-        has_wb = ("]!" in operands) or ("]," in operands)
-
-        if _FLAG_ONLY_SET_RE.match(mnem):
-            if needed_flags:
-                selected.append({**row, "reason": "flags"})
-                needed_flags = False
-                for tok in _REG_TOKEN_RE.findall(operands):
-                    if not _is_zero_reg(tok):
-                        reg = _canon_reg(tok)
-                        if _CANON_REG_RE.match(reg):
-                            needed_regs.add(reg)
-            continue
-
-        if _HARMLESS_RE.match(mnem) and not has_wb:
-            continue
-
-        if _STORE_RE.match(mnem):
-            writes = [a for a in (row.get("mem") or []) if a.get("op") in {"w", "rw"}]
-            touched = False
-            touched_mem: list[dict[str, Any]] = []
-            if writes and needed_bytes:
-                is_pair = mnem in {"stp", "stnp"}
-                if (is_pair and len(pre_regs) < 2) or (not is_pair and len(pre_regs) < 1):
-                    overlapping = [w for w in writes if _overlaps_bytes(needed_bytes, _parse_int_addr(w["addr"]), w["size"])]
-                    if overlapping:
-                        selected.append({**row, "reason": "non-gpr-store", "memTouched": overlapping})
-                        barrier = {"seq": row["seq"], "reason": f"non-GPR store provenance not tracked: {row['text']}"}
-                        break
-                if is_pair and len(pre_regs) >= 2:
-                    if len(writes) >= 2:
-                        for idx in (0, 1):
-                            w = writes[idx]
-                            base = _parse_int_addr(w["addr"])
-                            if _overlaps_bytes(needed_bytes, base, w["size"]):
-                                _clear_bytes(needed_bytes, base, w["size"])
-                                if not _is_zero_reg(pre_regs[idx]):
-                                    needed_regs.add(_canon_reg(pre_regs[idx]))
-                                touched_mem.append(w)
-                                touched = True
-                    else:
-                        w = writes[0]
-                        base = _parse_int_addr(w["addr"])
-                        half = max(1, w["size"] // 2)
-                        if _overlaps_bytes(needed_bytes, base, half):
-                            _clear_bytes(needed_bytes, base, half)
-                            if not _is_zero_reg(pre_regs[0]):
-                                needed_regs.add(_canon_reg(pre_regs[0]))
-                            touched = True
-                        if _overlaps_bytes(needed_bytes, base + half, w["size"] - half):
-                            _clear_bytes(needed_bytes, base + half, w["size"] - half)
-                            if not _is_zero_reg(pre_regs[1]):
-                                needed_regs.add(_canon_reg(pre_regs[1]))
-                            touched = True
-                        if touched:
-                            touched_mem.append(w)
-                else:
-                    for w in writes:
-                        base = _parse_int_addr(w["addr"])
-                        if _overlaps_bytes(needed_bytes, base, w["size"]):
-                            _clear_bytes(needed_bytes, base, w["size"])
-                            if pre_regs and not _is_zero_reg(pre_regs[0]):
-                                needed_regs.add(_canon_reg(pre_regs[0]))
-                            touched_mem.append(w)
-                            touched = True
-            if touched:
-                memory_hops += 1
-                if include_address_deps:
-                    needed_regs.update(addr_regs)
-                selected.append({**row, "reason": "memory-write", "memTouched": touched_mem})
-                continue
-            if has_wb and addr_regs and addr_regs[0] in needed_regs:
-                selected.append({**row, "reason": "writeback-base"})
-            continue
-
-        if _LOAD_RE.match(mnem):
-            is_pair = mnem in {"ldp", "ldnp"}
-            raw_dests = pre_regs[:2] if is_pair else pre_regs[:1]
-            dests = [(idx, "" if _is_zero_reg(tok) else _canon_reg(tok)) for idx, tok in enumerate(raw_dests)]
-            matched = [(idx, reg) for idx, reg in dests if reg and reg in needed_regs]
-            if not matched:
-                if has_wb and addr_regs and addr_regs[0] in needed_regs:
-                    selected.append({**row, "reason": "writeback-base"})
-                continue
-            reads = [a for a in (row.get("mem") or []) if a.get("op") in {"r", "rw"}]
-            if not reads:
-                selected.append({**row, "reason": "memory input"})
-                barrier = {"seq": row["seq"], "reason": "memory provenance requires recorded access addresses and values"}
-                break
-            touched_mem = []
-            if is_pair and len(dests) == 2:
-                if len(reads) >= 2:
-                    for idx, reg in matched:
-                        needed_regs.discard(reg)
-                        acc = reads[idx]
-                        _add_bytes(needed_bytes, _parse_int_addr(acc["addr"]), acc["size"])
-                        touched_mem.append(acc)
-                else:
-                    acc = reads[0]
-                    base = _parse_int_addr(acc["addr"])
-                    half = max(1, acc["size"] // 2)
-                    for idx, reg in matched:
-                        needed_regs.discard(reg)
-                        _add_bytes(needed_bytes, base if idx == 0 else base + half, half if idx == 0 else acc["size"] - half)
-                    touched_mem.append(acc)
-            else:
-                for _, reg in matched:
-                    needed_regs.discard(reg)
-                for acc in reads:
-                    _add_bytes(needed_bytes, _parse_int_addr(acc["addr"]), acc["size"])
-                    touched_mem.append(acc)
-            memory_hops += 1
-            if include_address_deps:
-                needed_regs.update(addr_regs)
-            selected.append({**row, "reason": "memory-read", "memTouched": touched_mem})
-            continue
-
-        if not _SUPPORTED_ALU_RE.match(mnem) and not (track_simd and _SIMD_CRYPTO_OP_RE.match(mnem)):
-            if needed_regs or needed_bytes or needed_flags:
-                barrier = {"seq": row["seq"], "reason": f"unsupported instruction or call: {mnem}"}
-                break
-            continue
-
-        first_op = operands.split(",", 1)[0].strip()
-        dst_is_zero = _is_zero_reg(first_op)
-        dst = "" if dst_is_zero else _canon_reg(first_op)
-        if not dst_is_zero and not _is_valid_reg(dst, track_simd=track_simd):
-            barrier = {"seq": row["seq"], "reason": "unrecognized destination operand"}
-            break
-        sets_needed_flags = needed_flags and bool(_FLAG_ALU_SET_RE.match(mnem))
-        writes_needed_dst = (not dst_is_zero) and (dst in needed_regs)
-        if not writes_needed_dst and not sets_needed_flags:
-            continue
-        selected.append(row if writes_needed_dst else {**row, "reason": "flags"})
-        if writes_needed_dst:
-            needed_regs.discard(dst)
-            if mnem in {"movk", "bfi", "bfxil", "bfm", "aese", "aesd", "sha1c", "sha1p", "sha1m", "sha256h", "sha256h2", "ins"}:
-                needed_regs.add(dst)
-        if sets_needed_flags:
-            needed_flags = False
-        if _FLAG_READ_RE.match(mnem):
-            needed_flags = True
-        if "," in operands:
-            rest = operands.split(",", 1)[1]
-            src_regs = [_canon_reg(t) for t in _extract_regs(rest, track_simd=track_simd) if not _is_zero_reg(t)]
-        else:
-            src_regs = []
-        for sreg in src_regs:
-            if _is_valid_reg(sreg, track_simd=track_simd):
-                needed_regs.add(sreg)
-
-    selected.reverse()
-    unresolved_regs = sorted(needed_regs)
-    unresolved_mem = _merge_byte_ranges(needed_bytes)
-    return {
-        "register": seed_reg,
-        "memSeed": seed_mem,
-        "scanned": len(window),
-        "selected": selected,
-        "memoryHops": memory_hops,
-        "unresolved": unresolved_regs,
-        "unresolvedMem": unresolved_mem,
-        "barrier": barrier,
-        "complete": barrier is None and not unresolved_regs and not unresolved_mem and not needed_flags,
-    }
-
-
-def diff_trace_rows(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]) -> dict[str, Any]:
-    min_len = min(len(rows_a), len(rows_b))
-    first_pc_div: dict[str, Any] | None = None
-    first_data_div: dict[str, Any] | None = None
-    div_writes: dict[str, dict[str, Any]] = {}
-    pcs_a: dict[str, int] = {}
-    pcs_b: dict[str, int] = {}
-    for r in rows_a:
-        pcs_a[r["addr"]] = pcs_a.get(r["addr"], 0) + 1
-    for r in rows_b:
-        pcs_b[r["addr"]] = pcs_b.get(r["addr"], 0) + 1
-
-    for i in range(min_len):
-        a, b = rows_a[i], rows_b[i]
-        if a["addr"] != b["addr"]:
-            first_pc_div = {
-                "index": i,
-                "seqA": a["seq"],
-                "seqB": b["seq"],
-                "pcA": a["addr"],
-                "pcB": b["addr"],
-                "textA": a["text"],
-                "textB": b["text"],
-                "contextBefore": [{"seq": x["seq"], "addr": x["addr"], "text": x["text"]} for x in rows_a[max(0, i - 3):i]],
-            }
-            break
-        mem_a, mem_b = a.get("mem") or [], b.get("mem") or []
-        mem_diffs: list[dict[str, Any]] = []
-        for mi in range(max(len(mem_a), len(mem_b))):
-            ma = mem_a[mi] if mi < len(mem_a) else None
-            mb = mem_b[mi] if mi < len(mem_b) else None
-            if ma != mb:
-                mem_diffs.append({"a": ma, "b": mb})
-                if ma and mb and ma.get("op") in {"w", "rw"} and ma["addr"] == mb["addr"] and ma["val"] != mb["val"]:
-                    prev = div_writes.get(ma["addr"])
-                    if prev:
-                        prev["count"] += 1
-                    elif len(div_writes) < 64:
-                        div_writes[ma["addr"]] = {
-                            "addr": ma["addr"],
-                            "pc": a["addr"],
-                            "seq": a["seq"],
-                            "valA": ma["val"],
-                            "valB": mb["val"],
-                            "count": 1,
-                        }
-        reg_diffs: list[dict[str, str]] = []
-        regs_a, regs_b = a.get("regs"), b.get("regs")
-        if isinstance(regs_a, list) and isinstance(regs_b, list):
-            for ri in range(min(len(regs_a), len(regs_b))):
-                if regs_a[ri] != regs_b[ri]:
-                    reg_diffs.append({"reg": f"x{ri}", "valA": regs_a[ri], "valB": regs_b[ri]})
-            if a.get("sp") and b.get("sp") and a["sp"] != b["sp"]:
-                reg_diffs.append({"reg": "sp", "valA": a["sp"], "valB": b["sp"]})
-        if first_data_div is None and (mem_diffs or reg_diffs):
-            first_data_div = {
-                "index": i,
-                "seq": a["seq"],
-                "pc": a["addr"],
-                "text": a["text"],
-                "memDiffs": mem_diffs[:4],
-                "regDiffs": reg_diffs[:12],
-            }
-
-    shared = sum(1 for pc in pcs_a if pc in pcs_b)
-    only_a = sorted(({"pc": pc, "hits": h} for pc, h in pcs_a.items() if pc not in pcs_b), key=lambda x: -x["hits"])
-    only_b = sorted(({"pc": pc, "hits": h} for pc, h in pcs_b.items() if pc not in pcs_a), key=lambda x: -x["hits"])
-    return {
-        "countA": len(rows_a),
-        "countB": len(rows_b),
-        "alignedPrefix": first_pc_div["index"] if first_pc_div else min_len,
-        "identicalControlFlow": first_pc_div is None and len(rows_a) == len(rows_b),
-        "firstPcDivergence": first_pc_div,
-        "firstDataDivergence": first_data_div,
-        "divergentMemoryWrites": list(div_writes.values()),
-        "pcSummary": {
-            "uniquePcsA": len(pcs_a),
-            "uniquePcsB": len(pcs_b),
-            "sharedPcs": shared,
-            "onlyInA": only_a[:16],
-            "onlyInB": only_b[:16],
-        },
-    }
+from .vm_devirt import (
+    build_virtual_disasm_and_pseudo_c,
+    reconstruct_virtual_cfg_and_format,
+)
+from .vm_handler_lifter import (
+    _COND_TO_C,
+    _classify_handler_semantics,
+    _detect_vm_storage_layout,
+    _detect_vrf_layout,
+    _disasm_dispatcher_prelude,
+    _disasm_handler_from_image,
+    _fold_field_bitop,
+    _format_field_label,
+    _infer_lifted_op_hint,
+    _lift_vm_handler_body,
+    _load_store_width_bytes,
+    _make_field_e,
+    _parse_mem_bracket,
+    _render_lifted_effect,
+    _split_arm_ops,
+    _vm_expr_fmt,
+    _vm_expr_subst,
+    _vm_expr_subst_from_regs,
+)
 
 
 def _classify_table_span(span: int) -> str:
@@ -525,10 +116,15 @@ def _classify_table_span(span: int) -> str:
 
 def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> dict[str, Any]:
     dispatchers: dict[str, dict[str, Any]] = {}
+    compact_edges: dict[str, dict[str, Any]] = {}
     pages: dict[int, dict[str, Any]] = {}
     total_reads = 0
     total_writes = 0
     total_crypto = 0
+    edge_rows = 0
+    dispatcher_rows = 0
+    compact_rows = 0
+    full_rows = 0
 
     if rows:
         bucket_size = max(1, math.ceil(len(rows) / 16))
@@ -562,11 +158,56 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
             }
         ]
 
+    def _rec_disp(target_map: dict[str, dict[str, Any]], src_pc: str, insn: str, kind: str, seq_v: int, dst_pc: str) -> dict[str, Any]:
+        d = target_map.get(src_pc)
+        if d is None:
+            d = {"insn": insn, "kind": kind, "hits": 0, "targets": {}, "seqs": []}
+            target_map[src_pc] = d
+        d["hits"] += 1
+        if len(d["targets"]) < 4096 or dst_pc in d["targets"]:
+            d["targets"][dst_pc] = d["targets"].get(dst_pc, 0) + 1
+        if len(d["seqs"]) < 256:
+            d["seqs"].append((seq_v, dst_pc))
+        return d
+
     for i, row in enumerate(rows):
-        parts = row["text"].strip().split()
-        mnem = parts[0].lower() if parts else ""
         win = windows[min(bucket_count - 1, i // bucket_size)]
         win["totalInsns"] += 1
+
+        # 1. Explicit dispatcher snapshot row (dispatchPc + handlerPc)
+        if row.get("dispatchPc") and row.get("handlerPc"):
+            dispatcher_rows += 1
+            win["indirectBranches"] += 1
+            _rec_disp(dispatchers, row["dispatchPc"], "dispatcher-hook", "dispatcher-hook", row["seq"], row["handlerPc"])
+            continue
+
+        # 2. Explicit edge row (from + to, empty text)
+        if row.get("from") and row.get("to"):
+            if _parse_int_addr(row["from"]) == 0:
+                continue
+            edge_rows += 1
+            d = _rec_disp(compact_edges, row["from"], "edge", "edge", row["seq"], row["to"])
+            if len(d["targets"]) >= 2:
+                win["indirectBranches"] += 1
+            continue
+
+        text_s = (row.get("text") or "").strip()
+        # 3. Compact PC-only row (empty text): detect non-sequential jumps
+        if not text_s:
+            compact_rows += 1
+            if i > 0 and not rows[i - 1].get("from"):
+                prev_pc_i = _parse_int_addr(rows[i - 1]["addr"])
+                cur_pc_i = _parse_int_addr(row["addr"])
+                if prev_pc_i + 4 != cur_pc_i:
+                    d = _rec_disp(compact_edges, rows[i - 1]["addr"], "compact-jump", "compact-jump", rows[i - 1]["seq"], row["addr"])
+                    if len(d["targets"]) >= 2:
+                        win["indirectBranches"] += 1
+            continue
+
+        # 4. Full disassembled instruction row
+        full_rows += 1
+        parts = text_s.split()
+        mnem = parts[0].lower() if parts else ""
 
         if _CRYPTO_OP_RE.match(mnem):
             total_crypto += 1
@@ -575,30 +216,33 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
         if _RET_OP_RE.match(mnem) and i > 0:
             # Detect Meituan-style x30-relative inline jump-table dispatcher (`add x30, x30, wN, uxtw; ...; ret`)
             for back in range(max(0, i - 3), i):
-                if _LR_WRITE_RE.match(rows[back]["text"].strip().lower()):
+                if _is_lr_compute_insn((rows[back].get("text") or "").strip().lower()):
                     is_x30_ret_dispatch = True
                     break
-        if _INDIRECT_BRANCH_RE.match(mnem) or is_x30_ret_dispatch:
+        is_sparse_ret = False
+        if _RET_OP_RE.match(mnem) and not is_x30_ret_dispatch and isinstance(row.get("regs"), list) and len(row["regs"]) >= 31:
+            cand_ret_tgt = _resolve_indirect_target_from_regs(text_s, row.get("regs"))
+            if cand_ret_tgt is not None:
+                if i + 1 < len(rows):
+                    is_sparse_ret = _parse_int_addr(rows[i + 1]["addr"]) != _parse_int_addr(cand_ret_tgt)
+                elif i > 0:
+                    is_sparse_ret = rows[i]["addr"] in dispatchers
+        if _INDIRECT_BRANCH_RE.match(mnem) or is_x30_ret_dispatch or is_sparse_ret:
             # Skip ARM64 PLT veneer jumps (`br x16` / `br x17`) to keep VMP dispatcher list clean
             is_plt_veneer = (not is_x30_ret_dispatch) and mnem == "br" and len(parts) >= 2 and parts[1].lower() in {"x16", "x17"}
             if not is_plt_veneer:
                 win["indirectBranches"] += 1
-                if i + 1 < len(rows):
-                    nxt = rows[i + 1]["addr"]
-                    d = dispatchers.get(row["addr"])
-                    if d is None:
-                        d = {
-                            "insn": row["text"].strip(),
-                            "kind": "x30-ret-table" if is_x30_ret_dispatch else "indirect-branch",
-                            "hits": 0,
-                            "targets": {},
-                            "seqs": [],
-                        }
-                        dispatchers[row["addr"]] = d
-                    d["hits"] += 1
-                    d["targets"][nxt] = d["targets"].get(nxt, 0) + 1
-                    if len(d["seqs"]) < 256:
-                        d["seqs"].append((row["seq"], nxt))
+                reg_tgt = _resolve_indirect_target_from_regs(text_s, row.get("regs"))
+                nxt = reg_tgt if reg_tgt is not None else (rows[i + 1]["addr"] if i + 1 < len(rows) else None)
+                if nxt is not None:
+                    _rec_disp(
+                        dispatchers,
+                        row["addr"],
+                        text_s,
+                        "x30-ret-table" if is_x30_ret_dispatch else ("indirect-reg-snapshot" if reg_tgt is not None else "indirect-branch"),
+                        row["seq"],
+                        nxt,
+                    )
 
         for acc in row.get("mem") or []:
             addr = _parse_int_addr(acc["addr"])
@@ -633,6 +277,11 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
                 if len(p["writer_pcs"]) < 64 or row["addr"] in p["writer_pcs"]:
                     p["writer_pcs"][row["addr"]] = p["writer_pcs"].get(row["addr"], 0) + 1
 
+    # Merge multi-target non-sequential transitions from edge/compact modes (provably indirect on ARM64)
+    for src_pc, d in compact_edges.items():
+        if len(d["targets"]) >= 2 and src_pc not in dispatchers:
+            dispatchers[src_pc] = d
+
     all_indirect = sorted(
         (
             {
@@ -650,7 +299,7 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
             }
             for pc, d in dispatchers.items()
         ),
-        key=lambda item: -(item["hits"] * item["uniqueTargets"]),
+        key=lambda item: (-_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[0], -_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[1]),
     )
 
     prev_cap = max(8, min(int(max_preview), 256))
@@ -754,7 +403,14 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
     full_vm_stream = fold_vm_stream(rows, {d["pc"] for d in likely_dispatchers}, max_steps=256) if likely_dispatchers else []
     vm_stream = full_vm_stream[:prev_cap]
 
+    trace_kind = (
+        "dispatcher"
+        if dispatcher_rows > 0 and full_rows == 0
+        else ("edge" if edge_rows > 0 and full_rows == 0 else ("compact" if compact_rows > 0 and full_rows == 0 else "full"))
+    )
+
     return {
+        "traceKind": trace_kind,
         "totalInstructions": len(rows),
         "hasMemoryTrace": (total_reads + total_writes) > 0,
         "totalMemReads": total_reads,
@@ -792,6 +448,23 @@ def fold_vm_stream(
     cur: dict[str, Any] | None = None
 
     for i, r in enumerate(rows):
+        dpc = (r.get("dispatchPc") or r.get("from") or "").lower()
+        hpc = (r.get("handlerPc") or r.get("to") or "").lower()
+        if dpc and hpc:
+            if dpc in norm_pcs:
+                if cur is not None:
+                    cur["insnCount"] = max(1, int(r.get("seq", i)) - int(cur["startSeq"]))
+                    steps.append(cur)
+                cur = {
+                    "dispatchPc": dpc,
+                    "handlerPc": hpc,
+                    "startSeq": r.get("seq", i),
+                    "insnCount": 1,
+                    "memReads": 0,
+                    "memWrites": 0,
+                    "repeatCount": 1,
+                }
+            continue
         pc = (r.get("addr") or "").lower()
         if pc in norm_pcs and i + 1 < len(rows):
             if cur is not None:
@@ -836,3 +509,553 @@ def fold_vm_stream(
     for idx, st in enumerate(compressed):
         st["step"] = idx
     return compressed
+
+
+def profile_vm_architecture(
+    rows_or_path: str | Path | Iterable[dict[str, Any]],
+    *,
+    binary_path: str | Path | None = None,
+    image_base: int | str = 0,
+    max_handlers: int = 64,
+    max_rows: int = 2_000_000,
+) -> dict[str, Any]:
+    """xdec-inspired automated VMP skeleton profiler.
+
+    Works seamlessly over million-row `dispatcher`, `edge`, `compact`, or `full` traces:
+      1. Identifies primary & secondary dispatchers with handler fanout;
+      2. Scores VPC (Virtual PC) candidate registers (monotonically advancing / constant-stride GPRs)
+         and VM-context / register-file / constant-table base pointers when `regs` are present;
+      3. Builds a Per-Handler Semantic ISA Table (static disassembly from `binary_path` or dynamic
+         instruction aggregation from `full` traces) classifying handlers into crypto/alu/load/store/branch_cond/ext_call;
+      4. Produces a compact run-length-folded macro-VM stream preview and concrete deobfuscation recommendations.
+    """
+    dispatchers: dict[str, dict[str, Any]] = {}
+    compact_edges: dict[str, dict[str, Any]] = {}
+    # Store per-dispatcher event tuples (handlerPc, regs[:29], vpcAddr_int|None, vpcBytesHex|None, vpcPreDelta)
+    disp_events_by_pc: dict[str, list[tuple[str, list[int] | None, int | None, str | None, int]]] = {}
+    # For full traces, capture executed instruction mnemonics per handler
+    dyn_handler_mnems: dict[str, list[str]] = {}
+    dyn_handler_disasm: dict[str, list[str]] = {}
+
+    total_rows = 0
+    edge_rows = 0
+    dispatcher_rows = 0
+    compact_rows = 0
+    full_rows = 0
+    prev_row: dict[str, Any] | None = None
+    prev_was_indirect = False
+    prev_disp_pc: str | None = None
+    prev_handler_pc: str | None = None
+    pending_reg_handler_pc: str | None = None
+    pending_sparse_ret: tuple[dict[str, Any], str, str] | None = None
+    recent_texts: list[str] = []
+
+    def _add_disp(tmap: dict[str, dict[str, Any]], src: str, insn: str, kind: str, seq_v: int, dst: str) -> dict[str, Any]:
+        d = tmap.get(src)
+        if d is None:
+            d = {"insn": insn, "kind": kind, "hits": 0, "targets": {}, "seqs": []}
+            tmap[src] = d
+        d["hits"] += 1
+        if len(d["targets"]) < 4096 or dst in d["targets"]:
+            d["targets"][dst] = d["targets"].get(dst, 0) + 1
+        if len(d["seqs"]) < 4096:
+            d["seqs"].append((seq_v, dst))
+        return d
+
+    def _record_disp_event(src: str, dst: str, row_obj: dict[str, Any]) -> None:
+        regs_raw = row_obj.get("regs")
+        regs_parsed: list[int] | None = None
+        if isinstance(regs_raw, list) and len(regs_raw) >= 29:
+            try:
+                regs_parsed = [_parse_int_addr(v) for v in regs_raw[:29]]
+            except Exception:
+                regs_parsed = None
+        vpc_addr_raw = row_obj.get("vpcAddr")
+        vpc_addr_i = _parse_int_addr(vpc_addr_raw) if vpc_addr_raw is not None else None
+        vpc_bytes = row_obj.get("vpcBytesHex") if isinstance(row_obj.get("vpcBytesHex"), str) else None
+        vpc_pre = int(row_obj.get("vpcPreDelta", 0) or 0)
+        if regs_parsed is None and vpc_addr_i is None and vpc_bytes is None:
+            return
+        bucket = disp_events_by_pc.setdefault(src, [])
+        if len(bucket) < 4096:
+            bucket.append((dst, regs_parsed, vpc_addr_i, vpc_bytes, vpc_pre))
+
+    for r in _iter_rows(rows_or_path, max_rows=max_rows):
+        total_rows += 1
+        if pending_sparse_ret is not None:
+            p_row, p_text, p_tgt = pending_sparse_ret
+            pending_sparse_ret = None
+            cur_addr_chk = r.get("addr") or r.get("from") or r.get("dispatchPc")
+            if cur_addr_chk and _parse_int_addr(cur_addr_chk) != _parse_int_addr(p_tgt):
+                _add_disp(dispatchers, p_row["addr"], p_text, "indirect-reg-snapshot", p_row["seq"], p_tgt)
+                _record_disp_event(p_row["addr"], p_tgt, p_row)
+
+        if r.get("dispatchPc") and r.get("handlerPc"):
+            dispatcher_rows += 1
+            src, dst = r["dispatchPc"], r["handlerPc"]
+            _add_disp(dispatchers, src, "dispatcher-hook", "dispatcher-hook", r["seq"], dst)
+            _record_disp_event(src, dst, r)
+            prev_row = r
+            pending_reg_handler_pc = None
+            continue
+
+        if r.get("from") and r.get("to"):
+            if _parse_int_addr(r["from"]) == 0:
+                continue
+            edge_rows += 1
+            _add_disp(compact_edges, r["from"], "edge", "edge", r["seq"], r["to"])
+            _record_disp_event(r["from"], r["to"], r)
+            prev_row = r
+            pending_reg_handler_pc = None
+            continue
+
+        text_s = (r.get("text") or "").strip()
+        if not text_s:
+            compact_rows += 1
+            if prev_row is not None and not prev_row.get("from"):
+                p_i = _parse_int_addr(prev_row["addr"])
+                c_i = _parse_int_addr(r["addr"])
+                if p_i + 4 != c_i:
+                    _add_disp(compact_edges, prev_row["addr"], "compact-jump", "compact-jump", prev_row["seq"], r["addr"])
+                    _record_disp_event(prev_row["addr"], r["addr"], prev_row)
+            prev_row = r
+            pending_reg_handler_pc = None
+            continue
+
+        full_rows += 1
+        parts = text_s.split()
+        mnem = parts[0].lower() if parts else ""
+        is_x30_ret = bool(_RET_OP_RE.match(mnem) and any(_is_lr_compute_insn(t) for t in recent_texts[-3:]))
+        is_plt = (not is_x30_ret) and mnem == "br" and len(parts) >= 2 and parts[1].lower() in {"x16", "x17"}
+        is_ind_now = bool((_INDIRECT_BRANCH_RE.match(mnem) or is_x30_ret) and not is_plt)
+        is_cand_sparse_ret = bool(_RET_OP_RE.match(mnem) and not is_x30_ret and isinstance(r.get("regs"), list) and len(r["regs"]) >= 31)
+
+        if pending_reg_handler_pc is not None:
+            if _parse_int_addr(r["addr"]) == _parse_int_addr(pending_reg_handler_pc):
+                prev_handler_pc = pending_reg_handler_pc
+            else:
+                prev_handler_pc = None
+            pending_reg_handler_pc = None
+
+        # If this row is an indirect branch WITH PREINST `regs` (e.g. real on-device QBDI
+        # `onlyAtPcs=[dispPc], recordRegs=true`), resolve `handlerPc` immediately from `regs`!
+        reg_tgt_now = _resolve_indirect_target_from_regs(text_s, r.get("regs")) if (is_ind_now or is_cand_sparse_ret) else None
+        if reg_tgt_now is not None and is_ind_now:
+            _add_disp(
+                dispatchers,
+                r["addr"],
+                text_s,
+                "x30-ret-table" if is_x30_ret else "indirect-reg-snapshot",
+                r["seq"],
+                reg_tgt_now,
+            )
+            _record_disp_event(r["addr"], reg_tgt_now, r)
+            prev_was_indirect = False
+            prev_disp_pc = r["addr"]
+            prev_handler_pc = None
+            pending_reg_handler_pc = reg_tgt_now
+        elif reg_tgt_now is not None and is_cand_sparse_ret:
+            pending_sparse_ret = (r, text_s, reg_tgt_now)
+            prev_was_indirect = False
+            prev_handler_pc = None
+        else:
+            if prev_row is not None and prev_was_indirect:
+                _add_disp(dispatchers, prev_row["addr"], prev_row["text"].strip(), "indirect-branch", prev_row["seq"], r["addr"])
+                _record_disp_event(prev_row["addr"], r["addr"], prev_row)
+                prev_disp_pc = prev_row["addr"]
+                prev_handler_pc = r["addr"]
+            if prev_handler_pc is not None and not is_ind_now:
+                ml = dyn_handler_mnems.setdefault(prev_handler_pc, [])
+                if len(ml) < 128:
+                    ml.append(mnem)
+                dl = dyn_handler_disasm.setdefault(prev_handler_pc, [])
+                if len(dl) < 24:
+                    dl.append(f"{r['addr']}: {text_s}")
+            if is_ind_now:
+                prev_handler_pc = None
+            prev_was_indirect = is_ind_now
+        recent_texts.append(text_s.lower())
+        if len(recent_texts) > 6:
+            recent_texts.pop(0)
+        prev_row = r
+
+    if pending_sparse_ret is not None:
+        p_row, p_text, p_tgt = pending_sparse_ret
+        if p_row["addr"] in dispatchers:
+            _add_disp(dispatchers, p_row["addr"], p_text, "indirect-reg-snapshot", p_row["seq"], p_tgt)
+            _record_disp_event(p_row["addr"], p_tgt, p_row)
+
+    for src, d in compact_edges.items():
+        if len(d["targets"]) >= 2 and src not in dispatchers:
+            dispatchers[src] = d
+
+    ranked = sorted(
+        (
+            {
+                "pc": pc,
+                "insn": d["insn"],
+                "kind": d["kind"],
+                "hits": d["hits"],
+                "uniqueTargets": len(d["targets"]),
+                "likelyVmpDispatcher": (d["hits"] >= 4 and len(d["targets"]) >= 3) or (d["hits"] >= 8 and len(d["targets"]) >= 2),
+                "_targets": d["targets"],
+                "_seqs": d["seqs"],
+            }
+            for pc, d in dispatchers.items()
+        ),
+        key=lambda item: (-_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[0], -_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[1]),
+    )
+
+    primary = next((d for d in ranked if d["likelyVmpDispatcher"]), ranked[0] if ranked else None)
+
+    # 1. Automated VPC / VM-Context / Scratch Register Profiling from dispatcher reg snapshots
+    vpc_candidates: list[dict[str, Any]] = []
+    vm_ctx_candidates: list[dict[str, Any]] = []
+    vm_scratch_regs: list[dict[str, Any]] = []
+    primary_events = disp_events_by_pc.get(primary["pc"]) if primary is not None else None
+    reg_samples = [ev[1] for ev in (primary_events or ()) if ev[1] is not None]
+    handler_pc_samples = [_parse_int_addr(ev[0]) for ev in (primary_events or ()) if ev[1] is not None]
+    if primary is not None and len(reg_samples) >= 4:
+        n_samp = len(reg_samples)
+        for ri in range(29):
+            vals = [s[ri] for s in reg_samples]
+            # The indirect-branch target register itself (`br xN` -> `regs[N] == handlerPc`) is native PC, never VPC!
+            if vals == handler_pc_samples:
+                continue
+            uniq = set(vals)
+            val_counts = Counter(vals)
+            dom_val, dom_cnt = val_counts.most_common(1)[0]
+            stability = dom_cnt / n_samp
+
+            # Constant / near-constant pointer -> VM context / register-file / jump-table base
+            if dom_val >= 0x10000 and stability >= 0.85:
+                vm_ctx_candidates.append({
+                    "reg": f"x{ri}",
+                    "dominantVal": hex(dom_val),
+                    "stabilityRatio": round(stability, 3),
+                    "uniqueValues": len(uniq),
+                })
+                continue
+
+            if len(uniq) < 3:
+                continue
+
+            # Compute signed 64-bit consecutive deltas
+            deltas: list[int] = []
+            for k in range(1, n_samp):
+                diff = vals[k] - vals[k - 1]
+                if diff > (1 << 63):
+                    diff -= 1 << 64
+                elif diff < -(1 << 63):
+                    diff += 1 << 64
+                if diff != 0:
+                    deltas.append(diff)
+            if len(deltas) >= 3:
+                pos_small = [d for d in deltas if 1 <= d <= 32]
+                neg_small = [d for d in deltas if -32 <= d <= -1]
+                pos_ratio = len(pos_small) / len(deltas)
+                neg_ratio = len(neg_small) / len(deltas)
+                dominant_stride, stride_cnt = Counter(deltas).most_common(1)[0]
+                stride_consistency = stride_cnt / len(deltas)
+                # VPC advances forward with small positive stride (bytecode pointer or VPC index)
+                if pos_ratio >= 0.55 and (1 <= dominant_stride <= 32 or pos_ratio >= 0.70):
+                    score = round(pos_ratio * 0.6 + stride_consistency * 0.4, 3)
+                    vpc_candidates.append({
+                        "reg": f"x{ri}",
+                        "score": score,
+                        "dominantStride": dominant_stride,
+                        "positiveSmallStepRatio": round(pos_ratio, 3),
+                        "strideConsistency": round(stride_consistency, 3),
+                        "uniqueValues": len(uniq),
+                        "minVal": hex(min(vals)),
+                        "maxVal": hex(max(vals)),
+                        "isPointerLike": min(vals) >= 0x10000,
+                        "sampleValues": [hex(v) for v in vals[:6]],
+                    })
+                    continue
+                if neg_ratio >= 0.70 and -32 <= dominant_stride <= -1:
+                    score = round((neg_ratio * 0.5 + stride_consistency * 0.3), 3)
+                    vpc_candidates.append({
+                        "reg": f"x{ri}",
+                        "score": score,
+                        "dominantStride": dominant_stride,
+                        "positiveSmallStepRatio": 0.0,
+                        "strideConsistency": round(stride_consistency, 3),
+                        "uniqueValues": len(uniq),
+                        "minVal": hex(min(vals)),
+                        "maxVal": hex(max(vals)),
+                        "isPointerLike": min(vals) >= 0x10000,
+                        "sampleValues": [hex(v) for v in vals[:6]],
+                    })
+                    continue
+
+            if len(uniq) >= 4:
+                vm_scratch_regs.append({
+                    "reg": f"x{ri}",
+                    "uniqueValues": len(uniq),
+                    "sampleValues": [hex(v) for v in vals[:4]],
+                })
+
+        vpc_candidates.sort(key=lambda c: (-c["score"], -(1 if c["isPointerLike"] else 0), -c["uniqueValues"]))
+        vm_ctx_candidates.sort(key=lambda c: (-c["stabilityRatio"], c["reg"]))
+
+    # 1B. Per-Handler Dynamic Register-Delta & VPC-Transition Behavior + Virtual CFG + Opcode-Field Recovery
+    top_vpc_reg = vpc_candidates[0]["reg"] if vpc_candidates else None
+    top_vpc_idx = int(top_vpc_reg[1:]) if (top_vpc_reg and top_vpc_reg.startswith("x")) else None
+    top_vpc_stride = int(vpc_candidates[0]["dominantStride"]) if vpc_candidates else 0
+    handler_reg_deltas: dict[str, dict[str, Any]] = {}
+    virtual_cfg: dict[str, Any] | None = None
+    bytecode_format: dict[str, Any] | None = None
+    virtual_disasm: list[dict[str, Any]] = []
+
+    if primary is not None and primary_events and len(primary_events) >= 2:
+        handler_reg_deltas, virtual_cfg, bytecode_format = reconstruct_virtual_cfg_and_format(
+            primary_events,
+            top_vpc_reg=top_vpc_reg,
+            top_vpc_idx=top_vpc_idx,
+            top_vpc_stride=top_vpc_stride,
+        )
+
+    # 2. Per-Handler Semantic ISA Table (static binary disassembly or dynamic full-trace aggregation)
+    img_obj = None
+    md_obj = None
+    inferred_slide = _parse_int_addr(image_base) if image_base else 0
+    if binary_path:
+        try:
+            from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs  # type: ignore
+            from .binary_vmp import load_binary
+
+            img_obj = load_binary(binary_path)
+            md_obj = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            if not inferred_slide and primary is not None:
+                p_va = _parse_int_addr(primary["pc"])
+                min_seg_va = min((s.vaddr for s in img_obj.segments if s.filesz > 0), default=0)
+                # Standard Unicorn default image base 0x1_0000_0000 for PIE ELF (vaddr near 0)
+                if p_va >= 0x1_0000_0000 and min_seg_va < 0x1000_0000:
+                    inferred_slide = 0x1_0000_0000
+        except Exception:
+            img_obj = None
+            md_obj = None
+
+    handler_isa_table: list[dict[str, Any]] = []
+    isa_cat_counts: Counter[str] = Counter()
+    vm_stream_preview: list[dict[str, Any]] = []
+    avg_insns_overall: float | None = None
+    dispatcher_prelude: dict[str, Any] | None = None
+    handler_lifted_effects: dict[str, list[dict[str, Any]]] = {}
+    vrf_reg_votes: Counter[str] = Counter()
+
+    if primary is not None:
+        seqs = primary["_seqs"]
+        # Estimate average ARM64 instructions per handler from consecutive dispatch seq deltas
+        handler_spans: dict[str, list[int]] = {}
+        all_spans: list[int] = []
+        for idx in range(len(seqs) - 1):
+            cur_seq, cur_h = seqs[idx]
+            nxt_seq, _ = seqs[idx + 1]
+            delta = nxt_seq - cur_seq
+            if delta > 0:
+                all_spans.append(delta)
+                handler_spans.setdefault(cur_h, []).append(delta)
+        if all_spans:
+            avg_insns_overall = round(sum(all_spans) / len(all_spans), 1)
+
+        prelude_vpc_delta = 0
+        prelude_decoded_fields: dict[str, tuple[Any, ...]] = {}
+        if img_obj is not None and md_obj is not None:
+            pre_info = _disasm_dispatcher_prelude(img_obj, md_obj, _parse_int_addr(primary["pc"]), inferred_slide, top_vpc_reg)
+            prelude_vpc_delta = int(pre_info["vpcDelta"])
+            prelude_decoded_fields = pre_info["decodedFields"]
+            if pre_info["disasm"]:
+                dispatcher_prelude = {
+                    "vpcReg": top_vpc_reg,
+                    "vpcDelta": prelude_vpc_delta,
+                    "decodedFields": pre_info["decodedFieldLabels"],
+                    "disasm": pre_info["disasm"],
+                }
+
+        vm_ctx_reg_set = {c["reg"] for c in vm_ctx_candidates}
+        total_hits = max(1, primary["hits"])
+        top_handlers = sorted(primary["_targets"].items(), key=lambda kv: -kv[1])[:max(1, min(int(max_handlers), 256))]
+        raw_handler_disasms: list[tuple[str, int, list[str], list[str]]] = []
+        for h_pc, hits in top_handlers:
+            disasm_lines: list[str] = []
+            mnems: list[str] = []
+            if img_obj is not None and md_obj is not None:
+                disasm_lines = _disasm_handler_from_image(img_obj, md_obj, _parse_int_addr(h_pc), inferred_slide)
+                mnems = [ln.split(": ", 1)[1].split()[0].lower() for ln in disasm_lines if ": " in ln]
+            if not mnems and h_pc in dyn_handler_mnems:
+                mnems = dyn_handler_mnems[h_pc]
+                disasm_lines = dyn_handler_disasm.get(h_pc, [])
+            raw_handler_disasms.append((h_pc, hits, disasm_lines, mnems))
+
+        detected_vrf_reg, detected_vrf_shift, detected_vsp_reg, detected_vsp_elem_bytes = _detect_vm_storage_layout(
+            [d_lines for _, _, d_lines, _ in raw_handler_disasms],
+            top_vpc_reg,
+        )
+
+        for h_idx, (h_pc, hits, disasm_lines, mnems) in enumerate(raw_handler_disasms):
+            sem_kind, dom_mnems, op_hint = _classify_handler_semantics(mnems)
+            dyn_info = handler_reg_deltas.get(h_pc) or {}
+            lifted = _lift_vm_handler_body(
+                disasm_lines,
+                vpc_reg=top_vpc_reg,
+                vpc_delta=prelude_vpc_delta,
+                decoded_fields=prelude_decoded_fields,
+                vm_ctx_regs=vm_ctx_reg_set,
+                stride_bytes=top_vpc_stride or 16,
+                vrf_base_reg=detected_vrf_reg,
+                vrf_shift=detected_vrf_shift,
+                vsp_base_reg=detected_vsp_reg,
+                vsp_elem_bytes=detected_vsp_elem_bytes,
+            ) if disasm_lines else {"liftedSemantics": None, "vrfReg": None, "_effects": []}
+            if lifted["vrfReg"]:
+                vrf_reg_votes[lifted["vrfReg"]] += 1
+            if lifted["_effects"]:
+                handler_lifted_effects[h_pc] = lifted["_effects"]
+                l_sem, l_hint = _infer_lifted_op_hint(lifted["_effects"], dyn_info.get("vpcBehavior") == "loop_or_backward_branch")
+                if l_sem:
+                    sem_kind = l_sem
+                if l_hint:
+                    op_hint = l_hint
+            if dyn_info.get("isVmBranch"):
+                op_hint = "vm_loop_branch" if dyn_info.get("vpcBehavior") == "loop_or_backward_branch" else "vm_branch"
+                if sem_kind not in {"branch_cond", "ext_call"}:
+                    sem_kind = "vm_branch"
+            isa_cat_counts[sem_kind] += 1
+            spans = handler_spans.get(h_pc) or []
+            avg_h = round(sum(spans) / len(spans), 1) if spans else (len(disasm_lines) or None)
+            h_entry: dict[str, Any] = {
+                "handlerId": f"H{h_idx:02d}",
+                "handlerPc": h_pc,
+                "fileVa": hex(_parse_int_addr(h_pc) - inferred_slide) if (inferred_slide and _parse_int_addr(h_pc) >= inferred_slide) else h_pc,
+                "hits": hits,
+                "sharePct": round((hits / total_hits) * 100.0, 2),
+                "avgArmInsns": avg_h,
+                "inferredSemantic": sem_kind,
+                "vmOpHint": op_hint,
+                "dominantMnemonics": dom_mnems,
+                "sampleDisasm": disasm_lines[:12],
+            }
+            if lifted["liftedSemantics"]:
+                h_entry["liftedSemantics"] = lifted["liftedSemantics"]
+            if dyn_info:
+                h_entry["vpcBehavior"] = dyn_info["vpcBehavior"]
+                h_entry["isVmBranch"] = dyn_info["isVmBranch"]
+                h_entry["alwaysModifiedRegs"] = dyn_info["alwaysModifiedRegs"]
+                h_entry["sometimesModifiedRegs"] = dyn_info["sometimesModifiedRegs"]
+            handler_isa_table.append(h_entry)
+
+        if not detected_vrf_reg and vrf_reg_votes:
+            detected_vrf_reg = vrf_reg_votes.most_common(1)[0][0]
+        if dispatcher_prelude is not None:
+            if detected_vrf_reg:
+                dispatcher_prelude["vrfBaseReg"] = detected_vrf_reg
+                dispatcher_prelude["vrfSlotBits"] = 8 << detected_vrf_shift
+            if detected_vsp_reg:
+                dispatcher_prelude["vspBaseReg"] = detected_vsp_reg
+                dispatcher_prelude["vspSlotBits"] = detected_vsp_elem_bytes * 8
+
+        virtual_disasm, virtual_pseudo_c = build_virtual_disasm_and_pseudo_c(
+            primary_pc=primary["pc"],
+            primary_events=primary_events,
+            top_vpc_idx=top_vpc_idx,
+            virtual_cfg=virtual_cfg,
+            bytecode_format=bytecode_format,
+            handler_isa_table=handler_isa_table,
+            handler_lifted_effects=handler_lifted_effects,
+            prelude_decoded_fields=prelude_decoded_fields,
+            detected_vrf_reg=detected_vrf_reg,
+            detected_vrf_shift=detected_vrf_shift,
+            detected_vsp_reg=detected_vsp_reg,
+            detected_vsp_elem_bytes=detected_vsp_elem_bytes,
+        )
+
+        # Compact run-length macro-stream preview
+        for seq_v, h_pc in seqs[:512]:
+            if vm_stream_preview and vm_stream_preview[-1]["handlerPc"] == h_pc:
+                vm_stream_preview[-1]["repeatCount"] += 1
+            else:
+                vm_stream_preview.append({"startSeq": seq_v, "handlerPc": h_pc, "repeatCount": 1})
+                if len(vm_stream_preview) >= 64:
+                    break
+
+    trace_kind = (
+        "dispatcher"
+        if dispatcher_rows > 0 and full_rows == 0
+        else ("edge" if edge_rows > 0 and full_rows == 0 else ("compact" if compact_rows > 0 and full_rows == 0 else "full"))
+    )
+
+    recs: list[str] = []
+    if primary is not None:
+        recs.append(
+            f"Primary VMP dispatcher at {primary['pc']} ({primary['hits']} dispatches across {primary['uniqueTargets']} unique handlers"
+            + (f", avg {avg_insns_overall} ARM64 insns/handler" if avg_insns_overall is not None else "")
+            + ")."
+        )
+        if vpc_candidates:
+            top_v = vpc_candidates[0]
+            recs.append(
+                f"Top VPC candidate: {top_v['reg']} (score={top_v['score']}, stride={top_v['dominantStride']}, range {top_v['minVal']}..{top_v['maxVal']})."
+            )
+        elif not reg_samples:
+            recs.append(
+                f"Re-run with trace_mode='dispatcher' and dispatcher_pcs=['{primary['pc']}'] (or QBDI onlyAtPcs+recordRegs) to capture GPRs at dispatch for automated VPC/VM-context identification."
+            )
+        if virtual_cfg is not None:
+            recs.append(
+                f"Reconstructed Virtual CFG: {virtual_cfg['uniqueVpcs']} unique VPCs -> {virtual_cfg['blockCount']} virtual basic blocks, {virtual_cfg['branchEdgeCount']} branch edges ({virtual_cfg['loopBackEdges']} loops)."
+            )
+        if bytecode_format is not None:
+            of = bytecode_format["opcodeField"]
+            recs.append(
+                f"Recovered VM instruction format ({bytecode_format['strideBytes']}B words): opcode at byte offset {of['offset']} (width={of['width']}B, purity={of['purity']}), operand offsets={bytecode_format['operandByteOffsets']}."
+            )
+        if vm_ctx_candidates:
+            ctxs = ", ".join(f"{c['reg']}={c['dominantVal']}" for c in vm_ctx_candidates[:4])
+            recs.append(f"Constant pointer candidates (VM state / jump table / S-box bases): {ctxs}.")
+        if not binary_path and trace_kind in {"edge", "dispatcher", "compact"}:
+            recs.append("Pass binary='/path/to/lib.so' to disassemble every active handler into the semantic ISA table.")
+    else:
+        recs.append("No multi-target indirect dispatcher detected; inspect control-flow hotspots or broaden trace window.")
+
+    return {
+        "traceKind": trace_kind,
+        "totalRows": total_rows,
+        "primaryDispatcher": (
+            {
+                "pc": primary["pc"],
+                "insn": primary["insn"],
+                "kind": primary["kind"],
+                "hits": primary["hits"],
+                "uniqueHandlers": primary["uniqueTargets"],
+                "avgArmInsnsPerHandler": avg_insns_overall,
+                "regSnapshotsAnalyzed": len(reg_samples),
+            }
+            if primary is not None
+            else None
+        ),
+        "likelyVmpDispatchers": [
+            {
+                "pc": d["pc"],
+                "insn": d["insn"],
+                "kind": d["kind"],
+                "hits": d["hits"],
+                "uniqueTargets": d["uniqueTargets"],
+            }
+            for d in ranked
+            if d["likelyVmpDispatcher"]
+        ][:8],
+        "vpcCandidates": vpc_candidates[:6],
+        "vmContextBaseCandidates": vm_ctx_candidates[:10],
+        "vmScratchRegisters": vm_scratch_regs[:10],
+        "dispatcherPrelude": dispatcher_prelude,
+        "isaCategoryCounts": dict(isa_cat_counts),
+        "handlerIsaTable": handler_isa_table,
+        "virtualCfg": virtual_cfg,
+        "bytecodeFormat": bytecode_format,
+        "virtualDisassembly": virtual_disasm,
+        "virtualPseudoC": "\n".join(virtual_pseudo_c) if (primary is not None and virtual_pseudo_c) else "",
+        "vmStreamPreview": vm_stream_preview,
+        "recommendations": recs,
+    }

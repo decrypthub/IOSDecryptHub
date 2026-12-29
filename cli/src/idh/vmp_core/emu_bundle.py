@@ -200,6 +200,26 @@ class EmuBundle:
                 continue
         return out
 
+    def save_boundaries(self, boundaries: list[dict[str, Any]]) -> Path:
+        """Persist recorded external call/syscall boundaries (`xdec`-style ExternalBoundary log)."""
+        p = self.root / "boundaries.json"
+        _atomic_write_json(p, {"schemaVersion": SCHEMA_VERSION, "count": len(boundaries), "boundaries": boundaries})
+        return p
+
+    def load_boundaries(self) -> list[dict[str, Any]]:
+        p = self.root / "boundaries.json"
+        if not p.is_file():
+            return []
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("boundaries"), list):
+                return obj["boundaries"]
+            if isinstance(obj, list):
+                return obj
+        except Exception:
+            return []
+        return []
+
     def summary(self) -> dict[str, Any]:
         return {
             "bundleDir": str(self.root),
@@ -211,6 +231,7 @@ class EmuBundle:
             "segmentCount": len(self.segments),
             "totalSegmentBytes": sum(s.size for s in self.segments),
             "cachedLazyPages": len(self.list_lazy_pages()),
+            "recordedBoundaries": len(self.load_boundaries()),
             "meta": self.meta,
         }
 

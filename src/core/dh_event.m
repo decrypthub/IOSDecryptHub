@@ -4,15 +4,23 @@
 #import "dh_flow_swift.h"
 #import "log_store.h"
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
+#include <string.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 #include "dh_health.h"
 #ifndef DH_VERSION_STR
 #define DH_VERSION_STR "dev"
 #endif
+
+static NSString *dh_safe_utf8_cstr(const char *s) {
+    if (!s || !s[0]) return @"";
+    NSString *u = [NSString stringWithUTF8String:s];
+    return u ?: ([[NSString alloc] initWithBytes:s length:strlen(s) encoding:NSISOLatin1StringEncoding] ?: @"");
+}
 
 NSString *DHProcessGeneration(void) {
     static NSString *generation;
@@ -32,10 +40,23 @@ uint64_t DHMonotonicNS(void) {
 void DHStampEvent(DHLogEntry *event) {
     if (event.eventContext) return;
     DHFlowBoundary();
+    uint64_t tid = event.threadId;
+    if (!tid) {
+        pthread_threadid_np(NULL, &tid);
+        event.threadId = tid;
+    }
+    BOOL isMain = (pthread_main_np() == 1);
+    char tname[64] = {0};
+    if (pthread_getname_np(pthread_self(), tname, sizeof(tname)) != 0) tname[0] = 0;
+    tname[sizeof(tname) - 1] = 0;
+    const char *qlabel = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
     NSString *kind = event.category <= DHCategoryAsymmetric ? @"crypto"
         : event.category == DHCategoryNetwork ? @"network" : @"observation";
     NSMutableDictionary *context=[@{@"schemaVersion": @2, @"kind": kind, @"phase": @"complete",
         @"processGeneration": DHProcessGeneration(), @"pid": @(getpid()),
+        @"threadId": @(tid), @"isMainThread": @(isMain),
+        @"threadName": dh_safe_utf8_cstr(tname),
+        @"dispatchQueue": dh_safe_utf8_cstr(qlabel),
         @"agentBuild": @DH_VERSION_STR, @"monotonicNs": [NSString stringWithFormat:@"%llu", DHMonotonicNS()],
         @"parentCallId": DHCallID(dh_call_parent()), @"parentScope": @"active-paired-synchronous-functions"} mutableCopy];
     [context addEntriesFromDictionary:DHFlowFields(dh_call_async())];

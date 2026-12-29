@@ -70,7 +70,70 @@ static BOOL event_passes_context(DHLogEntry *event, NSDictionary *args) {
         id value = args[key];
         if (value && (![value isKindOfClass:NSString.class] || ![value isEqual:event.eventContext[keys[key]]])) return NO;
     }
+    if ([args[@"exclude_main_thread"] isKindOfClass:NSNumber.class] && [args[@"exclude_main_thread"] boolValue]) {
+        if ([event.eventContext[@"isMainThread"] boolValue]) return NO;
+    }
+    NSString *tFilter = [args[@"thread_name"] isKindOfClass:NSString.class] ? args[@"thread_name"] : nil;
+    if (tFilter.length) {
+        NSString *tname = [event.eventContext[@"threadName"] isKindOfClass:NSString.class] ? event.eventContext[@"threadName"] : @"";
+        NSString *qname = [event.eventContext[@"dispatchQueue"] isKindOfClass:NSString.class] ? event.eventContext[@"dispatchQueue"] : @"";
+        if ([tname rangeOfString:tFilter options:NSCaseInsensitiveSearch].location == NSNotFound &&
+            [qname rangeOfString:tFilter options:NSCaseInsensitiveSearch].location == NSNotFound) return NO;
+    }
+    NSString *qFilter = [args[@"dispatch_queue"] isKindOfClass:NSString.class] ? args[@"dispatch_queue"] : nil;
+    if (qFilter.length) {
+        NSString *qname = [event.eventContext[@"dispatchQueue"] isKindOfClass:NSString.class] ? event.eventContext[@"dispatchQueue"] : @"";
+        if ([qname rangeOfString:qFilter options:NSCaseInsensitiveSearch].location == NSNotFound) return NO;
+    }
     return YES;
+}
+
+static NSString *dh_normalize_pool_label(NSString *raw, BOOL isMain, uint64_t tid) {
+    if (isMain && !raw.length) return @"main-thread";
+    NSString *t = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] ?: @"";
+    if (!t.length) return tid ? [NSString stringWithFormat:@"unnamed(tid:%llu)", tid] : @"unnamed";
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"([-_#./:])\\d+$" options:0 error:nil];
+    NSString *norm = re ? [re stringByReplacingMatchesInString:t options:0 range:NSMakeRange(0, t.length) withTemplate:@"$1*"] : t;
+    return norm;
+}
+
+static NSArray<NSDictionary *> *dh_summarize_event_thread_pools(NSArray<DHLogEntry *> *events) {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *groups = [NSMutableDictionary dictionary];
+    for (DHLogEntry *e in events) {
+        BOOL isMain = [e.eventContext[@"isMainThread"] boolValue];
+        NSString *tname = [e.eventContext[@"threadName"] isKindOfClass:NSString.class] ? e.eventContext[@"threadName"] : @"";
+        NSString *qname = [e.eventContext[@"dispatchQueue"] isKindOfClass:NSString.class] ? e.eventContext[@"dispatchQueue"] : @"";
+        NSString *primary = qname.length ? qname : tname;
+        NSString *pool = dh_normalize_pool_label(primary, isMain, e.threadId);
+        NSMutableDictionary *g = groups[pool];
+        if (!g) {
+            g = [@{@"pool": pool, @"count": @0, @"mainThreadCount": @0,
+                   @"tids": [NSMutableSet set], @"queues": [NSMutableSet set], @"threads": [NSMutableSet set]} mutableCopy];
+            groups[pool] = g;
+        }
+        g[@"count"] = @([g[@"count"] unsignedIntegerValue] + 1);
+        if (isMain) g[@"mainThreadCount"] = @([g[@"mainThreadCount"] unsignedIntegerValue] + 1);
+        if (e.threadId) [(NSMutableSet *)g[@"tids"] addObject:@(e.threadId)];
+        if (qname.length && [(NSMutableSet *)g[@"queues"] count] < 8) [(NSMutableSet *)g[@"queues"] addObject:qname];
+        if (tname.length && [(NSMutableSet *)g[@"threads"] count] < 8) [(NSMutableSet *)g[@"threads"] addObject:tname];
+    }
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:groups.count];
+    for (NSString *k in groups) {
+        NSDictionary *g = groups[k];
+        NSMutableSet *tids = g[@"tids"];
+        [rows addObject:@{
+            @"pool": g[@"pool"], @"count": g[@"count"], @"mainThreadCount": g[@"mainThreadCount"],
+            @"uniqueThreadIds": @(tids.count),
+            @"sampleQueues": [(NSMutableSet *)g[@"queues"] allObjects],
+            @"sampleThreads": [(NSMutableSet *)g[@"threads"] allObjects],
+        }];
+    }
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSUInteger ca = [a[@"count"] unsignedIntegerValue], cb = [b[@"count"] unsignedIntegerValue];
+        if (ca != cb) return ca > cb ? NSOrderedAscending : NSOrderedDescending;
+        return [a[@"pool"] compare:b[@"pool"]];
+    }];
+    return rows;
 }
 
 static NSDictionary *project_event_dict(NSDictionary *src, NSArray *fields, NSNumber *detailMaxN) {
@@ -134,6 +197,8 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
 
     NSArray *src = [[DHLogStore shared] snapshotMatching:q category:cat minInputSize:minSize maxInputSize:maxSize];
     NSMutableArray *out = [NSMutableArray array];
+    BOOL wantPools = [args[@"group_by_thread"] isKindOfClass:NSNumber.class] && [args[@"group_by_thread"] boolValue];
+    NSMutableArray<DHLogEntry *> *matchedEntries = wantPools ? [NSMutableArray array] : nil;
     NSUInteger matched = 0;
     uint64_t oldestReturned = 0;
     uint64_t newestReturned = 0;
@@ -144,6 +209,7 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
         if (!event_passes_context(e, args)) continue;
         if (!event_passes_extra(e, outHexEq, outHexPre, outLen, tid, sinceMs, untilMs, stackHas)) continue;
         matched++;
+        if (matchedEntries) [matchedEntries addObject:e];
         if ((NSInteger)matched <= offset) continue;
         if ((NSInteger)out.count < limit) {
             if (!newestReturned) newestReturned = e.seq;
@@ -158,6 +224,7 @@ static NSDictionary *tool_query_events(NSDictionary *args) {
         @"has_more": @((NSUInteger)(offset + (NSInteger)out.count) < matched),
         @"events": out,
     } mutableCopy];
+    if (matchedEntries) res[@"thread_pools"] = dh_summarize_event_thread_pools(matchedEntries);
     if (oldestReturned) res[@"next_before_seq"] = @(oldestReturned);
     if (newestReturned) res[@"latest_seq"] = @(newestReturned);
     return tool_ok(res);

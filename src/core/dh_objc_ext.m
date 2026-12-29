@@ -7,6 +7,7 @@
 #import "log_store.h"
 #include <ctype.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <math.h>
 #include <malloc/malloc.h>
 #include <mach/mach.h>
@@ -475,6 +476,105 @@ typedef union {
     SEL      sel;
 } DHArgStorage;
 
+static BOOL dh_parse_strict_i64(NSString *s, int64_t *outVal) {
+    if (![s isKindOfClass:[NSString class]]) return NO;
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return NO;
+    const char *cs = trimmed.UTF8String;
+    if (!cs) return NO;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(cs, &end, 0);
+    if (end == cs || *end != '\0' || errno == ERANGE) return NO;
+    if (outVal) *outVal = (int64_t)v;
+    return YES;
+}
+
+static BOOL dh_parse_strict_u64(NSString *s, uint64_t *outVal) {
+    if (![s isKindOfClass:[NSString class]]) return NO;
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0 || [trimmed hasPrefix:@"-"]) return NO;
+    const char *cs = trimmed.UTF8String;
+    if (!cs) return NO;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(cs, &end, 0);
+    if (end == cs || *end != '\0' || errno == ERANGE) return NO;
+    if (outVal) *outVal = (uint64_t)v;
+    return YES;
+}
+
+static BOOL dh_parse_strict_double(NSString *s, double *outVal) {
+    if (![s isKindOfClass:[NSString class]]) return NO;
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return NO;
+    const char *cs = trimmed.UTF8String;
+    if (!cs) return NO;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(cs, &end);
+    if (end == cs || *end != '\0' || errno == ERANGE || !isfinite(v)) return NO;
+    if (outVal) *outVal = v;
+    return YES;
+}
+
+static BOOL dh_parse_strict_bool(id val, BOOL *outVal) {
+    if ([val isKindOfClass:[NSNumber class]]) {
+        if (outVal) *outVal = [val boolValue];
+        return YES;
+    }
+    if ([val isKindOfClass:[NSString class]]) {
+        NSString *low = [[(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if ([low isEqualToString:@"true"] || [low isEqualToString:@"yes"] || [low isEqualToString:@"1"]) {
+            if (outVal) *outVal = YES;
+            return YES;
+        }
+        if ([low isEqualToString:@"false"] || [low isEqualToString:@"no"] || [low isEqualToString:@"0"]) {
+            if (outVal) *outVal = NO;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSData * _Nullable dh_parse_strict_hex_data(NSString *hex) {
+    if (![hex isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([trimmed hasPrefix:@"0x"] || [trimmed hasPrefix:@"0X"]) {
+        trimmed = [trimmed substringFromIndex:2];
+    }
+    NSMutableData *out = [NSMutableData data];
+    const char *cs = trimmed.UTF8String;
+    if (!cs) return nil;
+    int hi = -1;
+    for (const char *p = cs; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (isspace(ch) || ch == ':' || ch == '-' || ch == '_') continue;
+        int nibble = -1;
+        if (ch >= '0' && ch <= '9') nibble = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') nibble = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') nibble = ch - 'A' + 10;
+        else return nil;
+        if (hi < 0) hi = nibble;
+        else {
+            uint8_t b = (uint8_t)((hi << 4) | nibble);
+            [out appendBytes:&b length:1];
+            hi = -1;
+        }
+    }
+    if (hi >= 0) return nil;
+    return out;
+}
+
+static NSData * _Nullable dh_cstr_buffer_for_string(NSString *s) {
+    NSData *utf8 = [s dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *buf = [NSMutableData dataWithCapacity:(utf8.length + 1)];
+    if (utf8.length > 0) [buf appendData:utf8];
+    uint8_t nul = 0;
+    [buf appendBytes:&nul length:1];
+    return buf;
+}
+
 static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const char *rawTypeEnc,
                                   id value, DHArgStorage *slot, int32_t *intOutSlot, BOOL *intOutUsed,
                                   NSMutableArray *keep, NSString *fallbackLabel, NSString **errOut) {
@@ -519,46 +619,92 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
                 return YES;
             }
             if ([argType isEqualToString:@"double"]) {
-                double dv = [val isKindOfClass:[NSNumber class]] ? [val doubleValue] : ([val isKindOfClass:[NSString class]] ? strtod([val UTF8String], NULL) : 0.0);
+                double dv = 0.0;
+                if ([val isKindOfClass:[NSNumber class]]) {
+                    dv = [val doubleValue];
+                    if (!isfinite(dv)) { if (errOut) *errOut = [NSString stringWithFormat:@"%@: non-finite double value", fallbackLabel]; return NO; }
+                } else if (!dh_parse_strict_double(val, &dv)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid double value '%@'", fallbackLabel, val ?: @"(nil)"];
+                    return NO;
+                }
                 if (tc == 'f') { slot->f = (float)dv; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                else if (tc == '@') { NSNumber *boxed = @(dv); [keep addObject:boxed]; slot->ptr = (__bridge void *)boxed; [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex]; }
                 else { slot->d = dv; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
                 return YES;
             }
             if ([argType isEqualToString:@"float"]) {
-                float fv = [val isKindOfClass:[NSNumber class]] ? [val floatValue] : ([val isKindOfClass:[NSString class]] ? strtof([val UTF8String], NULL) : 0.0f);
+                double dv = 0.0;
+                if ([val isKindOfClass:[NSNumber class]]) {
+                    dv = [val doubleValue];
+                    if (!isfinite(dv)) { if (errOut) *errOut = [NSString stringWithFormat:@"%@: non-finite float value", fallbackLabel]; return NO; }
+                } else if (!dh_parse_strict_double(val, &dv)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid float value '%@'", fallbackLabel, val ?: @"(nil)"];
+                    return NO;
+                }
+                float fv = (float)dv;
+                if (!isfinite(fv)) { if (errOut) *errOut = [NSString stringWithFormat:@"%@: float overflow", fallbackLabel]; return NO; }
                 if (tc == 'd') { slot->d = (double)fv; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
+                else if (tc == '@') { NSNumber *boxed = @(fv); [keep addObject:boxed]; slot->ptr = (__bridge void *)boxed; [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex]; }
                 else { slot->f = fv; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
                 return YES;
             }
             if ([argType isEqualToString:@"int"] || [argType isEqualToString:@"i32"] || [argType isEqualToString:@"i64"]) {
-                int64_t n = [val isKindOfClass:[NSNumber class]] ? [val longLongValue] : ([val isKindOfClass:[NSString class]] ? strtoll([val UTF8String], NULL, 0) : 0);
+                int64_t n = 0;
+                if ([val isKindOfClass:[NSNumber class]]) {
+                    n = [val longLongValue];
+                } else if (!dh_parse_strict_i64(val, &n)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid %@ value '%@'", fallbackLabel, argType, val ?: @"(nil)"];
+                    return NO;
+                }
                 if (tc == 'c') { slot->i8 = (int8_t)n; [inv setArgument:&slot->i8 atIndex:(NSInteger)invIndex]; }
                 else if (tc == 's') { slot->i16 = (int16_t)n; [inv setArgument:&slot->i16 atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'i') { slot->i32 = (int32_t)n; [inv setArgument:&slot->i32 atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'B') { slot->b = (n != 0); [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'd') { slot->d = (double)n; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'f') { slot->f = (float)n; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                else if (tc == '@') { NSNumber *boxed = @(n); [keep addObject:boxed]; slot->ptr = (__bridge void *)boxed; [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex]; }
                 else { slot->i64 = n; [inv setArgument:&slot->i64 atIndex:(NSInteger)invIndex]; }
                 return YES;
             }
             if ([argType isEqualToString:@"uint"] || [argType isEqualToString:@"u32"] || [argType isEqualToString:@"u64"]) {
-                uint64_t n = [val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : ([val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : 0);
+                uint64_t n = 0;
+                if ([val isKindOfClass:[NSNumber class]]) {
+                    if ([(NSNumber *)val compare:@0] == NSOrderedAscending) {
+                        if (errOut) *errOut = [NSString stringWithFormat:@"%@: negative value not allowed for %@", fallbackLabel, argType];
+                        return NO;
+                    }
+                    n = [val unsignedLongLongValue];
+                } else if (!dh_parse_strict_u64(val, &n)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid %@ value '%@'", fallbackLabel, argType, val ?: @"(nil)"];
+                    return NO;
+                }
                 if (tc == 'C') { slot->u8 = (uint8_t)n; [inv setArgument:&slot->u8 atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'S') { slot->u16 = (uint16_t)n; [inv setArgument:&slot->u16 atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'I') { slot->u32 = (uint32_t)n; [inv setArgument:&slot->u32 atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'd') { slot->d = (double)n; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; }
                 else if (tc == 'f') { slot->f = (float)n; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; }
+                else if (tc == '@') { NSNumber *boxed = @(n); [keep addObject:boxed]; slot->ptr = (__bridge void *)boxed; [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex]; }
                 else { slot->u64 = n; [inv setArgument:&slot->u64 atIndex:(NSInteger)invIndex]; }
                 return YES;
             }
             if ([argType isEqualToString:@"bool"]) {
-                BOOL b = [val isKindOfClass:[NSNumber class]] ? [val boolValue] : ([val isKindOfClass:[NSString class]] ? ([[val lowercaseString] isEqualToString:@"true"] || [val isEqualToString:@"1"]) : NO);
-                slot->b = b;
-                [inv setArgument:&slot->b atIndex:(NSInteger)invIndex];
+                BOOL b = NO;
+                if (!dh_parse_strict_bool(val, &b)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid bool value '%@'", fallbackLabel, val ?: @"(nil)"];
+                    return NO;
+                }
+                if (tc == '@') { NSNumber *boxed = @(b); [keep addObject:boxed]; slot->ptr = (__bridge void *)boxed; [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex]; }
+                else { slot->b = b; [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; }
                 return YES;
             }
-            if ([argType isEqualToString:@"pointer"]) {
-                uint64_t p = [val isKindOfClass:[NSString class]] ? strtoull([val UTF8String], NULL, 0) : ([val isKindOfClass:[NSNumber class]] ? [val unsignedLongLongValue] : 0);
+            if ([argType isEqualToString:@"pointer"] || [argType isEqualToString:@"ptr"]) {
+                uint64_t p = 0;
+                if ([val isKindOfClass:[NSNumber class]]) {
+                    p = [val unsignedLongLongValue];
+                } else if (!dh_parse_strict_u64(val, &p)) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid pointer value '%@'", fallbackLabel, val ?: @"(nil)"];
+                    return NO;
+                }
                 slot->ptr = (void *)(uintptr_t)p;
                 [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
                 return YES;
@@ -567,6 +713,32 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
                 NSString *s = [val isKindOfClass:[NSString class]] ? val : @"";
                 slot->sel = NSSelectorFromString(s);
                 [inv setArgument:&slot->sel atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"class"]) {
+                NSString *s = [val isKindOfClass:[NSString class]] ? val : @"";
+                Class c = s.length ? objc_getClass(s.UTF8String) : Nil;
+                if (!c) {
+                    if (errOut) *errOut = [NSString stringWithFormat:@"%@: ObjC class '%@' not found", fallbackLabel, s];
+                    return NO;
+                }
+                slot->ptr = (__bridge void *)c;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                return YES;
+            }
+            if ([argType isEqualToString:@"cstr"]) {
+                if (tc == '@') {
+                    if (errOut) {
+                        *errOut = [NSString stringWithFormat:@"%@: cannot pass typed cstr to Objective-C object parameter '@'; use {type:'string', value:...} instead",
+                                   fallbackLabel];
+                    }
+                    return NO;
+                }
+                NSString *s = [val isKindOfClass:[NSString class]] ? val : ([val description] ?: @"");
+                NSData *buf = dh_cstr_buffer_for_string(s);
+                [keep addObject:buf];
+                slot->ptr = (void *)buf.bytes;
+                [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
                 return YES;
             }
             if ([argType isEqualToString:@"handle"]) {
@@ -604,18 +776,46 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
                 [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
                 return YES;
             }
-            if ([argType isEqualToString:@"data"]) {
-                NSData *d = [dict[@"hex"] isKindOfClass:[NSString class]] ? DHDataFromHex(dict[@"hex"])
-                          : ([dict[@"base64"] isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:dict[@"base64"] options:NSDataBase64DecodingIgnoreUnknownCharacters]
-                          : ([val isKindOfClass:[NSString class]] ? [val dataUsingEncoding:NSUTF8StringEncoding] : nil));
+            if ([argType isEqualToString:@"data"] || [argType isEqualToString:@"nsdata"] || [argType isEqualToString:@"nsdata_b64"]) {
+                NSData *d = nil;
+                if ([dict[@"hex"] isKindOfClass:[NSString class]]) {
+                    d = dh_parse_strict_hex_data(dict[@"hex"]);
+                } else if ([dict[@"base64"] isKindOfClass:[NSString class]]) {
+                    d = [[NSData alloc] initWithBase64EncodedString:dict[@"base64"] options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                } else if ([val isKindOfClass:[NSString class]]) {
+                    if ([argType isEqualToString:@"nsdata"] || [argType isEqualToString:@"nsdata_b64"]) {
+                        d = [[NSData alloc] initWithBase64EncodedString:val options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                    } else {
+                        d = [val dataUsingEncoding:NSUTF8StringEncoding];
+                    }
+                }
                 if (!d) { if (errOut) *errOut = @"invalid data encoding (provide hex, base64, or value)"; return NO; }
                 [keep addObject:d];
-                slot->ptr = (__bridge void *)d;
+                if (tc == '^' || tc == '*') {
+                    // 目标方法接收 raw pointer (如 +[NSData dataWithBytes:length:] 的 const void*)，安全传递字节缓冲指针而非 NSData* 对象头
+                    slot->ptr = (void *)d.bytes;
+                } else {
+                    slot->ptr = (__bridge void *)d;
+                }
                 [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
                 return YES;
             }
-            if ([argType isEqualToString:@"string"]) {
+            if ([argType isEqualToString:@"string"] || [argType isEqualToString:@"nsstring"]) {
                 NSString *s = [val isKindOfClass:[NSString class]] ? val : ([val description] ?: @"");
+                if (tc == '*') {
+                    NSData *buf = dh_cstr_buffer_for_string(s);
+                    [keep addObject:buf];
+                    slot->ptr = (void *)buf.bytes;
+                    [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+                    return YES;
+                }
+                if (tc == '^') {
+                    if (errOut) {
+                        *errOut = [NSString stringWithFormat:@"%@: refusing to pass %@ to raw pointer parameter '%s' (would pass NSString* header instead of bytes); use {type:'cstr'}, {type:'data', base64/hex:...}, {type:'pointer', value:'0x...'}, or {type:'null'}",
+                                   fallbackLabel, argType, enc];
+                    }
+                    return NO;
+                }
                 [keep addObject:s];
                 slot->ptr = (__bridge void *)s;
                 [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
@@ -672,9 +872,84 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
     }
 
     NSString *s = [value isKindOfClass:[NSString class]] ? value : [value description];
-    if (tc == 'd') { slot->d = strtod(s.UTF8String ?: "0", NULL); [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; return YES; }
-    if (tc == 'f') { slot->f = strtof(s.UTF8String ?: "0", NULL); [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; return YES; }
+    if (tc == 'd') {
+        double dv = 0.0;
+        if (!dh_parse_strict_double(s, &dv)) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"%@: cannot marshal plain string '%@' to double parameter '%s'", fallbackLabel, s ?: @"", enc];
+            return NO;
+        }
+        slot->d = dv; [inv setArgument:&slot->d atIndex:(NSInteger)invIndex]; return YES;
+    }
+    if (tc == 'f') {
+        double dv = 0.0;
+        if (!dh_parse_strict_double(s, &dv) || !isfinite((float)dv)) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"%@: cannot marshal plain string '%@' to float parameter '%s'", fallbackLabel, s ?: @"", enc];
+            return NO;
+        }
+        slot->f = (float)dv; [inv setArgument:&slot->f atIndex:(NSInteger)invIndex]; return YES;
+    }
     if (tc == ':') { slot->sel = NSSelectorFromString(s); [inv setArgument:&slot->sel atIndex:(NSInteger)invIndex]; return YES; }
+    if (tc == '*') {
+        // const char* 参数（如 +[NSString stringWithUTF8String:]）绝不能直接传 NSString* 指针，安全转为 NUL 结尾 UTF-8 C 字符串缓冲
+        NSData *buf = dh_cstr_buffer_for_string(s ?: @"");
+        [keep addObject:buf];
+        slot->ptr = (void *)buf.bytes;
+        [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+        return YES;
+    }
+    if (tc == '#') {
+        Class c = s.length ? objc_getClass(s.UTF8String) : Nil;
+        if (!c) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"%@: ObjC class '%@' not found for Class parameter", fallbackLabel, s ?: @""];
+            return NO;
+        }
+        slot->ptr = (__bridge void *)c;
+        [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];
+        return YES;
+    }
+    if (tc == '^') {
+        if (errOut) {
+            *errOut = [NSString stringWithFormat:@"%@: refusing to marshal plain string to raw pointer parameter '%s' (would pass NSString* header and crash/corrupt); use {type:'data', base64/hex:...}, {type:'cstr', value:...}, {type:'pointer', value:'0x...'}, {$intptr:0}, or {type:'null'}",
+                       fallbackLabel, enc];
+        }
+        return NO;
+    }
+    if (tc == 'B' || tc == 'c' || tc == 'C' || tc == 's' || tc == 'S' ||
+        tc == 'i' || tc == 'I' || tc == 'l' || tc == 'L' || tc == 'q' || tc == 'Q') {
+        if (tc == 'B') {
+            NSString *low = [[s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+            if ([low isEqualToString:@"true"] || [low isEqualToString:@"yes"] || [low isEqualToString:@"1"]) {
+                slot->b = YES; [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; return YES;
+            }
+            if ([low isEqualToString:@"false"] || [low isEqualToString:@"no"] || [low isEqualToString:@"0"]) {
+                slot->b = NO; [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; return YES;
+            }
+        }
+        if (tc == 'C' || tc == 'S' || tc == 'I' || tc == 'L' || tc == 'Q') {
+            uint64_t u = 0;
+            if (!dh_parse_strict_u64(s, &u)) {
+                if (errOut) *errOut = [NSString stringWithFormat:@"%@: cannot marshal plain string '%@' to unsigned scalar parameter '%s'; pass a JSON number or {type:'uint', value:...}", fallbackLabel, s ?: @"", enc];
+                return NO;
+            }
+            if (tc == 'C') { slot->u8 = (uint8_t)u; [inv setArgument:&slot->u8 atIndex:(NSInteger)invIndex]; }
+            else if (tc == 'S') { slot->u16 = (uint16_t)u; [inv setArgument:&slot->u16 atIndex:(NSInteger)invIndex]; }
+            else if (tc == 'I') { slot->u32 = (uint32_t)u; [inv setArgument:&slot->u32 atIndex:(NSInteger)invIndex]; }
+            else { slot->u64 = u; [inv setArgument:&slot->u64 atIndex:(NSInteger)invIndex]; }
+            return YES;
+        } else {
+            int64_t v = 0;
+            if (!dh_parse_strict_i64(s, &v)) {
+                if (errOut) *errOut = [NSString stringWithFormat:@"%@: cannot marshal plain string '%@' to scalar parameter '%s'; pass a JSON number or {type:'int', value:...}", fallbackLabel, s ?: @"", enc];
+                return NO;
+            }
+            if (tc == 'B') { slot->b = (v != 0); [inv setArgument:&slot->b atIndex:(NSInteger)invIndex]; }
+            else if (tc == 'c') { slot->i8 = (int8_t)v; [inv setArgument:&slot->i8 atIndex:(NSInteger)invIndex]; }
+            else if (tc == 's') { slot->i16 = (int16_t)v; [inv setArgument:&slot->i16 atIndex:(NSInteger)invIndex]; }
+            else if (tc == 'i') { slot->i32 = (int32_t)v; [inv setArgument:&slot->i32 atIndex:(NSInteger)invIndex]; }
+            else { slot->i64 = v; [inv setArgument:&slot->i64 atIndex:(NSInteger)invIndex]; }
+            return YES;
+        }
+    }
     [keep addObject:s];
     slot->ptr = (__bridge void *)s;
     [inv setArgument:&slot->ptr atIndex:(NSInteger)invIndex];

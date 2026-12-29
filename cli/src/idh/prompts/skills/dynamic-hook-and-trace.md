@@ -15,8 +15,12 @@
 
 - 先调用 `get_capabilities` / `get_capture_coverage` 与 `list_hooks` 确认当前进程支持该后端且未重复挂钩。
 - 避免对极高频底层基础函数（如全局 `malloc` / `objc_msgSend`）无过滤挂重型 Hook 或全量 Trace，否则会迅速打满事件预算或拖慢宿主进程。
+- **线程池 / GCD 队列降噪**：给高频 Hook 配置命中期过滤参数 `exclude_main_thread: true`、`thread_name` 或 `exclude_thread_name`（在 `libunwind` 栈回溯与 `max_hits` 计数**之前**生效，命中计入 `filtered_hits`，极大降低多线程池开销）；事后排查可用 `query_events(group_by_thread: true)` 查看按线程/GCD 队列族聚合的 `thread_pools`。
+- **VMP / 混淆函数 16 字节入口防护**：`hook_inline` 与 `trace_live_arm` 会在安装前预检入口 16 字节内的 PC 相对字面量、内联 `UDF`/数据表以及读取 `x30` 的调度器模式，命中高危特征时会主动拒绝以免破坏目标进程；仅在确认安全时显式传 `allow_vmp_hazard: true` 覆盖。
+- **`objc_call` 主动调用类型安全**：非纯字符串参数须使用标准 typed descriptor（`{"type":"q"|"Q"|"@"|"*"|"#"|"^"|...,"value":...}`）；裸字符串仅可绑定 `NSString`/`char*`/`Class`，不可冒充原始指针 `^`。
 - 使用 `trace_live_arm` 时明确设置合理的指令/记录预算，命中读取后及时确认是否需要 `trace_live_cancel`。
 - 对原生栈展开有特殊需求时，可先查 `get_unwind_state`，不要把异常展开/longjmp 视为 QBDI 透明支持路径。
+- 当目标进程拒绝注入或只读观察即可满足需求时，优先使用 Mode-0 进程外设备操作（`oop_memory_read`、`oop_scan_crypto`、`oop_sample_threads`、`oop_hw_watch`）。
 
 ## 3. 读取结果与善后清理
 

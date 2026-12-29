@@ -3,7 +3,7 @@
 Verifies a candidate re-implementation (Python script / module / CLI command) byte-for-byte
 against:
   1. Local Unicorn ARM64 emulation oracle over an ELF/Mach-O or `emu_bundle/`
-  2. Optional live device RPC oracle (ADH `native_call`/`java_call` or IDH `objc_call`)
+  2. Optional live iOS device RPC oracle (IDH `objc_call`)
   3. Optional inline-tamper poison probe (verifies clean vs inline-patched divergence)
 """
 from __future__ import annotations

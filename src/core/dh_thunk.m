@@ -65,6 +65,7 @@ typedef struct {
     char             name[160];
     _Atomic uint64_t hits;
     _Atomic uint64_t hits_baseline;
+    _Atomic uint64_t filtered_hits;
     _Atomic int      enabled;
     _Atomic int      auto_paused;     // 达到 max_hits 自动软停 (partial=true)
     _Atomic int      retired;         // 已硬卸载: 原代码已恢复, 槽位不再复用
@@ -90,6 +91,10 @@ typedef struct {
     _Atomic int      capture_multi_ready;      // 1 = capture_multi 内容完整可读
     char             capture_ret_multi[96];  // 同上, 但作用于「返回值寄存器」(post 路径)
     _Atomic int      capture_ret_multi_ready;
+    _Atomic unsigned thread_filter_seq;        // even = stable snapshot, odd = hot-update writer active
+    _Atomic int      exclude_main_thread;
+    char             thread_name[64];
+    char             exclude_thread_name[64];
     dh_hook_kind     kind;
     char             import_symbol[256]; // fishhook keeps this pointer for future images
     int              used;
@@ -341,6 +346,7 @@ static void dh_prepare_slot_options(int slot) {
     s->risky_target = o->risky_target;
     atomic_store_explicit(&s->auto_paused, 0, memory_order_relaxed);
     atomic_store_explicit(&s->hits_baseline, atomic_load_explicit(&s->hits, memory_order_relaxed), memory_order_relaxed);
+    atomic_store_explicit(&s->filtered_hits, 0, memory_order_relaxed);
     if (s->kind != DH_HOOK_METHOD) {
         s->method_arg_count = o->abi_declared ? o->argument_count : 0;
         s->method_simple_gpr = o->abi_declared;
@@ -374,6 +380,10 @@ static void dh_prepare_slot_options(int slot) {
     strlcpy(s->capture_ret_multi, o->capture_ret_multi, sizeof(s->capture_ret_multi));
     atomic_store(&s->capture_multi_ready, o->capture_multi[0] ? 2 : 0);
     atomic_store(&s->capture_ret_multi_ready, o->capture_ret_multi[0] ? 2 : 0);
+    atomic_store_explicit(&s->exclude_main_thread, o->exclude_main_thread ? 1 : 0, memory_order_relaxed);
+    strlcpy(s->thread_name, o->thread_name, sizeof(s->thread_name));
+    strlcpy(s->exclude_thread_name, o->exclude_thread_name, sizeof(s->exclude_thread_name));
+    atomic_store_explicit(&s->thread_filter_seq, 0, memory_order_release);
     g_dh_thunk_post[slot] = o->capture_return || o->capture_after || o->capture_ret_multi[0];
     g_dh_thunk_stack_bytes[slot] = s->method_stack_bytes;
     g_slot_targets[slot] = DHTargetIdentity(s->target ?: g_dh_thunk_orig[slot]);
@@ -1194,6 +1204,61 @@ static NSDictionary *dh_function_context(DHLogEntry *e, int slot, DHCallContext 
     return c;
 }
 
+static inline char dh_ascii_lower_ch(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static BOOL dh_cstr_ci_contains(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return YES;
+    if (!hay || !hay[0]) return NO;
+    size_t nlen = strlen(needle), hlen = strlen(hay);
+    if (nlen > hlen) return NO;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && dh_ascii_lower_ch(hay[i + j]) == dh_ascii_lower_ch(needle[j])) j++;
+        if (j == nlen) return YES;
+    }
+    return NO;
+}
+
+// Zero-allocation hit-time thread/GCD-queue pool filter evaluated BEFORE libunwind or max_hits accounting.
+// Uses a lock-free seqlock snapshot so update_slot hot-tuning never races concurrent worker-pool hits.
+static BOOL dh_hit_passes_thread_filter(const dh_slot_t *s) {
+    int exclMain = 0;
+    char incPat[64] = {0}, excPat[64] = {0};
+    BOOL stable = NO;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        unsigned seq1 = atomic_load_explicit(&s->thread_filter_seq, memory_order_acquire);
+        if (seq1 & 1u) continue;
+        exclMain = atomic_load_explicit(&s->exclude_main_thread, memory_order_relaxed);
+        memcpy(incPat, s->thread_name, sizeof(incPat));
+        memcpy(excPat, s->exclude_thread_name, sizeof(excPat));
+        incPat[sizeof(incPat) - 1] = 0;
+        excPat[sizeof(excPat) - 1] = 0;
+        // ARM64 seqlock acquire barrier: prevent payload memcpy loads above from floating past seq2 read.
+        atomic_thread_fence(memory_order_acquire);
+        unsigned seq2 = atomic_load_explicit(&s->thread_filter_seq, memory_order_relaxed);
+        if (seq1 == seq2) { stable = YES; break; }
+    }
+    if (!stable) {
+        exclMain = atomic_load_explicit(&s->exclude_main_thread, memory_order_acquire);
+        incPat[0] = 0;
+        excPat[0] = 0;
+    }
+    if (exclMain && pthread_main_np() == 1) return NO;
+    if (!incPat[0] && !excPat[0]) return YES;
+    char tname[64] = {0};
+    if (pthread_getname_np(pthread_self(), tname, sizeof(tname)) != 0) tname[0] = 0;
+    tname[sizeof(tname) - 1] = 0;
+    const char *qlabel = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    if (!qlabel) qlabel = "";
+    if (incPat[0] && !dh_cstr_ci_contains(tname, incPat) && !dh_cstr_ci_contains(qlabel, incPat))
+        return NO;
+    if (excPat[0] && (dh_cstr_ci_contains(tname, excPat) || dh_cstr_ci_contains(qlabel, excPat)))
+        return NO;
+    return YES;
+}
+
 // token 存在每次汇编帧中。递归、嵌套、同一线程复用均不靠文本/TID 猜配对。
 uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint64_t lr, const DHCPUContext *full) {
     int savedErrno=errno;
@@ -1208,14 +1273,19 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
         return 0;
     }
     int savedInternal=dh_in_hook;dh_in_hook=1;
-    // Check enabled / max_hits / sample_every / paused BEFORE unwinding so soft-stopped
-    // or auto-paused hooks never pay unwind overhead or trigger libunwind on VMP frames.
+    // Check enabled / thread-pool filter / max_hits / sample_every / paused BEFORE unwinding so
+    // soft-stopped, main-thread, or unrelated worker-pool hits pay zero libunwind overhead.
     if (!atomic_load_explicit(&s->enabled,memory_order_acquire)) {
         uint64_t guard=0;
         if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
         dh_in_hook=savedInternal;errno=savedErrno;return guard;
     }
-    const dh_hook_options *o = &g_slot_options[slot];
+    if (!dh_hit_passes_thread_filter(s)) {
+        atomic_fetch_add_explicit(&s->filtered_hits, 1, memory_order_relaxed);
+        uint64_t guard=0;
+        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        dh_in_hook=savedInternal;errno=savedErrno;return guard;
+    }
     uint64_t maxHits = atomic_load_explicit(&s->max_hits, memory_order_relaxed);
     unsigned int sampleEvery = atomic_load_explicit(&s->sample_every, memory_order_relaxed);
     if (sampleEvery == 0) sampleEvery = 1;
@@ -2254,6 +2324,24 @@ int dh_thunk_hot_update(int slot, const dh_hook_hot_update *upd, char *err, size
         }
         atomic_fetch_add_explicit(&s->capture_multi_ready, 1, memory_order_release);
     }
+    if (upd->has_exclude_main_thread || upd->has_thread_name || upd->has_exclude_thread_name) {
+        atomic_fetch_add_explicit(&s->thread_filter_seq, 1u, memory_order_acq_rel);
+        atomic_thread_fence(memory_order_acq_rel);
+        if (upd->has_exclude_main_thread) {
+            int ex = upd->exclude_main_thread ? 1 : 0;
+            atomic_store_explicit(&s->exclude_main_thread, ex, memory_order_relaxed);
+            g_slot_options[slot].exclude_main_thread = ex;
+        }
+        if (upd->has_thread_name) {
+            strlcpy(s->thread_name, upd->thread_name, sizeof(s->thread_name));
+            strlcpy(g_slot_options[slot].thread_name, upd->thread_name, sizeof(g_slot_options[slot].thread_name));
+        }
+        if (upd->has_exclude_thread_name) {
+            strlcpy(s->exclude_thread_name, upd->exclude_thread_name, sizeof(s->exclude_thread_name));
+            strlcpy(g_slot_options[slot].exclude_thread_name, upd->exclude_thread_name, sizeof(g_slot_options[slot].exclude_thread_name));
+        }
+        atomic_fetch_add_explicit(&s->thread_filter_seq, 1u, memory_order_release);
+    }
     if (upd->has_enabled) {
         if (upd->enabled) {
             atomic_store_explicit(&s->auto_paused, 0, memory_order_release);
@@ -2567,6 +2655,7 @@ int dh_thunk_list(dh_hook_info *out, int max) {
         uint64_t baseHits  = atomic_load_explicit(&g_slots[i].hits_baseline, memory_order_relaxed);
         out[n].hits    = totalHits;
         out[n].hits_since_install = totalHits >= baseHits ? (totalHits - baseHits) : totalHits;
+        out[n].filtered_hits = atomic_load_explicit(&g_slots[i].filtered_hits, memory_order_relaxed);
         out[n].original_imp = g_dh_thunk_orig[i]
             ? (uint64_t)(uintptr_t)ptrauth_strip(g_dh_thunk_orig[i], ptrauth_key_function_pointer) : 0;
         out[n].target_address = g_slots[i].target
@@ -2577,6 +2666,9 @@ int dh_thunk_list(dh_hook_info *out, int max) {
         out[n].risky_target = g_slots[i].risky_target;
         out[n].spill_to_file = g_slot_options[i].spill_to_file;
         out[n].capture_callstack = !atomic_load_explicit(&g_slots[i].disable_callstack, memory_order_relaxed);
+        out[n].exclude_main_thread = g_slot_options[i].exclude_main_thread;
+        strlcpy(out[n].thread_name, g_slot_options[i].thread_name, sizeof(out[n].thread_name));
+        strlcpy(out[n].exclude_thread_name, g_slot_options[i].exclude_thread_name, sizeof(out[n].exclude_thread_name));
         strlcpy(out[n].arg_contains, g_slot_options[i].arg_contains, sizeof(out[n].arg_contains));
         out[n].name    = g_slots[i].name;
         // capture_multi 必须回填: 否则 list_hooks 看不到多窗口配置, 用户没法自查是否真的生效。

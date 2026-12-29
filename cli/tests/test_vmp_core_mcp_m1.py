@@ -1,7 +1,8 @@
-"""M1 End-to-End Tests for unified `vmp_core` + all 8 native `vmp_*` MCP tools (IDH DeviceMCPServer)."""
+"""M1 End-to-End Tests for `idh.vmp_core` + all 9 native `vmp_*` MCP tools (IDH DeviceMCPServer)."""
 from __future__ import annotations
 
 import base64
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -11,9 +12,21 @@ from idh.device_api import DeviceClient
 from idh.device_mcp import DeviceMCPServer
 from idh.models import AppEndpoint
 
-WORKSPACE = Path(__file__).resolve().parents[4]
-BENCH_SO = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/build/libadhvmp_bench.so"
-BENCH_ORACLE = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/tools/vmp_cc.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCH_ORACLE = REPO_ROOT / "tests" / "vmp_benchmark" / "tools" / "vmp_cc.py"
+_ENSURE_PATH = REPO_ROOT / "tests" / "vmp_benchmark" / "tools" / "ensure_bench_binary.py"
+
+
+def _resolve_bench_bin() -> Path | None:
+    spec = importlib.util.spec_from_file_location("ensure_bench_binary", _ENSURE_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ensure_bench_binary()
+
+
+BENCH_BIN = _resolve_bench_bin()
 
 
 class _StubApp(ApplicationService):
@@ -37,7 +50,7 @@ class _StubApp(ApplicationService):
         return {"ok": True}
 
 
-@pytest.mark.skipif(not BENCH_SO.is_file(), reason="compiled VMP benchmark .so not present")
+@pytest.mark.skipif(BENCH_BIN is None or not BENCH_BIN.is_file(), reason="compiled in-repo VMP benchmark binary not available")
 def test_idh_device_mcp_exposes_and_executes_vmp_tools(tmp_path):
     srv = DeviceMCPServer(_StubApp())
 
@@ -55,12 +68,12 @@ def test_idh_device_mcp_exposes_and_executes_vmp_tools(tmp_path):
     assert snap["ok"] is True and snap["platform"] == "ios" and snap["segmentCount"] >= 2
 
     # 2. Binary analysis + Oracle 25/25 verification on L2 (x30 + 151KB white-box AES)
-    an = _call("vmp_analyze_binary", {"path": str(BENCH_SO), "use_cache": False})
+    an = _call("vmp_analyze_binary", {"path": str(BENCH_BIN), "use_cache": False})
     assert len(an["x30InlineDispatchers"]) >= 1
     assert an["whiteboxLutCandidates"][0]["sizeBytes"] == 151552
 
     ver = _call("vmp_verify_oracle", {
-        "binary": str(BENCH_SO),
+        "binary": str(BENCH_BIN),
         "symbol": "vmp_l2_sign",
         "candidate_script": str(BENCH_ORACLE),
         "candidate_func": "compute_l2",

@@ -95,6 +95,10 @@ int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64
 // 安全返回 0；检测到危险返回 -1 并在 reason_out 写入具体原因。
 int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t reason_len);
 
+// 仅用于 hook_inline 的 16B 入口安全预检：识别 <16B 短函数紧邻下个函数序言（覆写 16B 会踩坏相邻函数）
+// 以及链接器 branch-island / veneer 跳板（ADRP x16/x17; ADD/LDR x16/x17; BR/BRAA x16/x17）。
+int analysis_check_inline_prologue_hazard(uint64_t addr, char *reason_out, size_t reason_len);
+
 // ============================================================
 // 符号 / 内存
 // ============================================================

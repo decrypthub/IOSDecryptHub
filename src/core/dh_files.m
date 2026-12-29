@@ -11,10 +11,46 @@ static NSString *dh_files_container(void) {
     return NSHomeDirectory();
 }
 
-// 规范化相对路径: 去首尾空白与 /, 拒绝 .. 与 NUL
+// 若传入当前 App 沙盒容器内的绝对路径（含 /var/... 或 /private/var/...），剥离容器前缀还原为相对路径；
+// 非当前容器的绝对路径原样返回，交由后续白名单校验拒绝。
+static NSString *dh_files_strip_container_prefix(NSString *path) {
+    if (![path hasPrefix:@"/"]) return path;
+    NSString *stdRoot = [dh_files_container() stringByStandardizingPath];
+    if (stdRoot.length == 0) return path;
+    NSString *realRoot = [stdRoot stringByResolvingSymlinksInPath];
+    NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithCapacity:4];
+    void (^addRoot)(NSString *) = ^(NSString *r) {
+        if (!r.length) return;
+        while (r.length > 1 && [r hasSuffix:@"/"]) r = [r substringToIndex:r.length - 1];
+        if (![roots containsObject:r]) [roots addObject:r];
+    };
+    addRoot(stdRoot);
+    addRoot(realRoot);
+    if ([stdRoot hasPrefix:@"/var/"]) addRoot([@"/private" stringByAppendingString:stdRoot]);
+    else if ([stdRoot hasPrefix:@"/private/var/"]) addRoot([stdRoot substringFromIndex:8]);
+    if ([realRoot hasPrefix:@"/var/"]) addRoot([@"/private" stringByAppendingString:realRoot]);
+    else if ([realRoot hasPrefix:@"/private/var/"]) addRoot([realRoot substringFromIndex:8]);
+
+    NSString *stdPath = [path stringByStandardizingPath];
+    for (NSString *candidate in @[path, stdPath]) {
+        for (NSString *root in roots) {
+            if ([candidate isEqualToString:root]) return @"";
+            NSString *prefix = [root stringByAppendingString:@"/"];
+            if ([candidate hasPrefix:prefix]) {
+                return [candidate substringFromIndex:prefix.length];
+            }
+        }
+    }
+    return path;
+}
+
+// 规范化相对路径: 识别当前 App 容器内绝对路径、去首尾空白与 /, 拒绝 .. 与 NUL
 static NSString * _Nullable dh_files_norm_rel(NSString * _Nullable rel) {
     if (!rel || rel.length == 0) return @"";
     NSString *p = [rel stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (p.length == 0) return @"";
+    if ([p containsString:@".."] || [p rangeOfString:@"\0"].location != NSNotFound) return nil;
+    p = dh_files_strip_container_prefix(p);
     while ([p hasPrefix:@"/"]) p = [p substringFromIndex:1];
     if (p.length == 0) return @"";
     if ([p containsString:@".."] || [p rangeOfString:@"\0"].location != NSNotFound) return nil;
@@ -71,7 +107,8 @@ static NSString * _Nullable dh_files_resolve_abs(NSString *rel, BOOL mustExist, 
         }
         abs = [[root stringByAppendingPathComponent:rel] stringByStandardizingPath];
     }
-    if (![abs hasPrefix:root]) {
+    NSString *rootSlash = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+    if (![abs isEqualToString:root] && ![abs hasPrefix:rootSlash]) {
         if (err) *err = [NSError errorWithDomain:@"dh_files" code:403 userInfo:@{NSLocalizedDescriptionKey: @"路径越界"}];
         return nil;
     }

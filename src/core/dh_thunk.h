@@ -68,6 +68,9 @@ typedef struct dh_hook_options {
     uint64_t max_hits; // 默认 10000 (0=不限, 上限 1000000); 超限自动软停并标记 partial
     unsigned int sample_every; // 采样步长 (默认 1=每次都记, N=每 N 次记 1 次)
     char arg_contains[128]; // 可选不区分大小写子串过滤(命中参数/detail 才入队)
+    int exclude_main_thread; // 1 = 命中主线程(pthread_main_np()==1)时在 unwind 前直接跳过
+    char thread_name[64]; // 可选不区分大小写子串过滤(匹配 pthread 线程名或当前 GCD dispatch queue label)
+    char exclude_thread_name[64]; // 可选不区分大小写子串排除(匹配 pthread 线程名或 GCD queue label 则跳过)
     int risky_target; // 1 = inline 目标为非符号或非函数起点/外部镜像, unhook 时强警告
     int fixed_abi; // ObjC 元数据不能识别 ...；post 需要调用者确认固定非变参原型。
     int ptr_arg, len_arg, max_bytes;
@@ -103,6 +106,7 @@ typedef struct {
     dh_hook_kind kind;
     uint64_t     hits;
     uint64_t     hits_since_install;
+    uint64_t     filtered_hits;
     uint64_t     original_imp;
     uint64_t     target_address;
     uint64_t     max_hits;
@@ -111,6 +115,9 @@ typedef struct {
     int          risky_target;
     int          spill_to_file;
     int          capture_callstack;
+    int          exclude_main_thread;
+    char         thread_name[64];
+    char         exclude_thread_name[64];
     char         arg_contains[128];
     const char  *name;    // 符号名 / "-[Class sel]"
     int          capture_ptr_arg;   // >=0: 从该寄存器位置的指针参数抓内存; -1: 未开启
@@ -165,6 +172,9 @@ typedef struct {
     int has_max_hits;          uint64_t max_hits;
     int has_enabled;           int enabled;
     int has_capture_multi;     char capture_multi[96];
+    int has_exclude_main_thread; int exclude_main_thread;
+    int has_thread_name;       char thread_name[64];
+    int has_exclude_thread_name; char exclude_thread_name[64];
 } dh_hook_hot_update;
 int  dh_thunk_hot_update(int slot, const dh_hook_hot_update *upd, char *err, size_t errsz);
 

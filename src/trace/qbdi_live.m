@@ -50,6 +50,8 @@ typedef struct {
     DHCPUContext entry,exit;
     DHRawStack stack;
     _Atomic int state;
+    _Atomic unsigned readers;
+    uint64_t id;
     int slot,savedErrno,guestErrno,callOK,truncated,originalInternal;
     uint64_t target,original,threadFilter,threadID,token,started,finished;
     unsigned capacity,count,timeBudget,transfers;
@@ -80,6 +82,7 @@ _Static_assert(offsetof(DHLiveSession,entry)==16,"assembly fallback entry layout
 static pthread_mutex_t sessionLock=PTHREAD_MUTEX_INITIALIZER;
 static DHLiveSession *sessions[8];
 static unsigned sessionCount;
+static uint64_t nextSessionId;
 static _Atomic(DHLiveSession *) armedSession;
 static __thread int inLive;
 int dh_live_current(void) {return inLive || dh_control_is_owner();}
@@ -184,10 +187,25 @@ static VMAction live_transfer(VMInstanceRef vm,const VMState *state,GPRState *g,
     return QBDI_CONTINUE;
 }
 #endif
-static NSString *trace_id(unsigned index) {return [NSString stringWithFormat:@"%@:trace:%u",DHProcessGeneration(),index];}
+static NSString *trace_id(uint64_t index) {return [NSString stringWithFormat:@"%@:trace:%llu",DHProcessGeneration(),(unsigned long long)index];}
 static DHLiveSession *find_session(NSString *identifier) {
-    for (unsigned i=0;i<sessionCount;i++) if ([identifier isEqual:trace_id(i)]) return sessions[i];
+    for (unsigned i=0;i<sessionCount;i++) if ([identifier isEqual:trace_id(sessions[i]->id)]) return sessions[i];
     return NULL;
+}
+static void free_session_buffers(DHLiveSession *s) {
+    if (!s) return;
+#if DH_HAVE_QBDI
+    if (s->vm && !s->control.vmAbandoned) { qbdi_terminateVM(s->vm); s->vm = NULL; }
+#endif
+    if (s->mapping && s->mapping != MAP_FAILED && !s->control.vmAbandoned) {
+        munmap(s->mapping, s->mappingSize);
+        s->mapping = NULL;
+        s->mappingSize = 0;
+    }
+    free(s->memRecords);  s->memRecords = NULL;
+    free(s->simdRecords); s->simdRecords = NULL;
+    free(s->records);     s->records = NULL;
+    s->count = 0;
 }
 static NSString *hex64(uint64_t value) {return [NSString stringWithFormat:@"0x%llx",value];}
 static NSDictionary *cpu_dictionary(const DHCPUContext *cpu) {
@@ -221,8 +239,33 @@ static NSDictionary *live_arm(int slot,uint64_t target,uint64_t original,unsigne
         return @{@"ok":@NO,@"error":@"resume global/other capture before arming a live trace"};
     pthread_mutex_lock(&sessionLock);
     DHLiveSession *active=atomic_load(&armedSession);
-    if (sessionCount>=8 || (active && atomic_load(&active->state)<=LIVE_RUNNING)) {
-        pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"live session busy or eight retained sessions reached; cancel pending capture or restart target"};
+    if (active && atomic_load(&active->state)<=LIVE_RUNNING) {
+        pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"live session busy; cancel pending capture or wait for completion"};
+    }
+    if (sessionCount>=8) {
+        int evictIdx=-1;
+        for (unsigned pass=0; pass<2 && evictIdx<0; pass++) {
+            for (unsigned i=0; i<sessionCount; i++) {
+                DHLiveSession *cand=sessions[i];
+                int st=atomic_load_explicit(&cand->state,memory_order_acquire);
+                if (st<=LIVE_RUNNING || cand->control.vmAbandoned) continue;
+                if (atomic_load_explicit(&cand->readers,memory_order_acquire)!=0) continue;
+                if (pass==0 && st!=LIVE_CANCELLED && st!=LIVE_FAILED) continue;
+                evictIdx=(int)i;
+                break;
+            }
+        }
+        if (evictIdx<0) {
+            pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"live session busy or eight retained sessions in use; retry after pending read finishes or restart target"};
+        }
+        DHLiveSession *evicted=sessions[evictIdx];
+        if (atomic_load_explicit(&armedSession,memory_order_acquire)==evicted) {
+            atomic_store_explicit(&armedSession,NULL,memory_order_release);
+        }
+        free_session_buffers(evicted);
+        free(evicted);
+        for (unsigned i=(unsigned)evictIdx; i+1<sessionCount; i++) sessions[i]=sessions[i+1];
+        sessions[--sessionCount]=NULL;
     }
     DHLiveSession *s=calloc(1,sizeof(*s));
     if (!s) {pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"live allocation failed"};}
@@ -265,10 +308,10 @@ static NSDictionary *live_arm(int slot,uint64_t target,uint64_t original,unsigne
         free(s->memRecords);free(s->simdRecords);free(s->records);free(s);pthread_mutex_unlock(&sessionLock);
         return @{@"ok":@NO,@"error":@"live VM/range/callback preparation failed before arming; target not executed"};
     }
-    unsigned index=sessionCount++;sessions[index]=s;strlcpy(s->stop,"awaiting-real-call",sizeof(s->stop));
+    uint64_t sid=nextSessionId++;s->id=sid;sessions[sessionCount++]=s;strlcpy(s->stop,"awaiting-real-call",sizeof(s->stop));
     atomic_store(&s->state,LIVE_ARMED);atomic_store_explicit(&armedSession,s,memory_order_release);
     pthread_mutex_unlock(&sessionLock);
-    return @{@"ok":@YES,@"traceId":trace_id(index),@"executionMode":@"live-next-call",@"state":@"armed",
+    return @{@"ok":@YES,@"traceId":trace_id(sid),@"executionMode":@"live-next-call",@"state":@"armed",
         @"slot":@(slot),@"target":hex64(target),@"recordBudget":@(count),@"skipInsns":@(skipInsns),
         @"startPc":startPc?hex64(startPc):(id)[NSNull null],@"pcRangeCount":@(pcRangeCount),
         @"onlyPcCount":@(onlyPcCount),@"recordSimd":@(recordSimd?YES:NO),@"recordMem":@(recordMem?YES:NO),
@@ -429,9 +472,7 @@ DHCPUContext *dh_live_run(DHLiveTransfer *transfer) {
     (void)transfer;return NULL;
 #endif
 }
-NSDictionary *DHLiveRead(NSString *identifier,unsigned offset,unsigned limit) {
-    pthread_mutex_lock(&sessionLock);DHLiveSession *s=find_session(identifier);pthread_mutex_unlock(&sessionLock);
-    if (!s) return @{@"ok":@NO,@"error":@"traceId not retained in this process generation"};
+static NSDictionary *live_read_session(DHLiveSession *s,NSString *identifier,unsigned offset,unsigned limit) {
     int state=atomic_load_explicit(&s->state,memory_order_acquire);
     NSString *name=state==LIVE_ARMED?@"armed":state==LIVE_RUNNING?@"running":state==LIVE_DONE?@"completed":state==LIVE_CANCELLED?@"cancelled":state==LIVE_ESCAPED?@"nonlocal-exit":@"failed";
     NSMutableDictionary *r=[@{@"ok":@YES,@"traceId":identifier,@"state":name,@"executionMode":s->control.enabled?@"live-native-control":@"live",
@@ -495,12 +536,25 @@ NSDictionary *DHLiveRead(NSString *identifier,unsigned offset,unsigned limit) {
     }
     r[@"instructions"]=records;r[@"offset"]=@(offset);r[@"nextOffset"]=end<s->count?@(end):[NSNull null];return r;
 }
+NSDictionary *DHLiveRead(NSString *identifier,unsigned offset,unsigned limit) {
+    pthread_mutex_lock(&sessionLock);
+    DHLiveSession *s=find_session(identifier);
+    if (s) atomic_fetch_add_explicit(&s->readers,1,memory_order_acq_rel);
+    pthread_mutex_unlock(&sessionLock);
+    if (!s) return @{@"ok":@NO,@"error":@"traceId not retained in this process generation"};
+    NSDictionary *res=live_read_session(s,identifier,offset,limit);
+    atomic_fetch_sub_explicit(&s->readers,1,memory_order_release);
+    return res;
+}
 NSDictionary *DHLiveCancel(NSString *identifier) {
     pthread_mutex_lock(&sessionLock);DHLiveSession *s=find_session(identifier);
     if (!s) {pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"unknown traceId"};}
     int expected=LIVE_ARMED;BOOL cancelled=atomic_compare_exchange_strong(&s->state,&expected,LIVE_CANCELLED);
+    if (cancelled && atomic_load_explicit(&s->readers,memory_order_acquire)==0) {
+        free_session_buffers(s);
+    }
 #if DH_HAVE_QBDI
-    if (cancelled && s->vm) {qbdi_terminateVM(s->vm);s->vm=NULL;}
+    else if (cancelled && s->vm) {qbdi_terminateVM(s->vm);s->vm=NULL;}
 #endif
     pthread_mutex_unlock(&sessionLock);
     return @{@"ok":@(cancelled),@"error":cancelled?@"":@"only pending capture can be cancelled; an executing native call is never aborted"};

@@ -55,13 +55,13 @@ Always respond in Chinese-simplified.
 - 提交格式 `type: 中文描述`。不提交构建产物、生成头、签名工具、私钥、凭据或捕获数据。
 - 远程 Mac 连接参数只在本机 memory，不写仓库。
 
-## 当前基线（2026-12-23）
+## 当前基线（2026-12-29）
 
-- **原生越狱主线：`v2.0.8`**（`Makefile` `VERSION := 2.0.8`，最低系统 `iOS 15.0`，**82 项原生能力**，Rootless `arm64` + RootHide `arm64/arm64e`）：
-  - `v2.0.0`–`v2.0.3` 已正式发布并完成 Rootless + RootHide 双真机 APT 升级 / `remove` / `purge` / `reinstall` 生命周期验收；
-  - `v2.0.6`–`v2.0.8` 补齐导入桩/mid-function 16B/ASLR 漂移硬检、`fast_read` 通道、VMP 安全栈回溯（`arm64_step_frame_safe`）、全仓清零 `objc_copyClassList()`、QBDI 增强与 WebKit XPC/AppEx Loader 隔离。
+- **原生越狱主线：`v2.1.0`**（`Makefile` `VERSION := 2.1.0`，最低系统 `iOS 15.0`，**99 项设备总能力**：82 项进程内 + 17 项设备级含 4 项 Mode-0 零注入 Mach 观测 `oop_memory_read`/`oop_scan_crypto`/`oop_sample_threads`/`oop_hw_watch`，Rootless `arm64` + RootHide `arm64/arm64e`）：
+  - 已完成 Rootless + RootHide 双真机 APT 升级 / `remove` / `purge` / `reinstall` 生命周期验收；
+  - 含导入桩/mid-function 16B/ASLR 漂移硬检、`x30` 内联跳表分发器危险预检、`fast_read` 通道、VMP 安全栈回溯（`arm64_step_frame_safe`）、命中期无锁 seqlock 线程/GCD 队列池过滤（含 ARM64 acquire fence）、全仓清零 `objc_copyClassList()`、QBDI 增强与 WebKit XPC/AppEx Loader 隔离。
   - 新签出源码构建原生包前按 README 准备 Dobby / QBDI 依赖（QBDI 静态构建 `Config.h` 位于 `include-static/QBDI`）。
-- **仓内电脑端 CLI：`cli/` `2.1.0`（`ios-decrypt-hub 2.1.0`）**：2026-12-21 并入本仓，提供 **10 项 CLI MCP 工具**（含 `idh_quick_triage`、`idh_read_memory_chain`、`idh_batch_operations`）、7 套内置/热更新 AI 逆向 Skill、`idh doctor`、`idh pull-image` 与标准 stdio MCP 网关。
+- **仓内电脑端 CLI：`cli/` `2.3.0`（`ios-decrypt-hub 2.3.0`）**：2026-12-21 并入本仓，提供 **21 项 CLI MCP 工具**（12 项 `idh_*` + 9 项独立 PC 侧 `vmp_*` 静态分析/Unicorn 混合仿真/Register+Stack-VM 符号提升工具）、7 套内置 AI 逆向 Skill、`idh doctor`、`idh pull-image` 与标准 stdio MCP 网关。
 - 详细迭代与验证边界以 `docs/PROGRESS.md` 顶部和 `../docs/active-work.json` 为准。
 
 ## 2026-11-28 LAN 原生收口补充（持久结构约束）
@@ -77,6 +77,12 @@ Always respond in Chinese-simplified.
 聚合工作区先读 [IDH文档总索引](../docs/INDEX.md)，选择正确源码profile，再读对应实现模块页；查找和排障也适用。独立检出时先读 [本仓索引](docs/INDEX.md)。不得把私有候选的实现当成main。
 
 改实现后同步更新模块文档、入口/合同/验证状态和代码映射，跑 IDH/docs/tools/check_idh_docs.py --check。先按索引点读，只有证据不足才扩大搜索；文档任务不无故触发构建/真机全回归。默认不新开子Agent。
+
+## 独立 Agent 专职维护边界（2026-12-29 用户确立）
+
+- **单仓自治**：负责本仓的 Agent 仅在 `IDH/IOSDecryptHub`（及配套索引 `../docs/`）范围内开发与验证。`cli/src/idh/vmp_core/`（18 模块）与 `tests/vmp_benchmark/` 已完全内聚自包含，面向 iOS ARM64/ARM64e Mach-O / ObjC / dyld / PAC / Darwin 独立演进，**严禁**跨目录读写 `ADH/`。
+- **同机 `8088` 端口与设备隔离（重要红线）**：同机宿主机 `127.0.0.1:8088` 固定归 Android `Host ADH Daemon`（`adhd`）使用——**严禁在宿主机执行 `iproxy 8088 8088` 抢占宿主机 8088，严禁杀宿主机 8088 进程！** iPhone 设备侧 `idhjd` 虽监听手机 `8088`，电脑端连接一律使用 `idh connect usb`（内置 usbmux 直通，不占宿主机 8088）或 `idh connect <iPhone局域网IP>:8088`（若确需手工转发须映射到 `18088:8088` 等非 8088 本机端口）；严禁运行 `adb` 触碰 Android 设备。
+- **记忆隔离**：仅读写 `memory/repos/ios/MEMORY.md`、`memory/module-memory/idh.md` 及 `memory/FACTS.md` 的 `IDH` 小节，不修改其他产品账本。
 
 ## 本仓记忆（开工先读）
 

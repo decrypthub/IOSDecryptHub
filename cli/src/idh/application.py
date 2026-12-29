@@ -48,16 +48,24 @@ class ProcessTarget:
 
 
 _HANDLE_STR_RE = re.compile(r"^h_\d+_[0-9a-fA-F]{6,}$")
+_MAX_DUMP_MEMORY_BYTES = 512 * 1024 * 1024  # 512 MiB (streamed in 256 KiB chunks directly to disk)
 _OBJC_ALLOWED_TYPED_ARG_KINDS = frozenset({
-    "nsstring", "cstr", "nsdata_b64", "nsdata", "handle", "ptr",
-    "int", "uint", "double", "bool", "null", "nil", "selector", "class", "block",
+    "string", "nsstring", "cstr",
+    "data", "nsdata", "nsdata_b64",
+    "handle", "object", "pointer", "ptr",
+    "int", "i32", "i64", "uint", "u32", "u64",
+    "float", "double", "bool",
+    "null", "nil", "sel", "selector", "class",
+    "block", "noop_block",
 })
 
 
 def _guard_objc_call_args(args: dict[str, Any]) -> None:
     """Strong-typed guard & validator for `objc_call.args`:
     1. Rejects accidental bare IDH handle_id strings (`h_<n>_<hex>`) unless `allow_bare_handle_string=True`.
-    2. Validates typed arg objects (`{"type": "nsstring"|"cstr"|"nsdata_b64"|"handle"|"ptr"|"null"|"block"|...}`)
+    2. Validates typed arg objects unified with native `dh_objc_ext.m` (`string`/`nsstring`, `cstr`,
+       `data`/`nsdata`/`nsdata_b64`, `handle`, `object`, `pointer`/`ptr`, `int`/`i32`/`i64`, `uint`/`u32`/`u64`,
+       `float`/`double`, `bool`, `null`/`nil`, `sel`/`selector`, `class`, `block`/`noop_block`)
        before marshalling to the iOS runtime so bad types/base64/pointers never crash the target app.
     """
     allow_bare = args.get("allow_bare_handle_string") is True
@@ -88,32 +96,111 @@ def _guard_objc_call_args(args: dict[str, Any]) -> None:
                 if not isinstance(val, str) or not val:
                     raise DeviceError("invalid_arguments", f"objc_call args[{idx}] handle requires non-empty string value",
                                       {"path": f"$.args[{idx}].value"})
-            elif kind in {"nsstring", "cstr", "selector", "class"}:
+            elif kind == "object":
+                if isinstance(val, str):
+                    if not val:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] object requires handle id or hex address",
+                                          {"path": f"$.args[{idx}].value"})
+                    if not val.startswith("h_"):
+                        try:
+                            int(val, 0)
+                        except ValueError as exc:
+                            raise DeviceError("invalid_arguments", f"objc_call args[{idx}] object must be h_... handle or hex/int address",
+                                              {"path": f"$.args[{idx}].value"}) from exc
+                elif type(val) is not int or val < 0:
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] object must be h_... handle, hex string, or non-negative int",
+                                      {"path": f"$.args[{idx}].value"})
+            elif kind in {"string", "nsstring", "cstr", "sel", "selector", "class"}:
                 if not isinstance(val, str):
                     raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires string value",
                                       {"path": f"$.args[{idx}].value"})
+            elif kind == "data":
+                hex_v = item.get("hex")
+                b64_v = item.get("base64")
+                if hex_v is not None:
+                    if not isinstance(hex_v, str):
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] data.hex must be a hex string",
+                                          {"path": f"$.args[{idx}].hex"})
+                    try:
+                        bytes.fromhex(hex_v)
+                    except ValueError as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] invalid hex for data: {exc}",
+                                          {"path": f"$.args[{idx}].hex"}) from exc
+                elif b64_v is not None:
+                    if not isinstance(b64_v, str):
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] data.base64 must be a base64 string",
+                                          {"path": f"$.args[{idx}].base64"})
+                    try:
+                        base64.b64decode(b64_v.encode("ascii"), validate=True)
+                    except Exception as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] invalid base64 for data: {exc}",
+                                          {"path": f"$.args[{idx}].base64"}) from exc
+                elif not isinstance(val, str):
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] data requires hex, base64, or UTF-8 string value",
+                                      {"path": f"$.args[{idx}]"})
             elif kind in {"nsdata_b64", "nsdata"}:
-                if not isinstance(val, str):
-                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires base64 string value",
-                                      {"path": f"$.args[{idx}].value"})
-                try:
-                    base64.b64decode(val.encode("ascii"), validate=True)
-                except Exception as exc:
-                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] invalid base64 for {kind}: {exc}",
-                                      {"path": f"$.args[{idx}].value"}) from exc
-            elif kind == "ptr":
+                hex_v = item.get("hex")
+                b64_v = item.get("base64") if item.get("base64") is not None else val
+                if hex_v is not None:
+                    if not isinstance(hex_v, str):
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind}.hex must be a hex string",
+                                          {"path": f"$.args[{idx}].hex"})
+                    try:
+                        bytes.fromhex(hex_v)
+                    except ValueError as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] invalid hex for {kind}: {exc}",
+                                          {"path": f"$.args[{idx}].hex"}) from exc
+                else:
+                    if not isinstance(b64_v, str):
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires base64 string value",
+                                          {"path": f"$.args[{idx}].value"})
+                    try:
+                        base64.b64decode(b64_v.encode("ascii"), validate=True)
+                    except Exception as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] invalid base64 for {kind}: {exc}",
+                                          {"path": f"$.args[{idx}].value"}) from exc
+            elif kind in {"pointer", "ptr"}:
                 if isinstance(val, str):
                     try:
                         int(val, 0)
                     except ValueError as exc:
-                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] ptr must be hex/int string or int",
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} must be hex/int string or int",
                                           {"path": f"$.args[{idx}].value"}) from exc
                 elif type(val) is not int or val < 0:
-                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] ptr must be non-negative int or hex string",
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} must be non-negative int or hex string",
                                       {"path": f"$.args[{idx}].value"})
-            elif kind in {"int", "uint"}:
-                if type(val) is not int or (kind == "uint" and val < 0):
+            elif kind in {"int", "i32", "i64", "uint", "u32", "u64"}:
+                unsigned = kind in {"uint", "u32", "u64"}
+                if type(val) is int:
+                    if unsigned and val < 0:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires non-negative integer value",
+                                          {"path": f"$.args[{idx}].value"})
+                elif isinstance(val, str):
+                    try:
+                        parsed_int = int(val, 0)
+                    except ValueError as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires integer value",
+                                          {"path": f"$.args[{idx}].value"}) from exc
+                    if unsigned and parsed_int < 0:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires non-negative integer value",
+                                          {"path": f"$.args[{idx}].value"})
+                else:
                     raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires integer value",
+                                      {"path": f"$.args[{idx}].value"})
+            elif kind in {"float", "double"}:
+                if type(val) in (int, float):
+                    parsed_f = float(val)
+                elif isinstance(val, str):
+                    try:
+                        parsed_f = float(val)
+                    except ValueError as exc:
+                        raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires finite number value",
+                                          {"path": f"$.args[{idx}].value"}) from exc
+                else:
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} requires finite number value",
+                                      {"path": f"$.args[{idx}].value"})
+                if parsed_f != parsed_f or parsed_f in (float("inf"), float("-inf")):
+                    raise DeviceError("invalid_arguments", f"objc_call args[{idx}] {kind} must be finite",
                                       {"path": f"$.args[{idx}].value"})
             elif kind == "bool":
                 if type(val) is not bool:
@@ -473,8 +560,8 @@ class ApplicationService:
             base_addr = address
         else:
             raise DeviceError("invalid_arguments", "address must be a hex string or integer")
-        if base_addr <= 0 or type(size) is not int or size <= 0 or size > 64 * 1024 * 1024:
-            raise DeviceError("invalid_arguments", "size must be between 1 and 67108864 bytes")
+        if base_addr <= 0 or type(size) is not int or size <= 0 or size > _MAX_DUMP_MEMORY_BYTES:
+            raise DeviceError("invalid_arguments", f"size must be between 1 and {_MAX_DUMP_MEMORY_BYTES} bytes")
         if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 262144:
             raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 262144")
 
@@ -632,8 +719,10 @@ class ApplicationService:
     def pull_image(self, output: str | Path, *, image: str | None = None,
                    bundle_id: str | None = None, generation: str | None = None,
                    force: bool = False, chunk_size: int = 262144,
-                   size: int | None = None) -> dict[str, Any]:
-        """Stream a loaded Mach-O image's executable __TEXT region from process memory to host."""
+                   offset: int = 0, size: int | None = None) -> dict[str, Any]:
+        """Stream a loaded Mach-O image's executable __TEXT region (or slice from `offset`) from process memory to host."""
+        if type(offset) is not int or offset < 0:
+            raise DeviceError("invalid_arguments", "offset must be a non-negative integer")
         target = self.select_process(bundle_id, generation)
         req: dict[str, Any] = {**target.arguments(), "scope": "all", "limit": 200}
         if image and image.strip() and image.strip().lower() != "main":
@@ -662,11 +751,23 @@ class ApplicationService:
         start_addr = chosen.get("text_start") or chosen.get("load_address")
         if not isinstance(start_addr, str) or not start_addr:
             raise DeviceError("invalid_image_bounds", "Selected image has no readable start address")
-        total_bytes = size if size is not None else chosen.get("text_size")
+        try:
+            start_int = int(start_addr, 0)
+        except ValueError as exc:
+            raise DeviceError("invalid_image_bounds", f"Invalid image start address: {start_addr}") from exc
+        raw_text_size = chosen.get("text_size")
+        if size is not None:
+            total_bytes = size
+        elif type(raw_text_size) is int and raw_text_size > 0:
+            if offset >= raw_text_size:
+                raise DeviceError("invalid_arguments", f"offset {offset} exceeds image text_size {raw_text_size}")
+            total_bytes = raw_text_size - offset
+        else:
+            raise DeviceError("invalid_image_bounds", "Selected image has no readable text_size; pass --size explicitly")
         if type(total_bytes) is not int or total_bytes <= 0:
             raise DeviceError("invalid_image_bounds", "Selected image has no readable text_size; pass --size explicitly")
         dumped = self.dump_memory_to_file(
-            start_addr,
+            hex(start_int + offset),
             total_bytes,
             output,
             bundle_id=target.bundle_id,
@@ -683,6 +784,7 @@ class ApplicationService:
             "slide": chosen.get("slide"),
             "textStart": chosen.get("text_start"),
             "textEnd": chosen.get("text_end"),
+            "offset": offset,
             "encrypted": chosen.get("encrypted"),
         }
 

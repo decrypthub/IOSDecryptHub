@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__, connections
-from .device_api import DeviceClient, DeviceError
+from .device_api import DEVICE_RPC_TIMEOUT_SECONDS, DeviceClient, DeviceError
 from .application import ApplicationService
 from .archive_export import export_archive_file
 from .device_mcp import DeviceMCPServer
@@ -64,7 +64,9 @@ class UsageError(Exception):
 
 
 
-def _device_client(endpoint: AppEndpoint) -> DeviceClient:
+def _device_client(endpoint: AppEndpoint, *, rpc_timeout: float | None = None) -> DeviceClient:
+    if rpc_timeout is not None:
+        return DeviceClient(resolve_endpoint(endpoint), rpc_timeout=rpc_timeout)
     return DeviceClient(resolve_endpoint(endpoint))
 
 
@@ -144,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     reconnect.add_argument("--json", action="store_true", help="output JSON")
 
     inventory_parser = subparsers.add_parser("status", help="read-only connection and live App facts for desktop Agents")
+    inventory_parser.add_argument("--target", help="optional target_id / address to narrow status output")
     inventory_parser.add_argument("--json", action="store_true")
     inventory_parser.add_argument("--timeout", type=float, default=PROBE_TIMEOUT)
     _add_endpoint_options(inventory_parser)
@@ -173,6 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--process-generation", help="exact observed process generation")
     call.add_argument("--wait", action="store_true", help="after relaunch_app, wait for the new process generation to register")
     call.add_argument("--wait-timeout", type=float, default=15.0, help="seconds to wait when --wait is set (default: 15)")
+    call.add_argument("--timeout", type=float, default=None, help="override device RPC timeout in seconds (1..120)")
     _add_endpoint_options(call)
 
     export = subparsers.add_parser("export", help="export retained events to a local JSON file")
@@ -224,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dump_mem = subparsers.add_parser("dump-memory", help="stream process memory in chunks to a local binary file")
     dump_mem.add_argument("address", help="start address in hex or decimal (e.g. 0x109229d80)")
-    dump_mem.add_argument("size", type=int, help="number of bytes to dump (up to 64MB)")
+    dump_mem.add_argument("size", type=int, help="number of bytes to dump (up to 512MB)")
     dump_mem.add_argument("--output", "-o", required=True, metavar="PATH", help="local output file path")
     dump_mem.add_argument("--force", action="store_true", help="replace an existing output file")
     dump_mem.add_argument("--target", help="device target_id / address")
@@ -248,7 +252,8 @@ def build_parser() -> argparse.ArgumentParser:
     pull_img = subparsers.add_parser("pull-image", help="stream a loaded Mach-O image's __TEXT region to host")
     pull_img.add_argument("image", nargs="?", default="main", help="loaded image name/substring (default: main executable)")
     pull_img.add_argument("--output", "-o", required=True, metavar="PATH", help="local output file path")
-    pull_img.add_argument("--size", type=int, help="optional byte length override (defaults to image text_size)")
+    pull_img.add_argument("--offset", type=int, default=0, help="optional byte offset into the image __TEXT region (default: 0)")
+    pull_img.add_argument("--size", type=int, help="optional byte length override (defaults to remaining image text_size)")
     pull_img.add_argument("--force", action="store_true", help="replace an existing output file")
     pull_img.add_argument("--target", help="device target_id / address")
     pull_img.add_argument("--bundle-id", help="target App bundle ID")
@@ -478,6 +483,12 @@ def _run_devices(args: argparse.Namespace) -> int:
 
 def _run_status(args: argparse.Namespace) -> int:
     endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    if getattr(args, "target", None):
+        try:
+            endpoints = [connections.resolve_device(endpoints, args.target, command="status")]
+        except SystemExit as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     _print_json(status(endpoints, timeout=args.timeout), args)
     return 0
 
@@ -630,7 +641,13 @@ def _run_call(args: argparse.Namespace) -> int:
                 tool_arguments["bundleId"] = args.bundle_id
             if args.process_generation:
                 tool_arguments["processGeneration"] = args.process_generation
-            service = ApplicationService(_device_client(endpoint))
+            rpc_timeout: float | None = getattr(args, "timeout", None)
+            if rpc_timeout is not None:
+                rpc_timeout = max(1.0, min(120.0, float(rpc_timeout)))
+            elif getattr(args, "wait", False) and float(getattr(args, "wait_timeout", 15.0)) > DEVICE_RPC_TIMEOUT_SECONDS:
+                rpc_timeout = min(120.0, float(args.wait_timeout))
+            client = _device_client(endpoint, rpc_timeout=rpc_timeout) if rpc_timeout is not None else _device_client(endpoint)
+            service = ApplicationService(client)
             canonical_host_op = args.tool_name[4:] if args.tool_name.startswith("idh_") else args.tool_name
             if canonical_host_op in {"quick_triage", "batch_operations", "read_memory_chain",
                                      "list_capabilities", "list_processes"}:
@@ -1131,6 +1148,7 @@ def _run_pull_image(args: argparse.Namespace) -> int:
             generation=args.process_generation,
             force=args.force,
             chunk_size=args.chunk_size,
+            offset=getattr(args, "offset", 0),
             size=args.size,
         )
     except DeviceError as error:

@@ -68,20 +68,17 @@ static NSDictionary *dh_capture_echo(int ptrArg, int lenArg, int maxBytes) {
 
 static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NSString **error) {
     dh_thunk_options_default(o);
-    for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod", @"spill_to_file", @"capture_callstack", @"allow_hot_libc"]) {
+    for (NSString *key in @[@"describe_args", @"capture_return", @"capture_after", @"classMethod", @"spill_to_file", @"capture_callstack", @"allow_hot_libc", @"exclude_main_thread"]) {
         id value = args[key];
         if (value && (![value isKindOfClass:NSNumber.class] || ([value doubleValue] != 0 && [value doubleValue] != 1))) {
             *error = [key stringByAppendingString:@" must be a boolean"]; return NO;
         }
     }
-    o->describe_args = [args[@"describe_args"] boolValue];
-    o->capture_return = [args[@"capture_return"] boolValue];
-    o->capture_after = [args[@"capture_after"] boolValue];
-    o->spill_to_file = [args[@"spill_to_file"] boolValue];
-    if (args[@"capture_callstack"]) {
-        o->disable_callstack = [args[@"capture_callstack"] boolValue] ? 0 : 1;
-    }
+    o->describe_args = [args[@"describe_args"] boolValue]; o->capture_return = [args[@"capture_return"] boolValue];
+    o->capture_after = [args[@"capture_after"] boolValue]; o->spill_to_file = [args[@"spill_to_file"] boolValue];
+    if (args[@"capture_callstack"]) o->disable_callstack = [args[@"capture_callstack"] boolValue] ? 0 : 1;
     o->allow_hot_libc = [args[@"allow_hot_libc"] boolValue];
+    o->exclude_main_thread = [args[@"exclude_main_thread"] boolValue] ? 1 : 0;
     id maxDescVal = args[@"describe_max_bytes"] ?: args[@"preview_bytes"];
     if (maxDescVal) {
         double num = [maxDescVal isKindOfClass:NSNumber.class] ? [maxDescVal doubleValue] : NAN;
@@ -89,15 +86,11 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
             *error = @"describe_max_bytes / preview_bytes must be an integer in 1..65536"; return NO;
         }
         o->describe_max_bytes = (int)num;
-    } else if (o->capture_return) {
-        o->describe_max_bytes = 4096;
-    }
+    } else if (o->capture_return) o->describe_max_bytes = 4096;
     id depthVal = args[@"describe_depth"];
     if (depthVal) {
         double num = [depthVal isKindOfClass:NSNumber.class] ? [depthVal doubleValue] : NAN;
-        if (!isfinite(num) || floor(num) != num || num < 0 || num > 3) {
-            *error = @"describe_depth must be an integer in 0..3"; return NO;
-        }
+        if (!isfinite(num) || floor(num) != num || num < 0 || num > 3) { *error = @"describe_depth must be an integer in 0..3"; return NO; }
         o->describe_depth = (int)num;
     }
     id maxHitsVal = args[@"max_hits"];
@@ -111,9 +104,7 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
     id sampleVal = args[@"sample_every"];
     if (sampleVal) {
         double num = [sampleVal isKindOfClass:NSNumber.class] ? [sampleVal doubleValue] : NAN;
-        if (!isfinite(num) || floor(num) != num || num < 1 || num > 100000) {
-            *error = @"sample_every must be an integer in 1..100000"; return NO;
-        }
+        if (!isfinite(num) || floor(num) != num || num < 1 || num > 100000) { *error = @"sample_every must be an integer in 1..100000"; return NO; }
         o->sample_every = (unsigned int)num;
     }
     if (args[@"arg_contains"]) {
@@ -122,6 +113,14 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
             *error = @"arg_contains must be a string shorter than 128 bytes"; return NO;
         }
         strlcpy(o->arg_contains, [ac UTF8String], sizeof(o->arg_contains));
+    }
+    for (NSString *tk in @[@"thread_name", @"exclude_thread_name"]) {
+        id tv = args[tk];
+        if (!tv) continue;
+        if (![tv isKindOfClass:NSString.class] || [tv lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(o->thread_name)) {
+            *error = [tk stringByAppendingString:@" must be a string shorter than 64 bytes"]; return NO;
+        }
+        strlcpy([tk isEqualToString:@"thread_name"] ? o->thread_name : o->exclude_thread_name, [tv UTF8String], sizeof(o->thread_name));
     }
     if (args[@"post_abi"] && ![args[@"post_abi"] isEqual:@"fixed-nonvariadic"]) {
         *error = @"post_abi supports only fixed-nonvariadic"; return NO;
@@ -196,6 +195,9 @@ static NSDictionary *dh_install_hook_ex(NSDictionary *args, dh_hook_kind kind, c
     out[@"describe_max_bytes"] = @(options.describe_max_bytes); out[@"spill_to_file"] = @(options.spill_to_file != 0);
     out[@"capture_callstack"] = @(options.disable_callstack == 0); out[@"max_hits"] = @(options.max_hits);
     out[@"sample_every"] = @(options.sample_every ?: 1);
+    if (options.exclude_main_thread) out[@"exclude_main_thread"] = @YES;
+    if (options.thread_name[0]) out[@"thread_name"] = @(options.thread_name);
+    if (options.exclude_thread_name[0]) out[@"exclude_thread_name"] = @(options.exclude_thread_name);
     if (options.arg_contains[0]) out[@"arg_contains"] = @(options.arg_contains);
     if (options.ptr_arg >= 0) {
         out[@"capture"] = dh_capture_echo(options.ptr_arg, options.len_arg, options.max_bytes);
@@ -220,7 +222,8 @@ static NSDictionary *dh_try_hot_update_capture_max_bytes(NSDictionary *args) {
     id mbVal = cm[@"max_bytes"];
     BOOL hasExtra = args[@"describe_args"] || args[@"describe_max_bytes"] || args[@"preview_bytes"] ||
                     args[@"capture_callstack"] || args[@"sample_every"] || args[@"max_hits"] ||
-                    args[@"capture_multi"] || args[@"enabled"];
+                    args[@"capture_multi"] || args[@"enabled"] || args[@"exclude_main_thread"] ||
+                    args[@"thread_name"] || args[@"exclude_thread_name"];
     if (!hasExtra) {
         if (![mbVal isKindOfClass:NSNumber.class] || [mbVal doubleValue] != floor([mbVal doubleValue]) ||
             [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX)
@@ -234,43 +237,44 @@ static NSDictionary *dh_try_hot_update_capture_max_bytes(NSDictionary *args) {
     dh_hook_hot_update upd; memset(&upd, 0, sizeof(upd));
     NSMutableArray<NSString *> *fields = [NSMutableArray array];
     if (mbVal) {
-        if (![mbVal isKindOfClass:NSNumber.class] || [mbVal doubleValue] != floor([mbVal doubleValue]) ||
-            [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX)
+        if (![mbVal isKindOfClass:NSNumber.class] || [mbVal doubleValue] != floor([mbVal doubleValue]) || [mbVal doubleValue] < 1 || [mbVal doubleValue] > DH_THUNK_CAPTURE_MAX)
             return tool_err([NSString stringWithFormat:@"capture_memory.max_bytes must be an integer in 1..%d", DH_THUNK_CAPTURE_MAX]);
         upd.has_max_bytes = 1; upd.max_bytes = [mbVal intValue]; [fields addObject:@"capture_memory.max_bytes"];
     }
     if (args[@"describe_args"]) { upd.has_describe_args = 1; upd.describe_args = [args[@"describe_args"] boolValue] ? 1 : 0; [fields addObject:@"describe_args"]; }
     id dmVal = args[@"describe_max_bytes"] ?: args[@"preview_bytes"];
     if (dmVal) {
-        if (![dmVal isKindOfClass:NSNumber.class] || [dmVal doubleValue] != floor([dmVal doubleValue]) || [dmVal doubleValue] < 1 || [dmVal doubleValue] > DH_THUNK_DESCRIBE_MAX)
-            return tool_err(@"describe_max_bytes must be an integer in 1..65536");
+        if (![dmVal isKindOfClass:NSNumber.class] || [dmVal doubleValue] != floor([dmVal doubleValue]) || [dmVal doubleValue] < 1 || [dmVal doubleValue] > DH_THUNK_DESCRIBE_MAX) return tool_err(@"describe_max_bytes must be an integer in 1..65536");
         upd.has_describe_max = 1; upd.describe_max_bytes = [dmVal intValue]; [fields addObject:@"describe_max_bytes"];
     }
     if (args[@"capture_callstack"]) { upd.has_capture_callstack = 1; upd.capture_callstack = [args[@"capture_callstack"] boolValue] ? 1 : 0; [fields addObject:@"capture_callstack"]; }
     if (args[@"sample_every"]) {
         id sv = args[@"sample_every"];
-        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) || [sv doubleValue] < 1 || [sv doubleValue] > 100000)
-            return tool_err(@"sample_every must be an integer in 1..100000");
+        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) || [sv doubleValue] < 1 || [sv doubleValue] > 100000) return tool_err(@"sample_every must be an integer in 1..100000");
         upd.has_sample_every = 1; upd.sample_every = [sv unsignedIntValue]; [fields addObject:@"sample_every"];
     }
     if (args[@"max_hits"]) {
         id mv = args[@"max_hits"];
-        if (![mv isKindOfClass:NSNumber.class] || [mv doubleValue] != floor([mv doubleValue]) || [mv doubleValue] < 0 || [mv doubleValue] > (double)DH_THUNK_MAX_HITS_CAP)
-            return tool_err(@"max_hits must be an integer in 0..1000000");
+        if (![mv isKindOfClass:NSNumber.class] || [mv doubleValue] != floor([mv doubleValue]) || [mv doubleValue] < 0 || [mv doubleValue] > (double)DH_THUNK_MAX_HITS_CAP) return tool_err(@"max_hits must be an integer in 0..1000000");
         upd.has_max_hits = 1; upd.max_hits = [mv unsignedLongLongValue]; [fields addObject:@"max_hits"];
     }
     if (args[@"capture_multi"]) {
         id cmStr = args[@"capture_multi"];
-        if (![cmStr isKindOfClass:NSString.class] || [cmStr lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(upd.capture_multi))
-            return tool_err(@"capture_multi must be a string shorter than 96 bytes");
+        if (![cmStr isKindOfClass:NSString.class] || [cmStr lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(upd.capture_multi)) return tool_err(@"capture_multi must be a string shorter than 96 bytes");
         upd.has_capture_multi = 1; strlcpy(upd.capture_multi, [cmStr UTF8String], sizeof(upd.capture_multi)); [fields addObject:@"capture_multi"];
+    }
+    if (args[@"exclude_main_thread"]) { upd.has_exclude_main_thread = 1; upd.exclude_main_thread = [args[@"exclude_main_thread"] boolValue] ? 1 : 0; [fields addObject:@"exclude_main_thread"]; }
+    for (NSString *tk in @[@"thread_name", @"exclude_thread_name"]) {
+        id tv = args[tk]; if (!tv) continue;
+        if (![tv isKindOfClass:NSString.class] || [tv lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(upd.thread_name)) return tool_err([tk stringByAppendingString:@" must be a string shorter than 64 bytes"]);
+        if ([tk isEqualToString:@"thread_name"]) { upd.has_thread_name = 1; strlcpy(upd.thread_name, [tv UTF8String], sizeof(upd.thread_name)); }
+        else { upd.has_exclude_thread_name = 1; strlcpy(upd.exclude_thread_name, [tv UTF8String], sizeof(upd.exclude_thread_name)); }
+        [fields addObject:tk];
     }
     if (args[@"enabled"]) { upd.has_enabled = 1; upd.enabled = [args[@"enabled"] boolValue] ? 1 : 0; [fields addObject:@"enabled"]; }
     char errbuf[256] = {0};
-    if (dh_thunk_hot_update(slot, &upd, errbuf, sizeof(errbuf)) != 0)
-        return tool_err(errbuf[0] ? @(errbuf) : @"failed to hot-update hook slot");
-    return tool_ok(@{@"slot": @(slot), @"updated": @YES, @"updated_fields": fields,
-                     @"note": @"hook observation options updated atomically in-place without modifying the patch or ABI"});
+    if (dh_thunk_hot_update(slot, &upd, errbuf, sizeof(errbuf)) != 0) return tool_err(errbuf[0] ? @(errbuf) : @"failed to hot-update hook slot");
+    return tool_ok(@{@"slot": @(slot), @"updated": @YES, @"updated_fields": fields, @"note": @"hook observation options updated atomically in-place without modifying the patch or ABI"});
 }
 
 static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner,
@@ -293,21 +297,15 @@ static BOOL dh_parse_thread_id_arg(id raw, uint64_t *out) {
     if (!raw) return NO;
     if ([raw isKindOfClass:NSNumber.class]) {
         if (CFGetTypeID((__bridge CFTypeRef)raw) == CFBooleanGetTypeID()) return NO;
-        long long sv = [raw longLongValue];
-        if (sv < 0) return NO;
-        *out = (uint64_t)sv;
-        return YES;
+        long long sv = [raw longLongValue]; if (sv < 0) return NO;
+        *out = (uint64_t)sv; return YES;
     }
     if ([raw isKindOfClass:NSString.class]) {
-        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:
-                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (s.length == 0 || [s hasPrefix:@"-"]) return NO;
-        const char *c = s.UTF8String;
-        char *end = NULL;
-        unsigned long long v = strtoull(c, &end, 0);
+        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!s.length || [s hasPrefix:@"-"]) return NO;
+        const char *c = s.UTF8String; char *end = NULL; unsigned long long v = strtoull(c, &end, 0);
         if (end == c || (end && *end != '\0')) return NO;
-        *out = (uint64_t)v;
-        return YES;
+        *out = (uint64_t)v; return YES;
     }
     return NO;
 }
@@ -316,16 +314,12 @@ static BOOL dh_parse_addr_arg(id raw, uint64_t *out) {
     if (!raw) return NO;
     if ([raw isKindOfClass:NSNumber.class]) { *out = [raw unsignedLongLongValue]; return YES; }
     if ([raw isKindOfClass:NSString.class]) {
-        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:
-                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if ([s hasPrefix:@"0x"] || [s hasPrefix:@"0X"]) s = [s substringFromIndex:2];
-        if (s.length == 0) return NO;
-        const char *c = s.UTF8String;
-        char *end = NULL;
-        unsigned long long v = strtoull(c, &end, 16);
+        if (!s.length) return NO;
+        const char *c = s.UTF8String; char *end = NULL; unsigned long long v = strtoull(c, &end, 16);
         if (end == c || (end && *end != '\0')) return NO;
-        *out = (uint64_t)v;
-        return YES;
+        *out = (uint64_t)v; return YES;
     }
     return NO;
 }
@@ -559,7 +553,8 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
 
         if (![args[@"allow_vmp_hazard"] boolValue]) {
             char vmpReason[512] = {0};
-            if (analysis_check_vmp_dispatcher_hazard(checkAddr, vmpReason, sizeof(vmpReason)) != 0)
+            if (analysis_check_vmp_dispatcher_hazard(checkAddr, vmpReason, sizeof(vmpReason)) != 0 ||
+                analysis_check_inline_prologue_hazard(checkAddr, vmpReason, sizeof(vmpReason)) != 0)
                 return tool_err([NSString stringWithFormat:@"refusing high-risk VMP inline hook: %s", vmpReason]);
         }
         if (haveAi) {
@@ -756,7 +751,8 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
         NSMutableDictionary *h = [@{
             @"slot": @(info[i].slot), @"kind": info[i].kind == DH_HOOK_METHOD ? @"method" : (info[i].kind == DH_HOOK_INLINE ? @"inline" : @"import"),
             @"name": info[i].name ? @(info[i].name) : @"", @"hits": @(info[i].hits),
-            @"hits_since_install": @(info[i].hits_since_install), @"max_hits": @(info[i].max_hits),
+            @"hits_since_install": @(info[i].hits_since_install), @"filtered_hits": @(info[i].filtered_hits),
+            @"max_hits": @(info[i].max_hits),
             @"sample_every": @(info[i].sample_every ?: 1), @"auto_paused": info[i].auto_paused ? @YES : @NO,
             @"partial": info[i].auto_paused ? @YES : @NO, @"spill_to_file": info[i].spill_to_file ? @YES : @NO,
             @"capture_callstack": info[i].capture_callstack ? @YES : @NO, @"risky_target": info[i].risky_target ? @YES : @NO,
@@ -765,6 +761,9 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
             @"capture_multi": info[i].capture_multi[0] ? @(info[i].capture_multi) : @"",
             @"capture_ret_multi": info[i].capture_ret_multi[0] ? @(info[i].capture_ret_multi) : @"",
         } mutableCopy];
+        if (info[i].exclude_main_thread) h[@"exclude_main_thread"] = @YES;
+        if (info[i].thread_name[0]) h[@"thread_name"] = @(info[i].thread_name);
+        if (info[i].exclude_thread_name[0]) h[@"exclude_thread_name"] = @(info[i].exclude_thread_name);
         if (info[i].arg_contains[0]) h[@"arg_contains"] = @(info[i].arg_contains);
         if (info[i].original_imp) h[@"original_imp"] = [NSString stringWithFormat:@"0x%llx", info[i].original_imp];
         if (info[i].target_address) h[@"target_address"] = [NSString stringWithFormat:@"0x%llx", info[i].target_address];

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -19,14 +20,20 @@ from idh.device_api import DeviceError
 from idh.emu_workbench import Arm64EmuWorkbench
 from idh.trace_analysis import analyze_vmp_rows, slice_trace_rows
 
-BENCH_SO = (
-    Path(__file__).resolve().parents[4]
-    / "ADH"
-    / "AndroidDecryptHub"
-    / "vmp-benchmark"
-    / "build"
-    / "libadhvmp_bench.so"
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_ENSURE_PATH = REPO_ROOT / "tests" / "vmp_benchmark" / "tools" / "ensure_bench_binary.py"
+
+
+def _resolve_bench_bin() -> Path | None:
+    spec = importlib.util.spec_from_file_location("ensure_bench_binary", _ENSURE_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ensure_bench_binary()
+
+
+BENCH_BIN = _resolve_bench_bin()
 
 
 def test_objc_call_bare_handle_guard_blocks_crash_footgun():
@@ -84,22 +91,22 @@ def test_trace_analysis_detects_x30_ret_dispatcher_and_simd_slicing():
     assert [r["seq"] for r in sliced["selected"]] == [0, 1, 2, 3, 4]
 
 
-@pytest.mark.skipif(not BENCH_SO.exists(), reason="compiled ARM64 VMP benchmark .so not present")
+@pytest.mark.skipif(BENCH_BIN is None or not BENCH_BIN.is_file(), reason="compiled in-repo ARM64 VMP benchmark binary not available")
 def test_binary_vmp_and_emu_workbench_on_compiled_vmp_benchmark(capsys):
-    rep = analyze_binary_vmp(BENCH_SO)
-    assert rep["format"] == "elf"
+    rep = analyze_binary_vmp(BENCH_BIN)
+    assert rep["format"] in {"elf", "macho"}
     assert len(rep["x30InlineDispatchers"]) >= 1
     assert rep["x30InlineDispatchers"][0]["callSites"][0]["stateCount"] == 4
     assert len(rep["indirectBranches"]) >= 1
     assert any(c["sizeBytes"] >= 140000 for c in rep["whiteboxLutCandidates"])
 
-    rc = cli.main(["analyze-binary", str(BENCH_SO)])
+    rc = cli.main(["analyze-binary", str(BENCH_BIN)])
     assert rc == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["ok"] is True
     assert len(cli_out["x30InlineDispatchers"]) >= 1
 
-    emu = Arm64EmuWorkbench(BENCH_SO)
+    emu = Arm64EmuWorkbench(BENCH_BIN)
     p = emu.alloc_bytes(b"order_id=1000&sku=vmp_0&qty=1")
     d = emu.alloc_cstr("DEV_BENCH_0000")
     o = emu.malloc(64)

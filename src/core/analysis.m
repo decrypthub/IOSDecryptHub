@@ -530,18 +530,40 @@ int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64
 static int is_x30_inline_dispatcher_words(const uint32_t *w, size_t count) {
     if (!w || count < 3) return 0;
     for (size_t i = 1; i + 1 < count; i++) {
-        // `add x30, x30, wN, uxtw`: 0x8b2043de | (Rm << 16)
-        if ((w[i] & 0xFFE0FFFFU) != 0x8B2043DEU) continue;
-        uint32_t rm = (w[i] >> 16) & 0x1FU;
-        // preceding `ldr wN, [x30, wM, uxtw #2]`: 0xb8605bc0 | (Rm_idx << 16) | Rt
+        // `add x30, x30, wN, uxtw` (0x8B2043DEU), `sxtw` (0x8B20C3DEU), or `add x30, x30, xN` (0x8B0003DEU)
+        uint32_t ins = w[i];
+        int is_add_x30 = ((ins & 0xFFE0FFFFU) == 0x8B2043DEU)
+                      || ((ins & 0xFFE0FFFFU) == 0x8B20C3DEU)
+                      || ((ins & 0xFFE0FFFFU) == 0x8B0003DEU);
+        if (!is_add_x30) continue;
+        uint32_t rm = (ins >> 16) & 0x1FU;
+        // preceding `ldr wN, [x30, wM, uxtw #2]` (0xB8605BC0U), `ldrsw xN, [x30, wM, uxtw #2]` (0xB8A05BC0U),
+        // or `ldr wN / ldrsw xN, [x30, xM, lsl #2]` (0xB8607BC0U / 0xB8A07BC0U)
         uint32_t prev = w[i - 1];
-        if ((prev & 0xFFE0FFE0U) != 0xB8605BC0U) continue;
+        int is_ldr_x30 = ((prev & 0xFFE0FFE0U) == 0xB8605BC0U)
+                      || ((prev & 0xFFE0FFE0U) == 0xB8A05BC0U)
+                      || ((prev & 0xFFE0FFE0U) == 0xB8607BC0U)
+                      || ((prev & 0xFFE0FFE0U) == 0xB8A07BC0U);
+        if (!is_ldr_x30) continue;
         if ((prev & 0x1FU) != rm) continue;
         for (size_t k = 1; k <= 4 && i + k < count; k++) {
             if (w[i + k] == 0xD65F03C0U) return 1; // `ret`
         }
     }
     return 0;
+}
+
+static int arm64_literal_ldr_target(uint64_t ins_pc, uint32_t ins, uint64_t *out_target) {
+    // LDR Wt (#18), LDR Xt (#58), LDRSW Xt (#98), LDR St/Dt/Qt (#1C/#5C/#9C)
+    uint32_t top = ins & 0xFF000000U;
+    if (top != 0x18000000U && top != 0x58000000U && top != 0x98000000U &&
+        top != 0x1C000000U && top != 0x5C000000U && top != 0x9C000000U) {
+        return 0;
+    }
+    int32_t imm19 = (int32_t)((ins >> 5) & 0x7FFFFU);
+    if (imm19 & (1 << 18)) imm19 |= ~0x7FFFF;
+    if (out_target) *out_target = (uint64_t)((int64_t)ins_pc + ((int64_t)imm19 << 2));
+    return 1;
 }
 
 int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t reason_len) {
@@ -564,6 +586,32 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
         return -1;
     }
 
+    // Inspect the 16-byte Dobby inline-hook patch window [addr, addr+16) for inline data/UDF words
+    // or PC-relative literal loads whose literal pool lies inside the overwritten 16 bytes
+    // (e.g., VMP prologue stub `stp; ldr w0, #+8; b #+8; udf #0xd; bl dispatcher`).
+    size_t patch_words = nwords >= 4 ? 4 : nwords;
+    for (size_t i = 0; i < patch_words; i++) {
+        uint32_t w = words[i];
+        if ((w & 0xFFFF0000U) == 0x00000000U) {
+            if (reason_out && reason_len) {
+                snprintf(reason_out, reason_len,
+                         "target 0x%llx has inline UDF/data word 0x%08x at +0x%zx inside the 16-byte inline patch window (VMP inline literal/jump-table stub); patching overwrites inline data and crashes the app — hook an outer non-VMP caller or use `idh analyze-binary` + `idh emu-run`, or pass allow_vmp_hazard:true to override",
+                         (unsigned long long)addr, (unsigned)w, i * 4);
+            }
+            return -1;
+        }
+        uint64_t lit_addr = 0;
+        if (arm64_literal_ldr_target(addr + (uint64_t)(i * 4), w, &lit_addr) &&
+            lit_addr >= addr && lit_addr < addr + 16) {
+            if (reason_out && reason_len) {
+                snprintf(reason_out, reason_len,
+                         "target 0x%llx has PC-relative literal load at +0x%zx targeting inline data at 0x%llx inside the 16-byte inline patch window; patching destroys the literal pool and crashes the app — hook an outer caller or pass allow_vmp_hazard:true to override",
+                         (unsigned long long)addr, i * 4, (unsigned long long)lit_addr);
+            }
+            return -1;
+        }
+    }
+
     // Check leading 12 instructions for `bl <target>` followed immediately by an inline u32 offset table
     // or calling an x30-relative dispatcher.
     size_t scan = nwords > 12 ? 12 : nwords;
@@ -574,6 +622,19 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
         if (imm26 & (1 << 25)) imm26 |= ~0x03FFFFFF;
         uint64_t bl_pc = addr + (uint64_t)(i * 4);
         uint64_t target = (uint64_t)((int64_t)bl_pc + ((int64_t)imm26 << 2));
+
+        // Inline small-offset jump table directly following `bl <dispatcher>` (`udf` words)
+        if (i + 2 < nwords &&
+            (words[i + 1] & 0xFFFF0000U) == 0x00000000U &&
+            (words[i + 2] & 0xFFFF0000U) == 0x00000000U) {
+            if (reason_out && reason_len) {
+                snprintf(reason_out, reason_len,
+                         "target 0x%llx has `bl 0x%llx` at +0x%zx followed immediately by inline UDF/offset-table words (0x%08x, 0x%08x); inline-patching or QBDI tracing breaks return-address table indexing — use `idh analyze-binary` + offline `idh emu-run`, or pass allow_vmp_hazard:true to override",
+                         (unsigned long long)addr, (unsigned long long)target, i * 4,
+                         (unsigned)words[i + 1], (unsigned)words[i + 2]);
+            }
+            return -1;
+        }
 
         uint32_t tgt_words[8] = {0};
         vm_size_t tgot = 0;
@@ -587,6 +648,90 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
                 }
                 return -1;
             }
+        }
+    }
+    return 0;
+}
+
+static int arm64_is_unconditional_exit(uint32_t w) {
+    return ((w & 0xFFFFFC1FU) == 0xD65F0000U) // RET Xn
+        || w == 0xD65F0BFFU                   // RETAA
+        || w == 0xD65F0FFFU                   // RETAB
+        || ((w & 0xFC000000U) == 0x14000000U) // B imm26
+        || ((w & 0xFFFFFC1FU) == 0xD61F0000U);// BR Xn
+}
+
+static int arm64_is_adjacent_prologue(uint32_t w) {
+    return w == 0xD503233FU                   // PACIASP
+        || w == 0xD503237FU                   // PACIBSP
+        || w == 0xD503245FU                   // BTI c
+        || w == 0xD50324DFU                   // BTI jc
+        || ((w & 0xFFE07FFFU) == 0xA9807BFDU) // STP x29, x30, [sp, #-imm]!
+        || ((w & 0xFFC07FFFU) == 0xA9007BFDU) // STP x29, x30, [sp, #imm]
+        || ((w & 0xFF8003FFU) == 0xD10003FFU);// SUB sp, sp, #imm
+}
+
+static int arm64_branch_jumps_past(uint32_t w, size_t idx, size_t exit_idx) {
+    int32_t delta = 0;
+    if ((w & 0xFF000010U) == 0x54000000U || (w & 0x7E000000U) == 0x34000000U) { // B.cond / CBZ / CBNZ
+        delta = (int32_t)((w >> 5) & 0x7FFFFU);
+        if (delta & (1 << 18)) delta |= ~0x7FFFF;
+    } else if ((w & 0x7E000000U) == 0x36000000U) { // TBZ / TBNZ
+        delta = (int32_t)((w >> 5) & 0x3FFFU);
+        if (delta & (1 << 13)) delta |= ~0x3FFF;
+    } else {
+        return 0;
+    }
+    return delta > 0 && ((int64_t)idx + (int64_t)delta) > (int64_t)exit_idx;
+}
+
+static int arm64_is_branch_island_veneer(const uint32_t *w, size_t n) {
+    if (n < 3) return 0;
+    uint32_t w0 = w[0], w1 = w[1], w2 = w[2];
+    int is_adrp_ip = ((w0 & 0x9F000000U) == 0x90000000U) && ((w0 & 0x1FU) == 16U || (w0 & 0x1FU) == 17U);
+    if (!is_adrp_ip) return 0;
+    uint32_t r = w0 & 0x1FU;
+    int is_add_or_ldr =
+        (((w1 & 0xFF000000U) == 0x91000000U) && ((w1 & 0x1FU) == r) && (((w1 >> 5) & 0x1FU) == r)) ||
+        (((w1 & 0xFFC00000U) == 0xF9400000U) && ((w1 & 0x1FU) == r) && (((w1 >> 5) & 0x1FU) == r));
+    int is_br_ip =
+        (((w2 & 0xFFFFFC1FU) == 0xD61F0000U) && (((w2 >> 5) & 0x1FU) == r)) ||
+        (((w2 & 0xFFFFFC00U) == 0xD71F0800U) && (((w2 >> 5) & 0x1FU) == r)); // BRAA/BRAB x16/x17
+    return is_add_or_ldr && is_br_ip;
+}
+
+int analysis_check_inline_prologue_hazard(uint64_t addr, char *reason_out, size_t reason_len) {
+    if (reason_out && reason_len) reason_out[0] = '\0';
+    if (!addr || (addr % 4) != 0) return 0;
+    uint32_t words[6] = {0};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(words),
+                          (vm_address_t)words, &got) != KERN_SUCCESS || got < 12) {
+        return 0;
+    }
+    size_t nwords = (size_t)(got / 4);
+    if (arm64_is_branch_island_veneer(words, nwords)) {
+        if (reason_out && reason_len) {
+            snprintf(reason_out, reason_len,
+                     "target 0x%llx is a 12-byte ARM64 branch-island/veneer stub (adrp+add/ldr+br x16/x17); a 16-byte inline patch overwrites adjacent code — hook the real destination or use hook_import, or pass allow_vmp_hazard:true to override",
+                     (unsigned long long)addr);
+        }
+        return -1;
+    }
+    for (size_t i = 0; i < 3 && i + 1 < nwords; i++) {
+        if (!arm64_is_unconditional_exit(words[i])) continue;
+        int jumped_over = 0;
+        for (size_t p = 0; p < i; p++) {
+            if (arm64_branch_jumps_past(words[p], p, i)) { jumped_over = 1; break; }
+        }
+        if (jumped_over) continue;
+        if (arm64_is_adjacent_prologue(words[i + 1])) {
+            if (reason_out && reason_len) {
+                snprintf(reason_out, reason_len,
+                         "target 0x%llx terminates at +0x%zx (function <= %zu bytes) immediately before adjacent function prologue at +0x%zx; a 16-byte Dobby inline patch would clobber the neighboring function — hook a caller or pass allow_vmp_hazard:true to override",
+                         (unsigned long long)addr, i * 4, (i + 1) * 4, (i + 1) * 4);
+            }
+            return -1;
         }
     }
     return 0;

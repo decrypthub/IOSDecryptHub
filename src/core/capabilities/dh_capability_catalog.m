@@ -122,7 +122,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"class": @{@"type": @"string", @"description": @"Class name"},
                     @"selector": @{@"type": @"string", @"description": @"Selector, e.g. \"initWithDouble:\" or \"numberWithDouble:\""},
                     @"class_method": @{@"type": @"boolean", @"description": @"true for a +method (default false)"},
-                    @"args": @{@"type": @"array", @"description": @"Argument list (0..24 entries): string, null, number (scalar/double/float), {$intptr:N}, or typed descriptor {type:'int|uint|bool|float|double|pointer|sel|object|handle|data|string|block|null', value/hex/base64/arity/record_callback/label}"},
+                    @"args": @{@"type": @"array", @"description": @"Argument list (0..24 entries): string, null, number (scalar/double/float), {$intptr:N}, or typed descriptor {type:'int|i32|i64|uint|u32|u64|bool|float|double|pointer|ptr|sel|selector|class|object|handle|data|nsdata|nsdata_b64|string|nsstring|cstr|block|noop_block|null|nil', value/hex/base64/arity/record_callback/label}"},
                     @"object": @{@"type": @"string", @"description": @"Live receiver address (hex) or h_... handle id for an instance method"},
                     @"handle": @{@"type": @"string", @"description": @"Retained handle_id returned by a previous retain:true call"},
                     @"extend_handle": @{@"type": @"string", @"description": @"Optional handle_id to refresh TTL in-place (optional retain_ttl_sec)"},
@@ -737,6 +737,9 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             properties[@"max_hits"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @1000000, @"description": @"Auto soft-pause threshold (default 10000; 0 = unlimited; marks partial:true when reached)"};
             properties[@"sample_every"] = @{@"type": @"integer", @"minimum": @1, @"maximum": @100000, @"description": @"Record 1 in N hits (default 1)"};
             properties[@"arg_contains"] = @{@"type": @"string", @"maxLength": @127, @"description": @"Case-insensitive substring filter on described args/detail; unmatched hits are not logged"};
+            properties[@"exclude_main_thread"] = @{@"type": @"boolean", @"description": @"Skip hits on the main thread (pthread_main_np()==1) at hit-time BEFORE libunwind or max_hits accounting (ideal for isolating worker/network thread pools)."};
+            properties[@"thread_name"] = @{@"type": @"string", @"maxLength": @63, @"description": @"Hit-time case-insensitive substring filter matched against pthread name OR active GCD dispatch queue label BEFORE libunwind."};
+            properties[@"exclude_thread_name"] = @{@"type": @"string", @"maxLength": @63, @"description": @"Hit-time case-insensitive substring exclusion filter matched against pthread name OR active GCD dispatch queue label BEFORE libunwind."};
         }
         if ([name hasPrefix:@"hook_"] && ![name isEqualToString:@"hook_method"]) {
             properties[@"abi"] = @{@"type": @"object", @"description": @"Required for C post capture: fixed GPR declaration, no variadic/float/aggregate/exception unwinding",
@@ -753,6 +756,12 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                 properties[key] = @{@"type": @"string", @"description": [key isEqualToString:@"hook_id"]
                     ? @"Exact structured hookId filter, format '<processGeneration>:hook:<slot>' (from list_hooks)"
                     : @"Exact structured event-context filter; legacy records without the field do not match"};
+            properties[@"exclude_main_thread"] = @{@"type": @"boolean", @"description": @"Exclude events recorded on the main thread (isMainThread=true)"};
+            properties[@"thread_name"] = @{@"type": @"string", @"description": @"Case-insensitive substring filter matching either threadName or dispatchQueue"};
+            properties[@"dispatch_queue"] = @{@"type": @"string", @"description": @"Case-insensitive substring filter on GCD dispatchQueue label"};
+            if ([name isEqualToString:@"query_events"]) {
+                properties[@"group_by_thread"] = @{@"type": @"boolean", @"description": @"Attach thread_pools[] summarizing matched events grouped by normalized GCD queue / worker thread pool family"};
+            }
         }
         if ([name isEqualToString:@"trace_function"])
             properties[@"buffers"] = @{@"type":@"array",@"maxItems":@8,

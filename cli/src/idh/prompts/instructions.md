@@ -42,7 +42,20 @@ dereferencing (absolute addr or ASLR-safe `main+0x...` / `image+0x...` +
 `offsets[]`, with automatic ARM64e PAC bit stripping and hex/ASCII/u32/u64/cString
 decoding), prefer `idh_read_memory_chain` over repeated `read_memory` turns.
 For 2..16 sequential discovery/read/hook steps in one round-trip, use
-`idh_batch_operations`.
+`idh_batch_operations`. On noisy worker/GCD thread pools, use hit-time hook
+filters (`exclude_main_thread`, `thread_name`, `exclude_thread_name` — evaluated
+before stack unwind and `max_hits`) and `query_events(group_by_thread:true)` to
+group hits by thread/GCD queue family. For `objc_call`, pass typed descriptors
+`{"type":"...","value":...}` (plain strings map to `NSString`/`char*`/`Class`,
+never arbitrary raw `^` pointers). On hardened/VMP code, `hook_inline` and
+`trace_live_arm` pre-check 16B prologue literal/UDF/`x30` dispatcher hazards
+(override only with `allow_vmp_hazard:true`); when in-process injection is
+blocked or undesirable, use Mode-0 out-of-process device operations
+(`oop_memory_read`, `oop_scan_crypto`, `oop_sample_threads`, `oop_hw_watch`).
+For PC-side static/VMP analysis without contacting the phone, use the 9 `vmp_*`
+MCP tools (`vmp_analyze_binary`, `vmp_disasm`, `vmp_emu_*`, `vmp_analyze_trace`,
+`vmp_probe_crypto`, `vmp_verify_oracle`) alongside `idh_pull_trace` /
+`idh_analyze_trace`.
 
 (4) Coverage: xref/string/selector/function scans are paged. When scan
 metadata is returned and `scan.coverage_complete` is false, follow

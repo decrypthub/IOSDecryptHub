@@ -1,6 +1,6 @@
-"""Shared PC-side VMP Static Analysis, Trace Folding, Hybrid Emulation & Oracle Verification Core.
+"""IDH PC-side VMP Static Analysis, Trace Folding, Hybrid Emulation & Oracle Verification Core (`idh.vmp_core`).
 
-Canonical shared engine used identically by both ADH (`adh.vmp_core`) and IDH (`idh.vmp_core`).
+Independently maintained inside `IOSDecryptHub` for iOS ARM64/ARM64e Mach-O/ObjC/dyld/PAC reverse engineering.
 """
 from .binary_vmp import (
     BinaryIndexCache,
@@ -31,9 +31,14 @@ from .oracle_verifier import (
 from .trace_analysis import (
     analyze_vmp_rows,
     diff_trace_rows,
+    export_tracedb,
     fold_vm_stream,
+    lift_trace_slice,
     load_trace_file,
+    load_trace_iter,
+    merge_tracedbs,
     normalize_trace_row,
+    profile_vm_architecture,
     slice_trace_rows,
 )
 
@@ -50,14 +55,19 @@ __all__ = [
     "cluster_interpreter_calls",
     "detect_x30_dispatchers",
     "diff_trace_rows",
+    "export_tracedb",
     "fold_vm_stream",
     "generate_test_vectors",
     "index_macho_cfstrings",
+    "lift_trace_slice",
     "load_binary",
     "load_python_candidate",
     "load_trace_file",
+    "load_trace_iter",
     "make_subprocess_candidate",
+    "merge_tracedbs",
     "normalize_trace_row",
+    "profile_vm_architecture",
     "scan_buffer_aes128_schedules",
     "scan_buffer_aes256_schedules",
     "scan_crypto_and_whitebox",

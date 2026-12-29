@@ -1,22 +1,17 @@
-"""Snapshot-to-Unicorn ARM64 Hybrid Emulation Workbench (shared ADH & IDH PC-side VMP engine).
+"""Snapshot-to-Unicorn ARM64 Hybrid Emulation Workbench (IDH PC-side VMP engine).
 
-Productizes the offline emulation workflow proven on Google DroidGuard & Taobao VMP:
-- Loads an ELF64 (.so), Mach-O 64-bit, or a live-dumped `emu_bundle/` (manifest + regs + segments)
-- Fixes every ARM64 Unicorn pitfall encountered in real VMP analysis:
-  * Free-list heap allocator (malloc/calloc/realloc/free) + anonymous mmap/munmap
-  * Observable libc stubs (memcpy/memmove/memset/strlen/strcmp/snprintf/gettimeofday/pthread_once/pthread_create)
-  * Realistic ARM64 HWCAP (AES/SHA1/SHA2/PMULL) via getauxval
-  * Safe Linux ARM64 `svc #0` UC_HOOK_INTR handler (NO erroneous double PC+=4!)
-- Built-in VMP Reverse-Engineering Primitives:
-  * `run_call()` with optional instruction + memory-access JSONL trace (compatible with trace_analysis.py)
-  * `diff_calls()` differential execution on two inputs (first PC/register/memory divergence)
-  * `scan_live_aes_schedules()` FIPS-197 44-word AES-128 key schedule scanner across live emulator memory
-  * `probe_inline_tamper()` detects silent prologue CRC32 tamper traps by comparing clean vs patched runs
+Composes:
+- `aes_scanner.py`: FIPS-197 AES-128 / AES-256 endianness-invariant live memory key-schedule scanner
+- `emu_jni.py`: 232-slot ARM64 `JNINativeInterface*` (`JNIEnv*`) callback & array/string vtable mixin
+- `emu_stubs.py`: Heap/mmap allocator, libc/Bionic/crypto/zlib stubs, `svc #0` syscalls & boundary replay mixin
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import struct
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +26,7 @@ try:
         UC_HOOK_MEM_READ_UNMAPPED,
         UC_HOOK_MEM_WRITE,
         UC_HOOK_MEM_WRITE_UNMAPPED,
+        UC_MEM_WRITE,
         UC_MODE_ARM,
         UC_PROT_ALL,
         UC_PROT_EXEC,
@@ -40,149 +36,53 @@ try:
         arm64_const as A,
     )
     _XREGS = [getattr(A, f"UC_ARM64_REG_X{i}") for i in range(31)]
-except ImportError:  # pragma: no cover - optional in bare component runtime
+except ImportError:  # pragma: no cover
     CS_ARCH_ARM64 = CS_MODE_ARM = Cs = None  # type: ignore[assignment]
     UC_ARCH_ARM64 = UC_HOOK_BLOCK = UC_HOOK_CODE = UC_HOOK_INTR = 0
     UC_HOOK_MEM_READ = UC_HOOK_MEM_READ_UNMAPPED = UC_HOOK_MEM_WRITE = UC_HOOK_MEM_WRITE_UNMAPPED = 0
+    UC_MEM_WRITE = 17
     UC_MODE_ARM = UC_PROT_ALL = UC_PROT_EXEC = UC_PROT_READ = UC_PROT_WRITE = 0
     Uc = A = None  # type: ignore[assignment]
     _XREGS = []
 
-from .binary_vmp import LoadedImage, load_binary, lookup_arm64_syscall_name, strip_arm64_pac
+from .aes_scanner import (
+    _AES_RCON,
+    _AES_SBOX,
+    _rotword,
+    _subword,
+    scan_buffer_aes128_schedules,
+    scan_buffer_aes256_schedules,
+)
+from .binary_vmp import (
+    LoadedImage,
+    detect_x30_dispatchers,
+    load_binary,
+    lookup_arm64_syscall_name,
+    scan_indirect_and_syscalls,
+    strip_arm64_pac,
+)
 from .emu_bundle import EmuBundle
-
-_PAGE = 0x1000
-_IMG_BASE = 0x0000_0001_0000_0000
-_STACK_BASE = 0x0000_0007_0000_0000
-_STACK_SIZE = 0x0020_0000  # 2 MiB
-_TLS_BASE = 0x0000_0007_8000_0000
-_HEAP_BASE = 0x0000_0004_0000_0000
-_HEAP_SIZE = 0x0400_0000   # 64 MiB
-_STUB_BASE = 0x0000_0006_0000_0000
-_STUB_SIZE = 0x0010_0000   # 1 MiB
-_SENTINEL = 0x0000_0006_000F_FFF0
-
-# FIPS-197 AES S-box & RCON for live 44-word AES-128 key-schedule scanning
-_AES_SBOX = bytes([
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
-])
-_AES_RCON = (
-    0x01000000, 0x02000000, 0x04000000, 0x08000000, 0x10000000,
-    0x20000000, 0x40000000, 0x80000000, 0x1B000000, 0x36000000,
+from .emu_jni import JniEnvMixin, _s32, _u32
+from .emu_stubs import (
+    PosixStubsMixin,
+    _HEAP_BASE,
+    _HEAP_SIZE,
+    _IMG_BASE,
+    _PAGE,
+    _SENTINEL,
+    _STACK_BASE,
+    _STACK_SIZE,
+    _STUB_BASE,
+    _STUB_SIZE,
+    _TLS_BASE,
+    _ZERO_CHUNK,
+    _align_down,
+    _align_up,
 )
 
 
-def _subword(w: int) -> int:
-    return (
-        (_AES_SBOX[(w >> 24) & 0xFF] << 24)
-        | (_AES_SBOX[(w >> 16) & 0xFF] << 16)
-        | (_AES_SBOX[(w >> 8) & 0xFF] << 8)
-        | _AES_SBOX[w & 0xFF]
-    )
-
-
-def _rotword(w: int) -> int:
-    return ((w << 8) | (w >> 24)) & 0xFFFFFFFF
-
-
-def scan_buffer_aes128_schedules(buf: bytes, base_addr: int) -> list[dict[str, Any]]:
-    """Scan a raw memory region for valid FIPS-197 44-word AES-128 key schedules (LE or BE u32 words)."""
-    hits: list[dict[str, Any]] = []
-    n = len(buf)
-    if n < 176:
-        return hits
-    for endian, fmt in (("le32", "<44I"), ("be32", ">44I")):
-        step = 4
-        for off in range(0, n - 175, step):
-            w0, w1, w2, w3, w4, w5 = struct.unpack_from(fmt[:1] + "6I", buf, off)
-            if w0 == 0 and w1 == 0 and w2 == 0 and w3 == 0:
-                continue
-            t = _subword(_rotword(w3)) ^ _AES_RCON[0]
-            if w4 != (w0 ^ t) or w5 != (w1 ^ w4):
-                continue
-            words = struct.unpack_from(fmt, buf, off)
-            ok = True
-            for i in range(6, 44):
-                prev = words[i - 1]
-                x = (_subword(_rotword(prev)) ^ _AES_RCON[i // 4 - 1]) if (i & 3) == 0 else prev
-                if words[i] != (words[i - 4] ^ x):
-                    ok = False
-                    break
-            if ok:
-                key_bytes = struct.pack(">4I", *words[:4])
-                hits.append({
-                    "addr": hex(base_addr + off),
-                    "wordEndian": endian,
-                    "keyBits": 128,
-                    "keyHex": key_bytes.hex(),
-                })
-    return hits
-
-
-def scan_buffer_aes256_schedules(buf: bytes, base_addr: int) -> list[dict[str, Any]]:
-    """Scan a raw memory region for valid FIPS-197 60-word AES-256 key schedules (LE or BE u32 words)."""
-    hits: list[dict[str, Any]] = []
-    n = len(buf)
-    if n < 240:
-        return hits
-    for endian, fmt in (("le32", "<60I"), ("be32", ">60I")):
-        for off in range(0, n - 239, 4):
-            w = struct.unpack_from(fmt[:1] + "10I", buf, off)
-            if all(x == 0 for x in w[:8]):
-                continue
-            t = _subword(_rotword(w[7])) ^ _AES_RCON[0]
-            if w[8] != (w[0] ^ t) or w[9] != (w[1] ^ w[8]):
-                continue
-            words = struct.unpack_from(fmt, buf, off)
-            ok = True
-            for i in range(10, 60):
-                prev = words[i - 1]
-                rem = i % 8
-                if rem == 0:
-                    x = _subword(_rotword(prev)) ^ _AES_RCON[i // 8 - 1]
-                elif rem == 4:
-                    x = _subword(prev)
-                else:
-                    x = prev
-                if words[i] != (words[i - 8] ^ x):
-                    ok = False
-                    break
-            if ok:
-                key_bytes = struct.pack(">8I", *words[:8])
-                hits.append({
-                    "addr": hex(base_addr + off),
-                    "wordEndian": endian,
-                    "keyBits": 256,
-                    "keyHex": key_bytes.hex(),
-                })
-    return hits
-
-
-def _align_down(v: int, a: int = _PAGE) -> int:
-    return v & ~(a - 1)
-
-
-def _align_up(v: int, a: int = _PAGE) -> int:
-    return (v + a - 1) & ~(a - 1)
-
-
-class Arm64EmuWorkbench:
-    """Self-contained ARM64 Unicorn emulator with realistic Android/iOS libc & syscall stubs."""
+class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
+    """Self-contained ARM64 Unicorn emulator with realistic Android/iOS JNI, libc & syscall stubs."""
 
     def __init__(
         self,
@@ -231,6 +131,9 @@ class Arm64EmuWorkbench:
         # External stub dispatch table
         self._stubs: dict[int, tuple[str, Callable[[], None]]] = {}
         self._stub_by_name: dict[str, int] = {}
+        self._external_stub_names: set[str] = set()
+        self._external_stub_out_specs: dict[str, list[tuple[int, int]]] = {}
+        self._last_stub_ret_blob: tuple[str, Any] | None = None
         self._stub_cursor = _STUB_BASE
 
         # Observable event logs
@@ -238,6 +141,15 @@ class Arm64EmuWorkbench:
         self.stub_calls: list[dict[str, Any]] = []
         self.aes_schedules_captured: list[dict[str, Any]] = []
         self._seen_keys: set[str] = set()
+        self._record_boundaries: bool = False
+        self._max_boundaries: int = 4096
+        self._boundary_events: list[dict[str, Any]] = []
+        self._replay_boundaries: list[dict[str, Any]] | None = None
+        self._replay_cursor: int = 0
+        self._replay_stats: dict[str, int] = {"matched": 0, "missed": 0, "skipped": 0}
+        self._active_seq_ref: list[int] | None = None
+        self._capture_ephemeral: bool = False
+        self.ephemeral_buffers: list[dict[str, Any]] = []
 
         # Map stack, TLS (for stack-protector canary at tpidr_el0+0x28), heap, and stub pages
         self.uc.mem_map(_STACK_BASE, _STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
@@ -300,45 +212,6 @@ class Arm64EmuWorkbench:
         })
         return True
 
-    # ------------------------------------------------------------------
-    # Memory & String Helpers
-    # ------------------------------------------------------------------
-    def malloc(self, size: int) -> int:
-        sz = max(16, _align_up(size, 16))
-        for i, (addr, cap) in enumerate(self._free_list):
-            if cap >= sz:
-                self._free_list.pop(i)
-                self._allocs[addr] = cap
-                return addr
-        addr = self._heap_cursor
-        if addr + sz > _HEAP_BASE + _HEAP_SIZE:
-            raise MemoryError("Emulator heap exhausted")
-        self._heap_cursor += sz
-        self._allocs[addr] = sz
-        return addr
-
-    def free(self, addr: int) -> None:
-        if addr == 0:
-            return
-        cap = self._allocs.pop(addr, None)
-        if cap is not None:
-            self._free_list.append((addr, cap))
-
-    def alloc_bytes(self, data: bytes) -> int:
-        addr = self.malloc(len(data) + 16)
-        self.uc.mem_write(addr, data)
-        return addr
-
-    def alloc_cstr(self, text: str | bytes) -> int:
-        raw = text.encode("utf-8") if isinstance(text, str) else text
-        return self.alloc_bytes(raw + b"\x00")
-
-    def read_cstr(self, addr: int, max_len: int = 4096) -> bytes:
-        if addr == 0:
-            return b""
-        raw = bytes(self.uc.mem_read(addr, min(max_len, 4096)))
-        nul = raw.find(b"\x00")
-        return raw[:nul] if nul >= 0 else raw
 
     def resolve_symbol(self, name_or_addr: str | int) -> int:
         if isinstance(name_or_addr, int):
@@ -456,654 +329,106 @@ class Arm64EmuWorkbench:
             self.uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, regs["tpidr_el0"])
         return manifest
 
-    # ------------------------------------------------------------------
-    # Configurable Android JNIEnv Stub Vtable (for DroidGuard / L4 JNI-callback VMP)
-    # ------------------------------------------------------------------
-    def jni_register_object(self, value: Any) -> int:
-        handle = self._jni_next_handle
-        self._jni_next_handle += 8
-        self._jni_objects[handle] = value
-        return handle
+    def _decode_branch_target_reg(self, va: int) -> int | None:
+        """Inspect the ARM64 instruction at `va` to find the target register for br/blr/ret."""
+        try:
+            raw = bytes(self.uc.mem_read(va, 4))
+            dis = list(self.md.disasm(raw, va))
+            if not dis:
+                return None
+            mnem = dis[0].mnemonic.lower()
+            op = dis[0].op_str.strip().lower()
+            if mnem in {"ret", "retaa", "retab"}:
+                if op and op.startswith("x") and op[1:].isdigit():
+                    idx = int(op[1:])
+                    if 0 <= idx <= 30:
+                        return _XREGS[idx]
+                return A.UC_ARM64_REG_LR
+            if mnem in {"br", "blr", "braa", "braaz", "brab", "brabz", "blraa", "blraaz", "blrab", "blrabz"}:
+                first = op.split(",", 1)[0].strip()
+                if first.startswith("x") and first[1:].isdigit():
+                    idx = int(first[1:])
+                    if 0 <= idx <= 30:
+                        return _XREGS[idx]
+                if first == "lr":
+                    return A.UC_ARM64_REG_LR
+        except Exception:
+            return None
+        return None
 
-    def jni_get_object(self, handle: int) -> Any:
-        return self._jni_objects.get(handle)
+    def _infer_pre_dispatch_vpc_hint(self, va: int) -> tuple[int | None, int]:
+        """Inspect up to 10 ARM64 instructions preceding a dispatcher `br`/`ret` to find a
+        pre-incremented or loaded VPC pointer register `(reg_idx, pre_increment_bytes)`.
+        """
+        try:
+            start = max(0, va - 40)
+            raw = bytes(self.uc.mem_read(start, va - start))
+            insns = list(self.md.disasm(raw, start))
+        except Exception:
+            return None, 0
+        # 1. Strongest signal: `add xN, xN, #imm` right before `br` (e.g. L3 `add x23, x23, #0x10`)
+        for ins in reversed(insns[-8:]):
+            m = ins.mnemonic.lower()
+            op = ins.op_str.strip().lower()
+            if m == "add":
+                mm = re.match(r"^x(\d+),\s*x(\d+),\s*#(0x[0-9a-f]+|\d+)$", op)
+                if mm and mm.group(1) == mm.group(2):
+                    idx = int(mm.group(1))
+                    delta = int(mm.group(3), 0)
+                    if 0 <= idx <= 28 and 1 <= delta <= 64:
+                        return idx, delta
+            if m.startswith("ldr"):
+                mm = re.search(r"\[x(\d+)\],\s*#(0x[0-9a-f]+|\d+)", op)
+                if mm:
+                    idx = int(mm.group(1))
+                    delta = int(mm.group(2), 0)
+                    if 0 <= idx <= 28 and 1 <= delta <= 64:
+                        return idx, delta
+        # 2. Fallback: base register loaded multiple times in pre-dispatch window
+        base_counts: dict[int, int] = {}
+        for ins in insns[-8:]:
+            if ins.mnemonic.lower().startswith("ldr"):
+                mm = re.search(r"\[x(\d+)\b", ins.op_str.lower())
+                if mm:
+                    idx = int(mm.group(1))
+                    if 0 <= idx <= 28:
+                        base_counts[idx] = base_counts.get(idx, 0) + 1
+        if base_counts:
+            best = max(base_counts.items(), key=lambda kv: kv[1])
+            if best[1] >= 2:
+                return best[0], 0
+        return None, 0
 
-    def setup_jni_env(self, callbacks: dict[str, Any] | None = None) -> int:
-        """Allocate a realistic 232-slot ARM64 JNINativeInterface + JNIEnv* for emulating JNI functions."""
-        if callbacks:
-            for k, v in callbacks.items():
-                self._jni_callbacks[k] = v if callable(v) else (lambda *_a, _v=v: _v)
-        if self._jni_env_ptr:
-            return self._jni_env_ptr
-
-        uc = self.uc
-        vtable_slots = 232
-        vtable_ptr = self.malloc(vtable_slots * 8)
-        env_ptr = self.malloc(16)
-        uc.mem_write(env_ptr, struct.pack("<Q", vtable_ptr))
-
-        def _reg_jni(slot: int, name: str, fn: Callable[[], None]) -> None:
-            stub_addr = self._register_stub(f"JNIEnv::{name}", fn)
-            uc.mem_write(vtable_ptr + slot * 8, struct.pack("<Q", stub_addr))
-
-        def _default_jni(slot: int) -> Callable[[], None]:
-            def _fn() -> None:
-                self._jni_calls.append({"slot": slot, "unhandled": True})
-                uc.reg_write(A.UC_ARM64_REG_X0, 0)
-            return _fn
-
-        # Populate default no-op for all 232 slots first
-        unhandled_stub = self._register_stub("JNIEnv::unhandled", _default_jni(-1))
-        uc.mem_write(vtable_ptr, struct.pack(f"<{vtable_slots}Q", *([unhandled_stub] * vtable_slots)))
-
-        # Key JNI slot indices (standard NDK jni.h JNINativeInterface)
-        def j_get_version() -> None:
-            uc.reg_write(A.UC_ARM64_REG_X0, 0x00010006)  # JNI_VERSION_1_6
-
-        def j_find_class() -> None:
-            cname = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X1))).decode("utf-8", "replace")
-            h = self.jni_register_object(("class", cname))
-            self._jni_calls.append({"op": "FindClass", "name": cname, "handle": h})
-            uc.reg_write(A.UC_ARM64_REG_X0, h)
-
-        def j_delete_local_ref() -> None:
+    def _auto_discover_dispatcher_pcs(self) -> list[int]:
+        """Auto-discover indirect `br` and `x30`-ret VMP dispatchers from the loaded image (works stripped!)."""
+        if self.img is None:
+            return []
+        found: list[int] = []
+        try:
+            ind_rep = scan_indirect_and_syscalls(self.img)
+            for item in ind_rep.get("indirectBranches") or ():
+                va_raw = item.get("va")
+                if va_raw:
+                    va = int(va_raw, 0) + self.image_slide
+                    if va not in found:
+                        found.append(va)
+        except Exception:
             pass
-
-        def j_get_method_id(is_static: bool = False) -> Callable[[], None]:
-            def _fn() -> None:
-                cls_h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-                mname = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X2))).decode("utf-8", "replace")
-                msig = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X3))).decode("utf-8", "replace")
-                cls_obj = self._jni_objects.get(cls_h, ("class", "?"))
-                cname = cls_obj[1] if isinstance(cls_obj, tuple) and len(cls_obj) > 1 else str(cls_obj)
-                mid = self.jni_register_object(("method", cname, mname, msig, is_static))
-                self._jni_calls.append({"op": "GetStaticMethodID" if is_static else "GetMethodID", "class": cname, "name": mname, "sig": msig, "id": mid})
-                uc.reg_write(A.UC_ARM64_REG_X0, mid)
-            return _fn
-
-        def _invoke_jni_method(kind: str) -> Callable[[], None]:
-            def _fn() -> None:
-                target_h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-                mid = int(uc.reg_read(A.UC_ARM64_REG_X2))
-                meta = self._jni_objects.get(mid)
-                cname, mname = ("?", "?")
-                if isinstance(meta, tuple) and len(meta) >= 3:
-                    cname, mname = str(meta[1]), str(meta[2])
-                raw_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)]
-                self._jni_calls.append({"op": kind, "class": cname, "method": mname, "target": target_h})
-                cb = (
-                    self._jni_callbacks.get(f"{cname}.{mname}")
-                    or self._jni_callbacks.get(mname)
-                )
-                val = cb(self, target_h, raw_args) if cb else None
-                if kind in ("CallIntMethod", "CallStaticIntMethod", "CallLongMethod", "CallStaticLongMethod"):
-                    uc.reg_write(A.UC_ARM64_REG_X0, int(val or 0) & 0xFFFFFFFFFFFFFFFF)
-                else:
-                    if val is None:
-                        uc.reg_write(A.UC_ARM64_REG_X0, 0)
-                    elif isinstance(val, int) and val in self._jni_objects:
-                        uc.reg_write(A.UC_ARM64_REG_X0, val)
-                    else:
-                        uc.reg_write(A.UC_ARM64_REG_X0, self.jni_register_object(val))
-            return _fn
-
-        def j_new_string_utf() -> None:
-            s = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X1))).decode("utf-8", "replace")
-            uc.reg_write(A.UC_ARM64_REG_X0, self.jni_register_object(s))
-
-        def j_get_string_utf_chars() -> None:
-            obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), "")
-            text = obj if isinstance(obj, str) else str(obj)
-            ptr = self.alloc_cstr(text)
-            is_copy = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if is_copy:
-                uc.mem_write(is_copy, b"\x01")
-            uc.reg_write(A.UC_ARM64_REG_X0, ptr)
-
-        def j_release_string_utf_chars() -> None:
-            self.free(int(uc.reg_read(A.UC_ARM64_REG_X2)))
-
-        def j_get_string_utf_length() -> None:
-            obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), "")
-            uc.reg_write(A.UC_ARM64_REG_X0, len(str(obj).encode("utf-8")))
-
-        def j_get_array_length() -> None:
-            obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), b"")
-            uc.reg_write(A.UC_ARM64_REG_X0, len(obj) if isinstance(obj, (bytes, bytearray, list)) else 0)
-
-        def j_new_byte_array() -> None:
-            ln = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            uc.reg_write(A.UC_ARM64_REG_X0, self.jni_register_object(bytearray(max(0, ln))))
-
-        def j_get_byte_array_elements() -> None:
-            h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            raw = bytes(self._jni_objects.get(h, b""))
-            ptr = self.alloc_bytes(raw)
-            is_copy = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if is_copy:
-                uc.mem_write(is_copy, b"\x01")
-            uc.reg_write(A.UC_ARM64_REG_X0, ptr)
-
-        def j_release_byte_array_elements() -> None:
-            h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            mode = int(uc.reg_read(A.UC_ARM64_REG_X3))
-            cur = self._jni_objects.get(h)
-            if isinstance(cur, bytearray) and ptr and mode != 2:  # not JNI_ABORT
-                cur[:] = bytes(uc.mem_read(ptr, len(cur)))
-            if ptr and mode != 1:  # not JNI_COMMIT
-                self.free(ptr)
-
-        def j_get_byte_array_region() -> None:
-            h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            start = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            ln = int(uc.reg_read(A.UC_ARM64_REG_X3))
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X4))
-            raw = bytes(self._jni_objects.get(h, b""))
-            if dst and ln > 0:
-                uc.mem_write(dst, raw[start:start + ln])
-
-        def j_set_byte_array_region() -> None:
-            h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            start = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            ln = int(uc.reg_read(A.UC_ARM64_REG_X3))
-            src = int(uc.reg_read(A.UC_ARM64_REG_X4))
-            cur = self._jni_objects.get(h)
-            if isinstance(cur, bytearray) and src and ln > 0:
-                cur[start:start + ln] = bytes(uc.mem_read(src, ln))
-
-        def j_exception_check() -> None:
-            uc.reg_write(A.UC_ARM64_REG_X0, 0)
-
-        def j_exception_clear() -> None:
+        try:
+            for d in detect_x30_dispatchers(self.img):
+                # Hook the `ret` inside the x30 dispatcher where x30 already holds the computed target VA!
+                ret_va: int | None = None
+                for ln in d.get("disasm") or ():
+                    parts = ln.split(":", 1)
+                    if len(parts) == 2 and parts[1].strip().lower().startswith("ret"):
+                        ret_va = int(parts[0].strip(), 0) + self.image_slide
+                        break
+                if ret_va is not None and ret_va not in found:
+                    found.append(ret_va)
+        except Exception:
             pass
+        return found[:16]
 
-        _reg_jni(4, "GetVersion", j_get_version)
-        _reg_jni(6, "FindClass", j_find_class)
-        _reg_jni(16, "ExceptionClear", j_exception_clear)
-        _reg_jni(23, "DeleteLocalRef", j_delete_local_ref)
-        _reg_jni(33, "GetMethodID", j_get_method_id(False))
-        _reg_jni(34, "CallObjectMethod", _invoke_jni_method("CallObjectMethod"))
-        _reg_jni(49, "CallIntMethod", _invoke_jni_method("CallIntMethod"))
-        _reg_jni(52, "CallLongMethod", _invoke_jni_method("CallLongMethod"))
-        _reg_jni(113, "GetStaticMethodID", j_get_method_id(True))
-        _reg_jni(114, "CallStaticObjectMethod", _invoke_jni_method("CallStaticObjectMethod"))
-        _reg_jni(129, "CallStaticIntMethod", _invoke_jni_method("CallStaticIntMethod"))
-        _reg_jni(132, "CallStaticLongMethod", _invoke_jni_method("CallStaticLongMethod"))
-        _reg_jni(167, "NewStringUTF", j_new_string_utf)
-        _reg_jni(168, "GetStringUTFLength", j_get_string_utf_length)
-        _reg_jni(169, "GetStringUTFChars", j_get_string_utf_chars)
-        _reg_jni(170, "ReleaseStringUTFChars", j_release_string_utf_chars)
-        _reg_jni(171, "GetArrayLength", j_get_array_length)
-        _reg_jni(176, "NewByteArray", j_new_byte_array)
-        _reg_jni(184, "GetByteArrayElements", j_get_byte_array_elements)
-        _reg_jni(192, "ReleaseByteArrayElements", j_release_byte_array_elements)
-        _reg_jni(200, "GetByteArrayRegion", j_get_byte_array_region)
-        _reg_jni(208, "SetByteArrayRegion", j_set_byte_array_region)
-        _reg_jni(228, "ExceptionCheck", j_exception_check)
-
-        self._jni_env_ptr = env_ptr
-        return env_ptr
-
-    # ------------------------------------------------------------------
-    # Libc / POSIX / Runtime Stubs
-    # ------------------------------------------------------------------
-    def _register_stub(self, name: str, fn: Callable[[], None]) -> int:
-        addr = self._stub_cursor
-        self._stub_cursor += 8
-        # Emit `ret` at stub addr; UC_HOOK_CODE intercepts before executing `ret`
-        self.uc.mem_write(addr, struct.pack("<I", 0xD65F03C0))
-        self._stubs[addr] = (name, fn)
-        self._stub_by_name[name] = addr
-        return addr
-
-    def _get_or_create_stub(self, name: str) -> int:
-        if name in self._stub_by_name:
-            return self._stub_by_name[name]
-        # Strip version suffix like `memcpy@LIBC`
-        base = name.split("@", 1)[0]
-        if base in self._stub_by_name:
-            return self._stub_by_name[base]
-
-        def _default_noop() -> None:
-            self.stub_calls.append({"name": name, "unhandled": True})
-            self.uc.reg_write(A.UC_ARM64_REG_X0, 0)
-
-        return self._register_stub(name, _default_noop)
-
-    def _on_stub_code(self, uc: Uc, addr: int, size: int, user_data: Any) -> None:
-        if addr == _SENTINEL:
-            uc.emu_stop()
-            return
-        entry = self._stubs.get(addr)
-        if entry is not None:
-            _name, fn = entry
-            fn()
-
-    def _register_default_stubs(self) -> None:
-        uc = self.uc
-
-        def s_malloc() -> None:
-            sz = uc.reg_read(A.UC_ARM64_REG_X0)
-            uc.reg_write(A.UC_ARM64_REG_X0, self.malloc(int(sz)))
-
-        def s_calloc() -> None:
-            nm = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            total = max(1, nm * sz)
-            p = self.malloc(total)
-            uc.mem_write(p, b"\x00" * total)
-            uc.reg_write(A.UC_ARM64_REG_X0, p)
-
-        def s_free() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            # Scan buffer right before free for ephemeral AES-128 key schedules (e.g. L3 st->mix_aes!)
-            cap = self._allocs.get(p)
-            if cap and cap >= 176:
-                try:
-                    raw = bytes(uc.mem_read(p, min(cap, 65536)))
-                    for h in scan_buffer_aes128_schedules(raw, p):
-                        if h["keyHex"] not in self._seen_keys:
-                            self._seen_keys.add(h["keyHex"])
-                            self.aes_schedules_captured.append({
-                                **h,
-                                "region": self._classify_addr_region(int(h["addr"], 16)),
-                                "source": "pre-free-scan",
-                            })
-                except Exception:
-                    pass
-            self.free(p)
-
-        def s_memcpy() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            src = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if n > 0:
-                uc.mem_write(dst, bytes(uc.mem_read(src, n)))
-            uc.reg_write(A.UC_ARM64_REG_X0, dst)
-
-        def s_memset() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            val = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
-            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if n >= 176 and val == 0:
-                # Capture any AES-128 key schedule right before it gets zeroized!
-                try:
-                    raw = bytes(uc.mem_read(dst, min(n, 65536)))
-                    for h in scan_buffer_aes128_schedules(raw, dst):
-                        if h["keyHex"] not in self._seen_keys:
-                            self._seen_keys.add(h["keyHex"])
-                            self.aes_schedules_captured.append({
-                                **h,
-                                "region": self._classify_addr_region(int(h["addr"], 16)),
-                                "source": "pre-zeroize-scan",
-                            })
-                except Exception:
-                    pass
-            if n > 0:
-                uc.mem_write(dst, bytes([val]) * n)
-            uc.reg_write(A.UC_ARM64_REG_X0, dst)
-
-        def s_strlen() -> None:
-            s = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
-            uc.reg_write(A.UC_ARM64_REG_X0, len(s))
-
-        def s_strstr() -> None:
-            hay_ptr = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            hay = self.read_cstr(hay_ptr)
-            ndl = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X1)))
-            idx = hay.find(ndl)
-            uc.reg_write(A.UC_ARM64_REG_X0, (hay_ptr + idx) if idx >= 0 else 0)
-
-        def s_atoi() -> None:
-            s = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0))).decode("ascii", "ignore").strip()
-            val = 0
-            sign = 1
-            if s.startswith("-"):
-                sign = -1
-                s = s[1:]
-            digits = ""
-            for ch in s:
-                if ch.isdigit():
-                    digits += ch
-                else:
-                    break
-            if digits:
-                val = sign * int(digits)
-            uc.reg_write(A.UC_ARM64_REG_X0, val & 0xFFFFFFFF)
-
-        def _format_from_args(dst: int, cap: int, fmt_ptr: int, var_regs: list[int]) -> None:
-            fmt = self.read_cstr(fmt_ptr).decode("latin1")
-            vi = 0
-            out = []
-            i = 0
-            while i < len(fmt):
-                if fmt[i] == "%" and i + 1 < len(fmt):
-                    j = i + 1
-                    while j < len(fmt) and fmt[j] in "0123456789.-+ #llz":
-                        j += 1
-                    spec = fmt[i + 1:j + 1] if j < len(fmt) else ""
-                    conv = fmt[j] if j < len(fmt) else ""
-                    if conv == "%":
-                        out.append("%")
-                    elif conv in ("d", "i", "u"):
-                        v = var_regs[vi] if vi < len(var_regs) else 0
-                        vi += 1
-                        if conv == "u" and "ll" not in spec:
-                            v &= 0xFFFFFFFF
-                        out.append(str(v))
-                    elif conv in ("x", "X"):
-                        v = var_regs[vi] if vi < len(var_regs) else 0
-                        vi += 1
-                        if "ll" not in spec:
-                            v &= 0xFFFFFFFF
-                        width_str = "".join(c for c in spec[:-1] if c.isdigit())
-                        pad_zero = spec.startswith("0")
-                        width = int(width_str) if width_str else 0
-                        s_val = format(v, f"{'0' if pad_zero else ''}{width}{conv}")
-                        out.append(s_val)
-                    elif conv == "s":
-                        ptr = var_regs[vi] if vi < len(var_regs) else 0
-                        vi += 1
-                        out.append(self.read_cstr(ptr).decode("latin1"))
-                    i = j + 1
-                else:
-                    out.append(fmt[i])
-                    i += 1
-            rendered = "".join(out).encode("latin1")
-            if cap > 0:
-                trimmed = rendered[:cap - 1]
-                uc.mem_write(dst, trimmed + b"\x00")
-            uc.reg_write(A.UC_ARM64_REG_X0, len(rendered))
-
-        def _read_aapcs64_va_list(ap_ptr: int, max_args: int = 8) -> list[int]:
-            """Read GP integer/pointer args from an ARM64 AAPCS64 va_list struct."""
-            stack_p, gr_top, _vr_top, gr_offs, _vr_offs = struct.unpack("<QQQii", bytes(uc.mem_read(ap_ptr, 32)))
-            args: list[int] = []
-            while len(args) < max_args:
-                if gr_offs < 0:
-                    addr = gr_top + gr_offs
-                    gr_offs += 8
-                else:
-                    addr = stack_p
-                    stack_p += 8
-                try:
-                    args.append(struct.unpack("<Q", bytes(uc.mem_read(addr, 8)))[0])
-                except Exception:
-                    break
-            return args
-
-        def s_snprintf() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            _format_from_args(dst, cap, fmt_ptr, [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)])
-
-        def s_snprintf_chk() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X4))
-            _format_from_args(dst, cap, fmt_ptr, [int(uc.reg_read(_XREGS[i])) for i in range(5, 8)])
-
-        def s_vsnprintf() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            ap_ptr = int(uc.reg_read(A.UC_ARM64_REG_X3))
-            _format_from_args(dst, cap, fmt_ptr, _read_aapcs64_va_list(ap_ptr))
-
-        def s_vsnprintf_chk() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X4))
-            ap_ptr = int(uc.reg_read(A.UC_ARM64_REG_X5))
-            _format_from_args(dst, cap, fmt_ptr, _read_aapcs64_va_list(ap_ptr))
-
-        def s_gettimeofday() -> None:
-            tv = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            if tv:
-                uc.mem_write(tv, struct.pack("<QQ", self.fixed_time_sec, 123456))
-            uc.reg_write(A.UC_ARM64_REG_X0, 0)
-
-        def s_mmap() -> None:
-            sz = _align_up(max(4096, int(uc.reg_read(A.UC_ARM64_REG_X1))))
-            p = self.malloc(sz)
-            uc.mem_write(p, b"\x00" * sz)
-            self._mmap_regions[p] = sz
-            uc.reg_write(A.UC_ARM64_REG_X0, p)
-
-        def s_munmap() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            self._mmap_regions.pop(p, None)
-            self.free(p)
-            uc.reg_write(A.UC_ARM64_REG_X0, 0)
-
-        def s_getauxval() -> None:
-            kind = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            # Realistic ARM64 HWCAP (AES + PMULL + SHA1 + SHA2) — fixes DroidGuard vpaes mismatch!
-            val = {16: 0x1FFC7FFF, 26: 0x1F, 6: 4096, 17: 100}.get(kind, 0)
-            uc.reg_write(A.UC_ARM64_REG_X0, val)
-
-        def s_stack_chk_fail() -> None:
-            uc.emu_stop()
-            raise RuntimeError("__stack_chk_fail triggered inside emulator")
-
-        def s_pthread_once() -> None:
-            once_ptr = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            init_fn = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            if once_ptr not in self._pthread_once_done and init_fn:
-                self._pthread_once_done.add(once_ptr)
-                # Execute init_fn synchronously preserving caller LR
-                saved_lr = uc.reg_read(A.UC_ARM64_REG_LR)
-                uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
-                uc.emu_start(init_fn, _SENTINEL, count=2_000_000)
-                uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
-            uc.reg_write(A.UC_ARM64_REG_X0, 0)
-
-        def s_realloc() -> None:
-            old_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            new_sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            if old_p == 0:
-                uc.reg_write(A.UC_ARM64_REG_X0, self.malloc(new_sz))
-                return
-            if new_sz == 0:
-                self.free(old_p)
-                uc.reg_write(A.UC_ARM64_REG_X0, 0)
-                return
-            old_cap = self._allocs.get(old_p, 0)
-            if old_cap >= new_sz:
-                uc.reg_write(A.UC_ARM64_REG_X0, old_p)
-                return
-            new_p = self.malloc(new_sz)
-            if old_cap > 0:
-                uc.mem_write(new_p, bytes(uc.mem_read(old_p, old_cap)))
-            self.free(old_p)
-            uc.reg_write(A.UC_ARM64_REG_X0, new_p)
-
-        def s_strcpy() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            src = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            s = self.read_cstr(src)
-            uc.mem_write(dst, s + b"\x00")
-            uc.reg_write(A.UC_ARM64_REG_X0, dst)
-
-        def s_strncpy() -> None:
-            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            src = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            s = self.read_cstr(src, max_len=n)
-            if len(s) < n:
-                s = s + b"\x00" * (n - len(s))
-            else:
-                s = s[:n]
-            if n > 0:
-                uc.mem_write(dst, s)
-            uc.reg_write(A.UC_ARM64_REG_X0, dst)
-
-        def s_strcmp() -> None:
-            a = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
-            b = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X1)))
-            uc.reg_write(A.UC_ARM64_REG_X0, 0 if a == b else (1 if a > b else 0xFFFFFFFF))
-
-        def s_strncmp() -> None:
-            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            a = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0)), max_len=n)[:n]
-            b = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X1)), max_len=n)[:n]
-            uc.reg_write(A.UC_ARM64_REG_X0, 0 if a == b else (1 if a > b else 0xFFFFFFFF))
-
-        def s_memcmp() -> None:
-            p1 = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            p2 = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            a = bytes(uc.mem_read(p1, n)) if n > 0 else b""
-            b = bytes(uc.mem_read(p2, n)) if n > 0 else b""
-            uc.reg_write(A.UC_ARM64_REG_X0, 0 if a == b else (1 if a > b else 0xFFFFFFFF))
-
-        def s_strchr() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            ch = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
-            s = self.read_cstr(p)
-            if ch == 0:
-                uc.reg_write(A.UC_ARM64_REG_X0, p + len(s))
-                return
-            idx = s.find(bytes([ch]))
-            uc.reg_write(A.UC_ARM64_REG_X0, (p + idx) if idx >= 0 else 0)
-
-        def s_memchr() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            ch = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
-            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            buf = bytes(uc.mem_read(p, n)) if n > 0 else b""
-            idx = buf.find(bytes([ch]))
-            uc.reg_write(A.UC_ARM64_REG_X0, (p + idx) if idx >= 0 else 0)
-
-        for name, fn in [
-            ("malloc", s_malloc),
-            ("calloc", s_calloc),
-            ("realloc", s_realloc),
-            ("free", s_free),
-            ("memcpy", s_memcpy),
-            ("__memcpy_chk", s_memcpy),
-            ("memmove", s_memcpy),
-            ("__memmove_chk", s_memcpy),
-            ("memset", s_memset),
-            ("__memset_chk", s_memset),
-            ("memcmp", s_memcmp),
-            ("memchr", s_memchr),
-            ("strlen", s_strlen),
-            ("__strlen_chk", s_strlen),
-            ("strcpy", s_strcpy),
-            ("__strcpy_chk", s_strcpy),
-            ("strncpy", s_strncpy),
-            ("__strncpy_chk", s_strncpy),
-            ("strcmp", s_strcmp),
-            ("strncmp", s_strncmp),
-            ("strchr", s_strchr),
-            ("strstr", s_strstr),
-            ("atoi", s_atoi),
-            ("snprintf", s_snprintf),
-            ("__snprintf_chk", s_snprintf_chk),
-            ("vsnprintf", s_vsnprintf),
-            ("__vsnprintf_chk", s_vsnprintf_chk),
-            ("gettimeofday", s_gettimeofday),
-            ("mmap", s_mmap),
-            ("munmap", s_munmap),
-            ("getauxval", s_getauxval),
-            ("pthread_once", s_pthread_once),
-            ("__stack_chk_fail", s_stack_chk_fail),
-            ("__cxa_atexit", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
-        ]:
-            self._register_stub(name, fn)
-
-    def _classify_addr_region(self, addr: int) -> str:
-        if _HEAP_BASE <= addr < _HEAP_BASE + _HEAP_SIZE:
-            return "heap"
-        if _STACK_BASE <= addr < _STACK_BASE + _STACK_SIZE:
-            return "stack"
-        if _TLS_BASE <= addr < _TLS_BASE + _PAGE:
-            return "tls"
-        if _STUB_BASE <= addr < _STUB_BASE + _STUB_SIZE:
-            return "stub"
-        if self.img is not None:
-            for seg in self.img.segments:
-                lo = seg.vaddr + self.image_slide
-                if lo <= addr < lo + seg.memsz:
-                    return "image"
-        return "other"
-
-    def memory_map_summary(self) -> dict[str, Any]:
-        return {
-            "imageBase": hex(self.image_base),
-            "imageSlide": hex(self.image_slide),
-            "heapBase": hex(_HEAP_BASE),
-            "heapSize": _HEAP_SIZE,
-            "stackBase": hex(_STACK_BASE),
-            "stackTop": hex(_STACK_BASE + _STACK_SIZE),
-            "tlsBase": hex(_TLS_BASE),
-        }
-
-    # ------------------------------------------------------------------
-    # Linux ARM64 Direct Syscall (`svc #0`) Handler — NO double PC+=4!
-    # ------------------------------------------------------------------
-    def _on_intr(self, uc: Uc, intno: int, user_data: Any) -> None:
-        nr = int(uc.reg_read(A.UC_ARM64_REG_X8))
-        x0 = int(uc.reg_read(A.UC_ARM64_REG_X0))
-        x1 = int(uc.reg_read(A.UC_ARM64_REG_X1))
-        x2 = int(uc.reg_read(A.UC_ARM64_REG_X2))
-        ret = -38  # -ENOSYS
-        detail: dict[str, Any] = {
-            "nr": nr,
-            "name": lookup_arm64_syscall_name(nr, darwin=False),
-            "pc": hex(uc.reg_read(A.UC_ARM64_REG_PC)),
-        }
-
-        if nr == 56:  # openat
-            path = self.read_cstr(x1).decode("utf-8", "replace")
-            detail["path"] = path
-            if path == "/proc/self/status":
-                content = f"Name:\tvmp_emu\nPid:\t12345\nTracerPid:\t{self.tracer_pid}\n".encode("ascii")
-                fd = self._next_fd
-                self._next_fd += 1
-                self._fds[fd] = (content, 0)
-                ret = fd
-            else:
-                ret = -2  # -ENOENT
-        elif nr == 63:  # read
-            entry = self._fds.get(x0)
-            if entry is None:
-                ret = -9  # -EBADF
-            else:
-                data, pos = entry
-                chunk = data[pos:pos + x2]
-                if chunk:
-                    uc.mem_write(x1, chunk)
-                self._fds[x0] = (data, pos + len(chunk))
-                ret = len(chunk)
-        elif nr == 57:  # close
-            self._fds.pop(x0, None)
-            ret = 0
-        elif nr == 178:  # gettid
-            ret = 12345
-        elif nr == 172:  # getpid
-            ret = 12345
-        elif nr == 113:  # clock_gettime
-            if x1:
-                uc.mem_write(x1, struct.pack("<QQ", self.fixed_time_sec, 123456000))
-            ret = 0
-        elif nr == 278:  # getrandom
-            if x0 and x1:
-                uc.mem_write(x0, bytes((i * 37 + 11) & 0xFF for i in range(min(x1, 4096))))
-                ret = min(x1, 4096)
-            else:
-                ret = 0
-
-        detail["ret"] = ret
-        self.syscalls.append(detail)
-        uc.reg_write(A.UC_ARM64_REG_X0, ret & 0xFFFFFFFFFFFFFFFF)
-
-    # ------------------------------------------------------------------
-    # High-Level Execution & VMP Primitives
-    # ------------------------------------------------------------------
     def run_call(
         self,
         target: str | int,
@@ -1112,11 +437,27 @@ class Arm64EmuWorkbench:
         max_insns: int = 25_000_000,
         record_trace: bool = False,
         record_mem: bool = False,
+        trace_mode: str = "full",
+        dispatcher_pcs: list[int | str] | None = None,
+        vpc_reg: str | None = None,
+        vpc_bytes_len: int = 32,
+        record_boundaries: bool = False,
+        replay_boundaries: list[dict[str, Any]] | None = None,
+        capture_ephemeral_buffers: bool | None = None,
+        scan_aes_schedules: bool = True,
         max_trace_rows: int = 262144,
         skip_insns: int = 0,
         count_insns: bool = False,
         hook_pcs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        mode = (trace_mode or "full").strip().lower()
+        if mode not in {"full", "edge", "dispatcher"}:
+            raise ValueError(f"trace_mode must be 'full', 'edge', or 'dispatcher' (got {trace_mode!r})")
+        if mode in {"edge", "dispatcher"}:
+            record_trace = True
+        max_trace_rows = max(1, min(int(max_trace_rows), 2_000_000))
+        want_ephemeral = (mode == "dispatcher") if capture_ephemeral_buffers is None else bool(capture_ephemeral_buffers)
+
         addr = self.resolve_symbol(target)
         sp = _STACK_BASE + _STACK_SIZE - 0x4000
         self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
@@ -1131,6 +472,25 @@ class Arm64EmuWorkbench:
         hook_hits: list[dict[str, Any]] = []
         hooks: list[int] = []
         insn_count = [0]
+
+        prev_rec_boundaries = self._record_boundaries
+        prev_replay = self._replay_boundaries
+        prev_replay_cur = self._replay_cursor
+        prev_replay_stats = self._replay_stats
+        prev_seq_ref = self._active_seq_ref
+        prev_cap_eph = self._capture_ephemeral
+        self._boundary_events = []
+        self._record_boundaries = bool(record_boundaries)
+        self._replay_boundaries = (
+            [ev for ev in replay_boundaries if self._is_replayable_boundary_event(ev)]
+            if replay_boundaries is not None
+            else None
+        )
+        self._replay_cursor = 0
+        self._replay_stats = {"matched": 0, "missed": 0, "skipped": 0}
+        self._active_seq_ref = insn_count
+        self._capture_ephemeral = want_ephemeral
+        self.ephemeral_buffers = []
 
         def _reg_id(rname: str) -> int | None:
             rn = rname.strip().lower()
@@ -1219,7 +579,119 @@ class Arm64EmuWorkbench:
 
                 hooks.append(self.uc.hook_add(UC_HOOK_CODE, _make_bp(), begin=hpc, end=hpc))
 
-        if record_trace:
+        if record_trace and mode == "edge":
+            prev_block_end: list[int | None] = [None]
+            edge_idx = [0]
+
+            def _on_edge_block(_uc: Uc, pc: int, size: int, _u: Any) -> None:
+                if _STUB_BASE <= pc < _STUB_BASE + _STUB_SIZE:
+                    return
+                block_insns = max(1, size // 4)
+                seq = insn_count[0]
+                insn_count[0] = seq + block_insns
+                prev_end = prev_block_end[0]
+                prev_block_end[0] = pc + size
+                if prev_end is not None and prev_end != pc and seq >= skip_insns and len(trace_rows) < max_trace_rows:
+                    from_pc = prev_end - 4
+                    e_i = edge_idx[0]
+                    edge_idx[0] = e_i + 1
+                    trace_rows.append({
+                        "seq": seq,
+                        "edgeIndex": e_i,
+                        "from": hex(from_pc),
+                        "to": hex(pc),
+                        "addr": hex(pc),
+                        "blockSize": int(size),
+                        "blockInsns": block_insns,
+                        "text": "",
+                    })
+
+            hooks.append(self.uc.hook_add(UC_HOOK_BLOCK, _on_edge_block))
+        elif record_trace and mode == "dispatcher":
+            resolved_dpcs: list[int] = []
+            for raw_dpc in (dispatcher_pcs or [])[:16]:
+                if isinstance(raw_dpc, str) and not raw_dpc.startswith(("0x", "0X")) and not raw_dpc.isdigit():
+                    dva = self.resolve_symbol(raw_dpc)
+                else:
+                    dva = int(raw_dpc, 0) if isinstance(raw_dpc, str) else int(raw_dpc)
+                    if dva < _IMG_BASE and self.image_slide:
+                        dva += self.image_slide
+                if dva not in resolved_dpcs:
+                    resolved_dpcs.append(dva)
+            if not resolved_dpcs:
+                resolved_dpcs = self._auto_discover_dispatcher_pcs()
+            if not resolved_dpcs:
+                raise ValueError("trace_mode='dispatcher' could not auto-discover any dispatcher; pass dispatcher_pcs explicitly")
+
+            explicit_vpc_idx: int | None = None
+            if vpc_reg:
+                rn = vpc_reg.strip().lower()
+                if rn.startswith(("x", "w")) and rn[1:].isdigit():
+                    idx_v = int(rn[1:])
+                    if 0 <= idx_v <= 28:
+                        explicit_vpc_idx = idx_v
+            v_bytes_len = max(8, min(int(vpc_bytes_len), 64))
+
+            # Block counter keeps accurate instruction seq with minimal overhead.
+            def _on_disp_block(_uc: Uc, pc: int, size: int, _u: Any) -> None:
+                if _STUB_BASE <= pc < _STUB_BASE + _STUB_SIZE:
+                    return
+                insn_count[0] += max(1, size // 4)
+
+            hooks.append(self.uc.hook_add(UC_HOOK_BLOCK, _on_disp_block))
+
+            for dpc in resolved_dpcs:
+                tgt_reg = self._decode_branch_target_reg(dpc)
+                hint_idx, hint_pre_delta = self._infer_pre_dispatch_vpc_hint(dpc)
+                use_vpc_idx = explicit_vpc_idx if explicit_vpc_idx is not None else hint_idx
+                use_pre_delta = 0 if (explicit_vpc_idx is not None and explicit_vpc_idx != hint_idx) else hint_pre_delta
+
+                def _make_disp_hook(
+                    _dpc: int = dpc,
+                    _tgt_reg: int | None = tgt_reg,
+                    _vpc_idx: int | None = use_vpc_idx,
+                    _pre_delta: int = use_pre_delta,
+                ) -> Callable[..., None]:
+                    dpc_hex = hex(_dpc)
+
+                    def _on_disp(uc_d: Uc, _pc: int, _sz: int, _u: Any) -> None:
+                        seq = insn_count[0]
+                        if seq < skip_insns or len(trace_rows) >= max_trace_rows:
+                            return
+                        raw_regs = [int(uc_d.reg_read(rc)) for rc in _XREGS]
+                        regs_list = [hex(v) for v in raw_regs]
+                        sp_val = hex(int(uc_d.reg_read(A.UC_ARM64_REG_SP)))
+                        h_pc = int(uc_d.reg_read(_tgt_reg)) if _tgt_reg is not None else _dpc
+                        h_hex = hex(h_pc)
+                        row_d: dict[str, Any] = {
+                            "seq": seq,
+                            "dispatchIndex": len(trace_rows),
+                            "dispatchPc": dpc_hex,
+                            "from": dpc_hex,
+                            "to": h_hex,
+                            "handlerPc": h_hex,
+                            "addr": h_hex,
+                            "text": "",
+                            "sp": sp_val,
+                            "regs": regs_list,
+                        }
+                        if _vpc_idx is not None:
+                            v_ptr = raw_regs[_vpc_idx]
+                            word_va = v_ptr - _pre_delta if (v_ptr >= _pre_delta + 0x10000) else v_ptr
+                            if word_va >= 0x10000:
+                                try:
+                                    v_raw = bytes(uc_d.mem_read(word_va, v_bytes_len))
+                                    row_d["vpcReg"] = f"x{_vpc_idx}"
+                                    row_d["vpcAddr"] = hex(word_va)
+                                    row_d["vpcPreDelta"] = _pre_delta
+                                    row_d["vpcBytesHex"] = v_raw.hex()
+                                except Exception:
+                                    pass
+                        trace_rows.append(row_d)
+                    return _on_disp
+
+                hooks.append(self.uc.hook_add(UC_HOOK_CODE, _make_disp_hook(), begin=dpc, end=dpc))
+        elif record_trace:
             def _on_insn(uc: Uc, pc: int, size: int, _u: Any) -> None:
                 if _STUB_BASE <= pc < _STUB_BASE + _STUB_SIZE:
                     return
@@ -1247,7 +719,7 @@ class Arm64EmuWorkbench:
                     mem_list = row.setdefault("mem", [])
                     if len(mem_list) >= 2:
                         return
-                    is_write = access == UC_HOOK_MEM_WRITE
+                    is_write = access == UC_MEM_WRITE
                     if not is_write:
                         try:
                             raw_v = bytes(uc.mem_read(maddr, min(msize, 8)))
@@ -1277,18 +749,33 @@ class Arm64EmuWorkbench:
         finally:
             for h in hooks:
                 self.uc.hook_del(h)
+            replay_summary = dict(self._replay_stats) if self._replay_boundaries is not None else None
+            self._record_boundaries = prev_rec_boundaries
+            self._replay_boundaries = prev_replay
+            self._replay_cursor = prev_replay_cur
+            self._replay_stats = prev_replay_stats
+            self._active_seq_ref = prev_seq_ref
+            self._capture_ephemeral = prev_cap_eph
 
         # Scan active heap & stack for live AES-128 and AES-256 schedules
         end_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
         completed = (end_pc == _SENTINEL)
-        live_scheds = self.scan_live_aes_schedules()
+        live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
         out: dict[str, Any] = {
             "target": hex(addr),
             "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
             "completed": completed,
             "endPc": hex(end_pc),
             "stopReason": "returned" if completed else "max_insns_reached",
+            "traceMode": mode if record_trace else "none",
             "executedInsns": insn_count[0] if (record_trace or count_insns) else None,
+            **(
+                {
+                    "executedInsnsAccuracy": "block-hook-lower-bound (QEMU TCG chains tight direct loops; all indirect/VMP branches are captured)"
+                }
+                if (record_trace and mode in {"edge", "dispatcher"}) or (not record_trace and count_insns)
+                else {}
+            ),
             "memoryMap": self.memory_map_summary(),
             "syscalls": list(self.syscalls),
             "jniCalls": list(self._jni_calls),
@@ -1296,6 +783,15 @@ class Arm64EmuWorkbench:
             "aesSchedules": live_scheds,
             "traceRows": trace_rows,
         }
+        if record_boundaries:
+            out["boundaries"] = list(self._boundary_events)
+        if replay_summary is not None:
+            out["boundaryReplay"] = replay_summary
+        if self.ephemeral_buffers:
+            out["ephemeralBuffers"] = [
+                {k: v for k, v in b.items() if k != "_raw"}
+                for b in self.ephemeral_buffers
+            ]
         if hook_pcs:
             out["hookHits"] = hook_hits
         return out

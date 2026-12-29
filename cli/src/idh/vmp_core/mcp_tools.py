@@ -1,13 +1,11 @@
-"""Unified MCP Tool Definitions & Dispatcher for the shared PC-side VMP Workbench (`vmp_*`).
+"""MCP Tool Definitions & Dispatcher for the IDH PC-side VMP Workbench (`vmp_*`).
 
-Exposed identically through BOTH:
-  - ADH `adh mcp` (`TransparentProxy` in `adh/stdio.py`)
-  - IDH `idh mcp` (`DeviceMCPServer` in `idh/device_mcp.py`)
+Exposed through IDH `idh mcp` (`DeviceMCPServer` in `idh/device_mcp.py`) and `idh.vmp_core.stdio_server`.
 
-All 8 tools work cleanly offline on local ELF/Mach-O binaries, traces, and `emu_bundle/`
+All 9 tools work cleanly offline on local ARM64/ARM64e Mach-O (and ELF) binaries, traces, and `emu_bundle/`
 snapshots, and seamlessly upgrade to live-assisted mode (`vmp_snapshot_for_emu`,
 Lazy Live-Fetch during `vmp_emu_run`, and live secondary Oracle in `vmp_verify_oracle`)
-when a `LiveBridge` is provided.
+when an IDH `LiveBridge` is provided.
 """
 from __future__ import annotations
 
@@ -24,13 +22,22 @@ from .oracle_verifier import (
     load_python_candidate,
     verify_oracle_parity,
 )
-from .trace_analysis import analyze_vmp_rows, diff_trace_rows, load_trace_file, slice_trace_rows
+from .trace_analysis import (
+    analyze_vmp_rows,
+    diff_trace_rows,
+    export_tracedb,
+    lift_trace_slice,
+    load_trace_file,
+    merge_tracedbs,
+    profile_vm_architecture,
+    slice_trace_rows,
+)
 
 
 @dataclass
 class LiveBridge:
-    """Platform-agnostic live-device callbacks injected by ADH or IDH MCP host."""
-    platform: str  # "android" | "ios"
+    """Live iOS device callbacks injected by IDH MCP host."""
+    platform: str = "ios"
     read_mem: Callable[[int, int], bytes | None] | None = None
     live_oracle: Callable[[bytes, int, int, str], bytes] | None = None
 
@@ -129,7 +136,6 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                         },
                         "description": "Extra memory ranges to include (e.g., anonymous mmap VM bytecode or white-box table)",
                     },
-                    "session": {"type": "string", "description": "Optional ADH session ID (when multiple Android sessions are active)"},
                     "bundleId": {"type": "string", "description": "Optional IDH bundleId"},
                     "processGeneration": {"type": "string", "description": "Optional IDH processGeneration"},
                 },
@@ -162,14 +168,44 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
                     "fixed_time_sec": {"type": "integer", "description": "Deterministic unix timestamp for gettimeofday/clock_gettime"},
-                    "max_insns": {"type": "integer", "minimum": 1, "maximum": 50000000, "description": "Instruction budget (default 5000000)"},
-                    "record_trace": {"type": "boolean", "description": "Record ARM64 instruction trace (default false)"},
-                    "record_mem": {"type": "boolean", "description": "Include per-instruction memory reads/writes when record_trace=true"},
-                    "max_trace_rows": {"type": "integer", "minimum": 1, "maximum": 1000000, "description": "Max recorded trace rows (default 262144)"},
+                    "max_insns": {"type": "integer", "minimum": 1, "maximum": 100000000, "description": "Instruction budget (default 25000000, max 100000000)"},
+                    "record_trace": {"type": "boolean", "description": "Record ARM64 trace (default false; auto-enabled when trace_mode is 'edge' or 'dispatcher')"},
+                    "trace_mode": {
+                        "type": "string",
+                        "enum": ["full", "edge", "dispatcher"],
+                        "description": (
+                            "Tracing strategy: 'full' (per-insn disasm + optional record_mem), "
+                            "'edge' (10x-30x faster UC_HOOK_BLOCK non-sequential edges covering millions of ARM64 insns), "
+                            "or 'dispatcher' (targeted zero-overhead hooks at dispatcher_pcs capturing full x0..x30+sp+handlerPc per VM cycle)."
+                        ),
+                    },
+                    "dispatcher_pcs": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {"type": ["string", "integer"]},
+                        "description": "Optional dispatcher VA(s) for trace_mode='dispatcher' (auto-discovered from indirect `br` / `x30`-ret dispatchers when omitted!)",
+                    },
+                    "vpc_reg": {"type": "string", "description": "Optional explicit VPC register (e.g. 'x23') to capture live bytecode bytes on dispatch (auto-inferred when omitted)"},
+                    "record_mem": {"type": "boolean", "description": "Include per-instruction memory reads/writes when trace_mode='full' and record_trace=true"},
+                    "record_boundaries": {"type": "boolean", "description": "Record external libc/JNI/syscall boundaries (`xdec`-style ExternalBoundary log with outMemWrites)"},
+                    "replay_boundaries": {
+                        "type": ["boolean", "string"],
+                        "description": "Deterministically replay recorded external boundaries (true -> load from bundle/boundaries.json, or pass explicit path to a boundaries JSON file)",
+                    },
+                    "scan_aes_schedules": {"type": "boolean", "description": "Scan live heap/stack for FIPS-197 AES-128/256 key schedules after run (default true)"},
+                    "max_trace_rows": {"type": "integer", "minimum": 1, "maximum": 2000000, "description": "Max recorded trace rows (default 262144, max 2000000)"},
                     "skip_insns": {"type": "integer", "minimum": 0, "description": "Skip initial N instructions before recording trace rows (default 0)"},
                     "trace_out": {"type": "string", "description": "Optional local JSONL path to write recorded trace"},
+                    "export_tracedb_dir": {"type": "string", "description": "Optional directory to directly export an xdec-compatible TraceDB (trace.row, flow.row, callgraph.row, manifest.json)"},
                     "lazy_live_fetch": {"type": "boolean", "description": "Fetch unmapped 4KB pages from connected live device on demand (default false)"},
-                    "jni_callbacks": {"type": "object", "description": "Optional map of 'Class.method' or 'method' -> constant string/int return values for JNIEnv stub"},
+                    "jni_callbacks": {"type": "object", "description": "Optional map of 'Class.method' / 'Class.field' / 'method' -> constant string/int/bytes return values for JNIEnv stub"},
+                    "external_stubs": {
+                        "type": "object",
+                        "description": (
+                            "Optional map of external `.so` symbol name -> stub spec (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`), "
+                            "patching GOT targets in-place and participating in `record_boundaries` / `replay_boundaries`."
+                        ),
+                    },
                     "patch_hex": {
                         "type": "object",
                         "properties": {
@@ -264,10 +300,15 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "vmp_analyze_trace",
             "description": (
-                "Pure PC-side VMP trace analyzer over JSONL/JSON instruction traces. Supports mode='vmp' "
-                "(x30-ret-table & br dispatchers, handler folding + compact logical vmStream, 512KB white-box LUT "
-                "detection, 1024-offset VM state regions, crypto hotspots), mode='slice' (memory+SIMD+flag backward "
-                "taint slicing), and mode='diff' (dual-trace PC/data divergence)."
+                "Pure PC-side million-scale VMP trace analyzer over full/compact/edge/dispatcher JSONL traces. Supports "
+                "mode='vmp' (x30-ret-table/br/edge/dispatcher folding + compact logical vmStream, 512KB white-box LUT "
+                "detection, VM state regions, crypto hotspots), mode='profile' (xdec-inspired automated VMP skeleton profiler: "
+                "VPC & VM-context register candidates, per-handler dynamic register deltas, Virtual Basic-Block CFG, "
+                "automatic opcode-field correlation, Virtual Program Disassembly, and semantic ISA table with static binary disasm), "
+                "mode='lift' (trace-to-SSA expression lifter with constant folding and linear-MBA algebraic simplification), "
+                "mode='export_tracedb' (export xdec-compatible trace.row/flow.row/callgraph.row/manifest.json + IDA/Ghidra XREF scripts), "
+                "mode='merge_tracedb' (merge multiple TraceDB directories for multi-run coverage union + differentialEdges + IDA/Ghidra scripts), "
+                "mode='slice' (memory+SIMD+flag backward taint slicing), and mode='diff' (dual-trace PC/data divergence)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -275,13 +316,20 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                 "required": ["path"],
                 "properties": {
                     "path": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["vmp", "slice", "diff"]},
+                    "mode": {"type": "string", "enum": ["vmp", "profile", "lift", "export_tracedb", "merge_tracedb", "slice", "diff"]},
                     "other_path": {"type": "string"},
+                    "other_paths": {"type": "array", "items": {"type": "string"}, "description": "Additional TraceDB directories to merge with `path` when mode='merge_tracedb'"},
+                    "binary": {"type": "string", "description": "Optional local ELF/Mach-O binary for handler disassembly in mode='profile'"},
+                    "image_base": {"type": ["string", "integer"], "description": "Optional runtime image base slide for mode='profile'"},
+                    "max_handlers": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Max handlers in mode='profile' ISA table (default 64)"},
+                    "out_dir": {"type": "string", "description": "Output directory for mode='export_tracedb'"},
+                    "module_base": {"type": ["string", "integer"], "description": "Optional module base for TraceDB address rebasing"},
+                    "module_end": {"type": ["string", "integer"], "description": "Optional module end for TraceDB external-call classification"},
                     "register": {"type": "string"},
                     "mem_addr": {"type": "string"},
                     "mem_size": {"type": "integer", "minimum": 1, "maximum": 64},
                     "before_seq": {"type": "integer", "minimum": 0},
-                    "max_scan": {"type": "integer", "minimum": 1, "maximum": 131072},
+                    "max_scan": {"type": "integer", "minimum": 1, "maximum": 2000000},
                     "max_preview": {"type": "integer", "minimum": 8, "maximum": 256, "description": "Max entries in vmStream (default 64; sequencePreview capped at 32)"},
                     "include_address_deps": {"type": "boolean"},
                     "track_simd": {"type": "boolean", "description": "Track ARMv8 crypto/NEON v0..v31/q0..q31 taint (default false)"},
@@ -367,6 +415,15 @@ def _materialize_args(
                 outbufs.append((idx, ptr, sz))
             elif kind == "jni_env":
                 vals.append(wb.setup_jni_env())
+            elif kind == "jstring":
+                wb.setup_jni_env()
+                vals.append(wb.jni_register_object(str(item.get("value") or "")))
+            elif kind == "jbytearray":
+                wb.setup_jni_env()
+                vals.append(wb.jni_register_object(bytearray(bytes.fromhex(str(item.get("hex") or "")))))
+            elif kind == "jobject":
+                wb.setup_jni_env()
+                vals.append(wb.jni_register_object(dict(item.get("fields") or {})))
             elif kind == "int":
                 v = item.get("value", 0)
                 vals.append(int(v, 0) if isinstance(v, str) else int(v))
@@ -426,7 +483,7 @@ def dispatch_vmp_tool(
 
     if name == "vmp_snapshot_for_emu":
         if bridge is None or bridge.read_mem is None:
-            raise RuntimeError("vmp_snapshot_for_emu requires an online ADH or IDH live device bridge")
+            raise RuntimeError("vmp_snapshot_for_emu requires an online IDH live device bridge")
         raw_regs = args.get("regs") or {}
         norm_regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in raw_regs.items()}
         img_base_raw = args.get("image_base", 0x1_0000_0000)
@@ -466,22 +523,46 @@ def dispatch_vmp_tool(
             wb.load_snapshot_bundle(bundle)
         if args.get("jni_callbacks"):
             wb.setup_jni_env(args["jni_callbacks"])
+        if isinstance(args.get("external_stubs"), dict):
+            for sname, sspec in args["external_stubs"].items():
+                if isinstance(sspec, dict):
+                    wb.register_external_stub(str(sname), sspec)
         patch = args.get("patch_hex")
         if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
             wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
         call_vals, outbufs = _materialize_args(wb, args.get("args"))
+        replay_spec = args.get("replay_boundaries")
+        replay_list: list[dict[str, Any]] | None = None
+        if replay_spec is True:
+            if wb.bundle is None:
+                raise ValueError("replay_boundaries=true requires `bundle` with saved boundaries.json")
+            replay_list = wb.bundle.load_boundaries()
+        elif isinstance(replay_spec, str) and replay_spec.strip():
+            raw_b = json.loads(Path(replay_spec).expanduser().read_text(encoding="utf-8"))
+            replay_list = raw_b.get("boundaries", []) if isinstance(raw_b, dict) else list(raw_b)
+
+        trace_mode = str(args.get("trace_mode") or "full")
+        want_trace = bool(args.get("record_trace", False)) or trace_mode in {"edge", "dispatcher"} or bool(args.get("export_tracedb_dir"))
         res = wb.run_call(
             args["symbol"],
             call_vals,
             max_insns=int(args.get("max_insns", 25_000_000)),
-            record_trace=bool(args.get("record_trace", False)),
+            record_trace=want_trace,
             record_mem=bool(args.get("record_mem", False)),
+            trace_mode=trace_mode,
+            dispatcher_pcs=args.get("dispatcher_pcs"),
+            vpc_reg=args.get("vpc_reg"),
+            record_boundaries=bool(args.get("record_boundaries", False)),
+            replay_boundaries=replay_list,
+            scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
             max_trace_rows=int(args.get("max_trace_rows", 262144)),
             skip_insns=int(args.get("skip_insns", 0)),
             count_insns=True,
             hook_pcs=args.get("hook_pcs"),
         )
         trace_rows = res.pop("traceRows", [])
+        if args.get("record_boundaries") and wb.bundle is not None and res.get("boundaries"):
+            wb.bundle.save_boundaries(res["boundaries"])
         if args.get("trace_out") and trace_rows:
             out_p = Path(args["trace_out"]).resolve()
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -494,6 +575,19 @@ def dispatch_vmp_tool(
             res["traceRowCount"] = len(trace_rows)
             res["tracePreview"] = trace_rows[:24]
             res["traceHint"] = "Pass trace_out='/path/to/trace.jsonl' to persist all rows for vmp_analyze_trace."
+        if args.get("export_tracedb_dir") and trace_rows:
+            mod_lo = wb.image_base if wb.img is not None else 0
+            mod_hi = (
+                max((s.vaddr + s.memsz + wb.image_slide for s in wb.img.segments), default=0)
+                if wb.img is not None
+                else 0
+            )
+            res["traceDb"] = export_tracedb(
+                trace_rows,
+                args["export_tracedb_dir"],
+                module_base=mod_lo,
+                module_end=mod_hi,
+            )
         if outbufs:
             res["outbufs"] = [
                 {"argIndex": idx, "size": sz, "hex": bytes(wb.uc.mem_read(ptr, sz)).hex()}
@@ -546,9 +640,48 @@ def dispatch_vmp_tool(
 
     if name == "vmp_analyze_trace":
         mode = str(args.get("mode") or "vmp")
-        rows = load_trace_file(args["path"])
+        max_scan = int(args.get("max_scan", 2_000_000 if mode in {"vmp", "profile", "export_tracedb"} else 16384))
+        if mode == "profile":
+            out = profile_vm_architecture(
+                args["path"],
+                binary_path=args.get("binary"),
+                image_base=args.get("image_base", 0),
+                max_handlers=int(args.get("max_handlers", 64)),
+                max_rows=max_scan,
+            )
+            return {"ok": True, "mode": mode, **out}
+        if mode == "export_tracedb":
+            if not args.get("out_dir"):
+                raise ValueError("mode='export_tracedb' requires out_dir")
+            out = export_tracedb(
+                args["path"],
+                args["out_dir"],
+                module_base=args.get("module_base", 0),
+                module_end=args.get("module_end", 0),
+                max_rows=max_scan,
+            )
+            return {"ok": True, "mode": mode, **out}
+        if mode == "merge_tracedb":
+            if not args.get("out_dir"):
+                raise ValueError("mode='merge_tracedb' requires out_dir")
+            extra_dirs = list(args.get("other_paths") or [])
+            if args.get("other_path"):
+                extra_dirs.append(args["other_path"])
+            out = merge_tracedbs([args["path"], *extra_dirs], args["out_dir"])
+            return {"ok": True, "mode": mode, **out}
+        rows = load_trace_file(args["path"], max_rows=max_scan)
         if mode == "vmp":
             out = analyze_vmp_rows(rows, max_preview=int(args.get("max_preview", 64)))
+        elif mode == "lift":
+            out = lift_trace_slice(
+                rows,
+                register=args.get("register"),
+                mem_addr=args.get("mem_addr"),
+                mem_size=int(args.get("mem_size", 8)),
+                before_seq=args.get("before_seq"),
+                max_scan=max_scan,
+                include_address_deps=bool(args.get("include_address_deps", False)),
+            )
         elif mode == "slice":
             out = slice_trace_rows(
                 rows,
@@ -556,14 +689,14 @@ def dispatch_vmp_tool(
                 mem_addr=args.get("mem_addr"),
                 mem_size=int(args.get("mem_size", 8)),
                 before_seq=args.get("before_seq"),
-                max_scan=int(args.get("max_scan", 16384)),
+                max_scan=max_scan,
                 include_address_deps=bool(args.get("include_address_deps", False)),
                 track_simd=bool(args.get("track_simd", False)),
             )
         elif mode == "diff":
             if not args.get("other_path"):
                 raise ValueError("mode='diff' requires other_path")
-            other_rows = load_trace_file(args["other_path"])
+            other_rows = load_trace_file(args["other_path"], max_rows=max_scan)
             out = diff_trace_rows(rows, other_rows)
         else:
             raise ValueError(f"unknown trace analysis mode: {mode!r}")

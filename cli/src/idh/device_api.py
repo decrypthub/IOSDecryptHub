@@ -392,6 +392,27 @@ class IDHSession:
     def health(self) -> dict[str, Any]:
         return self.client.health()
 
+    def list_processes(self) -> list[dict[str, Any]]:
+        """Return currently registered online App processes from idhjd /health."""
+        health = self.client.health()
+        apps = health.get("apps") if isinstance(health, dict) else []
+        if not isinstance(apps, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for item in apps:
+            if not isinstance(item, dict):
+                continue
+            bundle_id = item.get("bundleId")
+            gen = item.get("processGeneration")
+            pid = item.get("pid")
+            if isinstance(bundle_id, str) and isinstance(gen, str) and type(pid) is int and pid > 0:
+                result.append({
+                    "bundleId": bundle_id,
+                    "pid": pid,
+                    "processGeneration": gen,
+                })
+        return result
+
     def call(self, operation: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.client.call(operation, arguments)
 
