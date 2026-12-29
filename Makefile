@@ -537,6 +537,10 @@ test-device-test-client:
 test-mach-transport:
 	@python3 -B tests/mach_transport_contract_test.py
 
+.PHONY: test-palera1n-ipc-fallback
+test-palera1n-ipc-fallback:
+	@python3 -B tests/palera1n_ipc_fallback_test.py
+
 .PHONY: test-pathless-host
 test-pathless-host:
 	@python3 -B tests/run_pathless_host_tests.py

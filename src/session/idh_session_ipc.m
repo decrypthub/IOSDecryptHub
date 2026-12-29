@@ -22,12 +22,15 @@ NSString *const IDHSessionStateDirectory = @"/private/var/db/idhjd-v1";
 NSString *const IDHSessionModeDisabledPath = @"/private/var/db/idhjd-v1/disabled";
 NSString *const IDHSessionRemotePath = @"/private/var/db/idhjd-v1/listen-remote";
 
-typedef struct { const char *selection; int error; } LoaderSelectionDiagnostic;
+typedef struct { int active; char selection[32]; int error; } LoaderSelectionDiagnostic;
 static _Thread_local LoaderSelectionDiagnostic loaderSelectionDiagnostic;
 static void noteLoaderSelection(const char *selection,int error) {
     int savedError=errno;
-    if(loaderSelectionDiagnostic.selection)
-        loaderSelectionDiagnostic=(LoaderSelectionDiagnostic){selection,error};
+    if(loaderSelectionDiagnostic.active) {
+        if(selection)strlcpy(loaderSelectionDiagnostic.selection,selection,sizeof(loaderSelectionDiagnostic.selection));
+        else loaderSelectionDiagnostic.selection[0]='\0';
+        loaderSelectionDiagnostic.error=error;
+    }
     errno=savedError;
 }
 
@@ -151,10 +154,13 @@ static void logLoaderBootstrap(unsigned attempt,NSString *endpoint,const char *s
     if(!attempt)return;
     int savedError=errno;
     const char *endpointName=!endpoint?"unselected":
-        ([endpoint hasPrefix:@"mach:"]?"mach":([endpoint isEqualToString:IDHSessionSocketPath]?"global":"container"));
+        ([endpoint hasPrefix:@"mach:"]?"mach":
+        ([endpoint hasPrefix:@"mach_ext:"]?"mach_ext":
+        ([endpoint hasPrefix:@"loopback:"]?"loopback":
+        ([endpoint isEqualToString:IDHSessionSocketPath]?"global":"container"))));
     const char *stageName=stage?:"reply";
     if(stage && !strcmp(stage,"read") && error==EPROTO)stageName="parse";
-    const char *selection=loaderSelectionDiagnostic.selection?:"not_checked";
+    NSString *selectionCopy=@(loaderSelectionDiagnostic.selection[0]?loaderSelectionDiagnostic.selection:"not_checked");
     int selectionError=loaderSelectionDiagnostic.error;
     // Copy only typed root policy booleans; malformed/absent fields are unknown.
     id ok=reply[@"ok"],scope=reply[@"scopeEnabled"];
@@ -164,7 +170,7 @@ static void logLoaderBootstrap(unsigned attempt,NSString *endpoint,const char *s
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
         os_log_with_type(OS_LOG_DEFAULT,OS_LOG_TYPE_DEFAULT,
             "[IOSDecryptHub] loader_bootstrap pid=%d attempt=%u endpoint=%{public}s container=%{public}s container_errno=%d stage=%{public}s errno=%d timeout=%d reply_ok=%d scopeEnabled=%d",
-            pid,attempt,endpointName,selection,selectionError,stageName,error,(int)timedOut,replyOK,scopeEnabled);
+            pid,attempt,endpointName,selectionCopy.UTF8String,selectionError,stageName,error,(int)timedOut,replyOK,scopeEnabled);
     });
     errno=savedError;
 }
@@ -181,7 +187,8 @@ NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeo
     if (![request isKindOfClass:NSDictionary.class]) return nil;
     unsigned diagnosticAttempt=loaderDiagnosticAttempt(request);
     LoaderSelectionDiagnostic savedSelection=loaderSelectionDiagnostic;
-    loaderSelectionDiagnostic=(LoaderSelectionDiagnostic){diagnosticAttempt?"not_checked":NULL,0};
+    memset(&loaderSelectionDiagnostic,0,sizeof(loaderSelectionDiagnostic));
+    if(diagnosticAttempt){loaderSelectionDiagnostic.active=1;strlcpy(loaderSelectionDiagnostic.selection,"not_checked",sizeof(loaderSelectionDiagnostic.selection));}
     unsigned maximum=[request[@"action"] isEqual:@"device_request"]?IDH_SESSION_DEVICE_REQUEST_TIMEOUT_MS:2000U;
     if(!timeoutMs || timeoutMs>maximum){lastRequestStage="budget";
         logLoaderBootstrap(diagnosticAttempt,nil,lastRequestStage,lastRequestError,lastRequestTimeout,nil);
@@ -197,9 +204,22 @@ NSDictionary *IDHSessionRequestWithTimeout(NSDictionary *request, unsigned timeo
     NSString *selectedEndpoint=useMach?@"mach:cy:com.decrypthub.idhjd.ipc.v4":IDHSessionClientSocketPath();
     @try {
         if(useMach) {
+#if DH_DEVICE_SESSIONS
+            static dispatch_once_t markerOnce;
+            dispatch_once(&markerOnce, ^{ IDHTransportSetInternalFDMarker(dh_net_mark_internal_fd); });
+#endif
             IDHMachPeer daemon;
+            memset(&daemon,0,sizeof(daemon));
             fd=IDHMachClientOpen(IDH_MACH_SERVICE,MIN(timeoutMs,2000U),&daemon);
+            if(fd<0 && daemon.detail[0])noteLoaderSelection(daemon.detail,daemon.detail_errno);
             if(fd<0)return nil; // no path-based fallback or permission expansion
+            if(daemon.transport==IDH_TRANSPORT_MACH_EXT){
+                selectedEndpoint=@"mach_ext:cy:com.decrypthub.idhjd.ipc.v4";
+                noteLoaderSelection("mach_ext",0);
+            } else if(daemon.transport==IDH_TRANSPORT_LOOPBACK){
+                selectedEndpoint=@"loopback:127.0.0.1";
+                noteLoaderSelection("loopback",0);
+            }
         } else {
             fd=socket(AF_UNIX,SOCK_STREAM,0);
             if(fd<0)return nil;

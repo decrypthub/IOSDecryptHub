@@ -1,3 +1,16 @@
+# 2026-12-29 palera1n Rootless 两级沙箱兼容 IPC 修复（Issue #29：自签 Mach Sandbox Extension + 内核四元组认证回环兜底；待 macOS 编译/CI 与 palera1n 真机复测）
+
+- **问题根因（Issue #29）**：Dopamine / RootHide 通过 `launchdhook` 放行 `cy:`/`lh:` 前缀 `mach-lookup`，而 palera1n Rootless 未 hook `launchd` 放行 `cy:`，导致目标 App 连接 `cy:com.decrypthub.idhjd.ipc.v4` 被 Seatbelt 沙箱拦截（`stage=mach_open errno=5`），所有 App 均无法完成 `loader_bootstrap` 与登记引擎。
+- **两级渐进式传输实现（`src/session/idh_mach_transport.{h,c}`、`src/session/idh_session_ipc.m`、`src/loader.m`、`daemon/idhjd.m`、`build_deb.sh`）**：
+  - **第 0 级（零回归主路径）**：仍优先直连 `cy:com.decrypthub.idhjd.ipc.v4`，Dopamine / RootHide 零额外 IO 直接通过。
+  - **第 1 级（自签 per-boot Mach Sandbox Extension）**：`idhjd` 启动后通过 `sandbox_extension_issue_mach` 签发 `com.apple.app-sandbox.mach` 与 `com.apple.security.exception.mach-lookup.global-name` 两条扩展令牌，显式 `fchmod(0644)` 抵消 `umask(0077)` 原子写入 `${PREFIX}/usr/lib/IOSDecryptHub/ipc-bootstrap.conf`；客户端在 `bootstrap_look_up` 失败时按需校验 root 属主/非软链/不可写并 `sandbox_extension_consume` 后重试 `bootstrap_look_up`（`endpoint=mach_ext`）。
+  - **第 2 级（认证回环 TCP 兜底）**：若目标 App 定制 SBPL 仍拒 Mach（如部分 iOS 16 系统 App），按需回退至 `idhjd` 独立绑定的 `127.0.0.1` 特权端口（`900..1020`，内核阻止非 root 抢占，完全独立于 8088 HTTP 服务），使用内置纯 C11 RFC 6234/2104 HMAC-SHA256（免疫自身 `CCHmac`/`CC_SHA256` Hook 递归）完成 1-RTT 双向 nonce 认证；服务端在 worker 中通过 `sysctl(KERN_PROC_ALL)` + `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` 按精确回环四元组反查唯一 UID 501 客户端 PID 并沿用既有可执行路径/scope/mode/build/generation 围栏；客户端在 `connect()` 前标记 `dh_net_mark_internal_fd` 并按 `daemon_pid` 进程内缓存回环选择（daemon 重启自动失效自愈）。
+  - **Loader 预算与卸载清理**：`loader.m` 维持首轮 `attempt==0` 20ms 启动门禁，允许 `com.apple.*` 首轮传输失败后有界补试 1 次（150ms 后 100ms），第三方 App 后台重试放宽至 `<=200ms`；`build_deb.sh` 的 `prerm`/`postrm` 在移除时清理 `ipc-bootstrap.conf`。
+- **测试与验证边界**：
+  - 新增 `tests/palera1n_ipc_fallback_test.{c,py}`（含编译期 `_Static_assert` 对齐 XNU `struct socket_fdinfo` 布局、RFC 4231 HMAC-SHA256 向量、一级 Mach extension 消费/防写防软链守卫、二级 `fork()` 真实内核四元组 PID 反查与伪造握手拒绝），已接入 `verify_architecture.sh`、`run_pathless_host_tests.py`、`Makefile` 与 `.github/workflows/build.yml`。
+  - **已在本机验证**：Windows 静态架构门禁（`verify_architecture.sh`）、`loader_bootstrap_diagnostics_test.py --guards-only`、`palera1n_ipc_fallback_test.py --guards-only` 与纯 C11 SHA-256/HMAC-SHA256 向量校验全绿。
+  - **未在本机验证**：需 macOS Xcode/CI 完成原生编译与 `palera1n_ipc_fallback_test.c` 运行，并在 palera1n Rootless（iOS 16.7.16）及 Dopamine/RootHide 真机完成端到端实测。
+
 # 2026-12-29 IDH 架构去债与线程/GCD 队列池可观测性加固（零 unwind 前置线程池过滤 + 安全 UTF-8 线程/队列元数据 + 三端强类型参数 SSOT 契约测试；待 Mac 编译与真机复测）
 
 - **Native Agent 线程与 GCD 队列池可观测性及前置过滤（`src/core/dh_event.m`、`src/core/dh_thunk.{h,m}`、`src/core/capabilities/dh_capability_{hooks,events,catalog}.m`）**：

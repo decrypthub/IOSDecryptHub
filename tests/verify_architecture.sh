@@ -106,6 +106,7 @@ if ! "$IDH_PYTHON" -c 'import sys; assert sys.version_info >= (3, 8)' >/dev/null
 fi
 if "$IDH_PYTHON" -B tests/http_listener_boundary_test.py --self-test; then ok "Agent 回环与 daemon 显式 LAN 边界及隔离反例"; else ng "Agent 回环与 daemon 显式 LAN 边界及隔离反例"; fi
 if "$IDH_PYTHON" -B tests/capability_domains_test.py; then ok "独立领域边界门禁"; else ng "独立领域边界门禁"; fi
+if "$IDH_PYTHON" -B tests/palera1n_ipc_fallback_test.py --guards-only; then ok "palera1n 两级 IPC 降级与安全门禁"; else ng "palera1n 两级 IPC 降级与安全门禁"; fi
 
 echo "== 当前设备测试与 REST 边界 =="
 if "$IDH_PYTHON" -B tests/device_test_client_test.py; then ok "真实 HTTP 夹具客户端围栏"; else ng "真实 HTTP 夹具客户端围栏"; fi
