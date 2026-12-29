@@ -30,6 +30,12 @@ jobs:
           bash tests/verify_architecture.sh
       - name: Test daemon HTTP listener lifecycle
         run: make test-http-listener
+      - name: Test Mach transport and palera1n two-tier IPC fallback
+        run: |
+          make test-mach-transport
+          make test-palera1n-ipc-fallback
+          python3 -B tests/session_endpoint_selection_test.py
+          python3 -B tests/loader_bootstrap_diagnostics_test.py
       - name: Build iOS Inline and Trace dependencies
         run: |
           bash tools/build_dobby_ios.sh

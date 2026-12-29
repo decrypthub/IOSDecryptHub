@@ -39,11 +39,18 @@ static void dh_loader_attempt(unsigned attempt) {
         if (!dh_loader_process_allowed()) return;
         NSString *bundle=NSBundle.mainBundle.bundleIdentifier;
         if(!bundle.length || DHIsProtectedCoreBundle(bundle))return;
-        NSDictionary *reply=IDHSessionRequestWithTimeout(@{@"action":@"loader_bootstrap",@"loaderBuild":@DH_VERSION_STR},20);
+        unsigned timeout=attempt==0?20U:(unsigned)MIN(200U,60U+attempt*40U);
+        NSDictionary *reply=IDHSessionRequestWithTimeout(@{@"action":@"loader_bootstrap",@"loaderBuild":@DH_VERSION_STR},timeout);
         if(reply && (![reply[@"ok"] boolValue] || ![reply[@"scopeEnabled"] boolValue]))return;
         if(!reply){
-            // 系统进程启动时若 daemon 未就绪，不进行后台重试，避免影响开机/注销启动路径。
-            if([bundle hasPrefix:@"com.apple."])return;
+            // 系统进程首轮若因首次消费 Mach 扩展或回环探测略超 20ms，仅补试 1 次（100ms 有界预算），避免影响开机/注销。
+            if([bundle hasPrefix:@"com.apple."]){
+                if(attempt<1){
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.15*NSEC_PER_SEC)),
+                        dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{dh_loader_attempt(attempt+1);});
+                }
+                return;
+            }
             // Retry only transport unavailability, off the launch thread, bounded to this startup.
             // A root policy denial/version mismatch never becomes a retry-to-enable path.
             if(attempt<12){
