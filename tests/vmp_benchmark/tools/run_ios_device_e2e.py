@@ -24,7 +24,7 @@ sys.path.insert(0, str(IDH_ROOT / "cli" / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import vmp_cc
-from idh.vmp_core.mcp_tools import dispatch_vmp_tool
+from decrypthub_vmp_core.mcp_tools import dispatch_vmp_tool
 
 MAC_HOST = os.environ.get("IDH_MAC_HOST", "")
 MAC_KEY = os.environ.get("IDH_MAC_KEY", "")

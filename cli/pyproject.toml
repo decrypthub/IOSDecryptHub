@@ -20,6 +20,7 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
 ]
 dependencies = [
+    "decrypthub-vmp-core>=0.1.0",
     "capstone>=5.0",
     "unicorn>=2.0.1",
     "pyelftools>=0.31",

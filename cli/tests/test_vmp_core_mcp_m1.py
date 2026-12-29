@@ -1,4 +1,4 @@
-"""M1 End-to-End Tests for `idh.vmp_core` + all 9 native `vmp_*` MCP tools (IDH DeviceMCPServer)."""
+"""M1 End-to-End Tests for `decrypthub_vmp_core` + all 9 native `vmp_*` MCP tools (IDH DeviceMCPServer)."""
 from __future__ import annotations
 
 import base64

@@ -80,7 +80,7 @@ Always respond in Chinese-simplified.
 
 ## 独立 Agent 专职维护边界（2026-12-29 用户确立）
 
-- **单仓自治**：负责本仓的 Agent 仅在 `IDH/IOSDecryptHub`（及配套索引 `../docs/`）范围内开发与验证。`cli/src/idh/vmp_core/`（18 模块）与 `tests/vmp_benchmark/` 已完全内聚自包含，面向 iOS ARM64/ARM64e Mach-O / ObjC / dyld / PAC / Darwin 独立演进，**严禁**跨目录读写 `ADH/`。
+- **单仓自治**：负责本仓的 Agent 仅在 `IDH/IOSDecryptHub`（及配套索引 `../docs/`）范围内开发与验证。共享 18 模块 PC 侧 VMP 核心已拆为独立仓/包 `decrypthub-vmp-core`（`decrypthub_vmp_core`，本仓 `cli/pyproject.toml` 按依赖引入），`tests/vmp_benchmark/` 继续在本仓自包含，不得重新拷贝 `vmp_core/` 副本，且**严禁**跨目录读写 `ADH/`。
 - **同机 `8088` 端口与设备隔离（重要红线）**：同机宿主机 `127.0.0.1:8088` 固定归 Android `Host ADH Daemon`（`adhd`）使用——**严禁在宿主机执行 `iproxy 8088 8088` 抢占宿主机 8088，严禁杀宿主机 8088 进程！** iPhone 设备侧 `idhjd` 虽监听手机 `8088`，电脑端连接一律使用 `idh connect usb`（内置 usbmux 直通，不占宿主机 8088）或 `idh connect <iPhone局域网IP>:8088`（若确需手工转发须映射到 `18088:8088` 等非 8088 本机端口）；严禁运行 `adb` 触碰 Android 设备。
 - **记忆隔离**：仅读写 `memory/repos/ios/MEMORY.md`、`memory/module-memory/idh.md` 及 `memory/FACTS.md` 的 `IDH` 小节，不修改其他产品账本。
 

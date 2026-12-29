@@ -11,7 +11,7 @@ from .application import ApplicationService
 from .device_api import DeviceError
 from .mcp_protocol import protocol_version
 from .prompts import PromptStore
-from .vmp_core.mcp_tools import (
+from decrypthub_vmp_core.mcp_tools import (
     LiveBridge,
     VMP_TOOL_NAMES,
     dispatch_vmp_tool,
@@ -494,7 +494,7 @@ class DeviceMCPServer:
 
     @staticmethod
     def _vmp_tools() -> list[dict[str, Any]]:
-        return vmp_tool_definitions()
+        return vmp_tool_definitions(platform="ios")
 
     def _build_vmp_live_bridge(self, tool_args: dict[str, Any]) -> LiveBridge:
         bundle_id = tool_args.get("bundleId")

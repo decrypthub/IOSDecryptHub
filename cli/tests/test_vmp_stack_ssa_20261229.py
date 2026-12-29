@@ -4,13 +4,13 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from idh.vmp_core.mcp_tools import vmp_tool_definitions
-from idh.vmp_core.ssa_expr import _bin_e, _const_e, _sym_e, factor_complex_expr_temps
-from idh.vmp_core.trace_analysis import profile_vm_architecture
+from decrypthub_vmp_core.mcp_tools import vmp_tool_definitions
+from decrypthub_vmp_core.ssa_expr import _bin_e, _const_e, _sym_e, factor_complex_expr_temps
+from decrypthub_vmp_core.trace_analysis import profile_vm_architecture
 
 
 def test_idh_vmp_mcp_schema_has_no_android_session_leak() -> None:
-    defs = {t["name"]: t for t in vmp_tool_definitions()}
+    defs = {t["name"]: t for t in vmp_tool_definitions(platform="ios")}
     snap_props = defs["vmp_snapshot_for_emu"]["inputSchema"]["properties"]
     assert "bundleId" in snap_props
     assert "processGeneration" in snap_props
