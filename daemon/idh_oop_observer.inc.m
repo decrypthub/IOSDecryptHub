@@ -307,12 +307,14 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
     };
 
     const size_t kChunkCap = 65536;
+    const size_t kOverlap = 240; // AES-256 key schedule size (60 * 4B) to avoid missing schedules spanning 64KB chunk boundaries
     const uint64_t kMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
-    uint8_t *chunk = (uint8_t *)malloc(kChunkCap);
-    if (!chunk) {
+    uint8_t *buf = (uint8_t *)malloc(kOverlap + kChunkCap);
+    if (!buf) {
         mach_port_deallocate(mach_task_self(), task);
         return idh_oop_err(@"oom", @"failed to allocate scan buffer");
     }
+    uint8_t *chunk = buf + kOverlap;
 
     mach_vm_address_t cur = 0;
     mach_vm_size_t regSize = 0;
@@ -344,39 +346,45 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
             uint64_t highSpan = 0;
             double highEntSum = 0.0;
             uint64_t highBlocks = 0;
+            size_t tailLen = 0;
 
             for (mach_vm_size_t off = 0; off < regSize && bytesScanned < kMaxTotalBytes; off += kChunkCap) {
                 mach_vm_size_t toRead = regSize - off;
                 if (toRead > kChunkCap) toRead = kChunkCap;
                 mach_vm_size_t got = 0;
-                if (mach_vm_read_overwrite(task, cur + off, toRead, (mach_vm_address_t)(uintptr_t)chunk, &got) != KERN_SUCCESS || got < 16)
+                if (mach_vm_read_overwrite(task, cur + off, toRead, (mach_vm_address_t)(uintptr_t)chunk, &got) != KERN_SUCCESS || got < 16) {
+                    tailLen = 0;
                     break;
+                }
                 bytesScanned += got;
+                const uint8_t *scanBase = chunk - tailLen;
+                size_t scanLen = tailLen + (size_t)got;
+                mach_vm_address_t scanAddr = cur + off - tailLen;
 
-                // 1) Scan live AES-128 / AES-256 expanded key schedules on writable regions
-                if (writable && aesHits.count < maxHits && got >= 176) {
-                    for (size_t i = 0; i + 176 <= got && aesHits.count < maxHits; i += 4) {
+                // 1) Scan live AES-128 / AES-256 expanded key schedules on writable regions (with 240B cross-chunk overlap)
+                if (writable && aesHits.count < maxHits && scanLen >= 176) {
+                    for (size_t i = 0; i + 176 <= scanLen && aesHits.count < maxHits; i += 4) {
                         uint8_t k32[32];
-                        if (i + 240 <= got &&
-                            (idh_oop_check_aes256_at(chunk + i, YES, k32) || idh_oop_check_aes256_at(chunk + i, NO, k32))) {
+                        if (i + 240 <= scanLen &&
+                            (idh_oop_check_aes256_at(scanBase + i, YES, k32) || idh_oop_check_aes256_at(scanBase + i, NO, k32))) {
                             NSString *kh = idh_oop_hex(k32, 32);
                             if (![seenKeys containsObject:kh]) {
                                 [seenKeys addObject:kh];
                                 [aesHits addObject:@{
                                     @"bits": @256,
-                                    @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(cur + off + i)],
+                                    @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(scanAddr + i)],
                                     @"keyHex": kh,
                                 }];
                             }
                             continue;
                         }
-                        if (idh_oop_check_aes128_at(chunk + i, YES, k32) || idh_oop_check_aes128_at(chunk + i, NO, k32)) {
+                        if (idh_oop_check_aes128_at(scanBase + i, YES, k32) || idh_oop_check_aes128_at(scanBase + i, NO, k32)) {
                             NSString *kh = idh_oop_hex(k32, 16);
                             if (![seenKeys containsObject:kh]) {
                                 [seenKeys addObject:kh];
                                 [aesHits addObject:@{
                                     @"bits": @128,
-                                    @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(cur + off + i)],
+                                    @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(scanAddr + i)],
                                     @"keyHex": kh,
                                 }];
                             }
@@ -384,18 +392,19 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
                     }
                 }
 
-                // 2) Crypto constants (AES S-box / SHA-256 K)
-                if (constHits.count < maxHits) {
-                    for (size_t i = 0; i + 16 <= got && constHits.count < maxHits; i += 4) {
-                        if (memcmp(chunk + i, kAesSboxHead, 16) == 0) {
+                // 2) Crypto constants (AES S-box / SHA-256 K; only examine overlap region if it crosses boundary)
+                if (constHits.count < maxHits && scanLen >= 16) {
+                    size_t constStart = tailLen >= 16 ? (tailLen - 12) : 0;
+                    for (size_t i = constStart; i + 16 <= scanLen && constHits.count < maxHits; i += 4) {
+                        if (memcmp(scanBase + i, kAesSboxHead, 16) == 0) {
                             [constHits addObject:@{
                                 @"kind": @"AES_SBOX",
-                                @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(cur + off + i)],
+                                @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(scanAddr + i)],
                             }];
-                        } else if (memcmp(chunk + i, kSha256KLE, 16) == 0) {
+                        } else if (memcmp(scanBase + i, kSha256KLE, 16) == 0) {
                             [constHits addObject:@{
                                 @"kind": @"SHA256_K_LE",
-                                @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(cur + off + i)],
+                                @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(scanAddr + i)],
                             }];
                         }
                     }
@@ -421,6 +430,13 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
                         highSpan = 0; highEntSum = 0.0; highBlocks = 0;
                     }
                 }
+
+                if (got >= kOverlap) {
+                    memcpy(buf, chunk + got - kOverlap, kOverlap);
+                    tailLen = kOverlap;
+                } else {
+                    tailLen = 0;
+                }
             }
             if (highSpan >= 16384 && highSpan <= 524288 && wbHits.count < maxHits) {
                 [wbHits addObject:@{
@@ -434,7 +450,7 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
         cur = nextAddr;
     }
 
-    free(chunk);
+    free(buf);
     mach_port_deallocate(mach_task_self(), task);
     return @{
         @"ok": @YES,
@@ -722,11 +738,15 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         }
         vm_deallocate(mach_task_self(), (vm_address_t)endThreads, endCount * sizeof(thread_t));
     }
-    for (mach_msg_type_number_t i = 0; i < oldCount; i++) {
-        if (oldMasks[i] != 0) {
-            (void)task_set_exception_ports(task, oldMasks[i], oldPorts[i], oldBehaviors[i], oldFlavors[i]);
+    if (oldCount == 0) {
+        (void)task_set_exception_ports(task, EXC_MASK_BREAKPOINT, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+    } else {
+        for (mach_msg_type_number_t i = 0; i < oldCount; i++) {
+            if (oldMasks[i] != 0) {
+                (void)task_set_exception_ports(task, oldMasks[i], oldPorts[i], oldBehaviors[i], oldFlavors[i]);
+            }
+            if (oldPorts[i] != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), oldPorts[i]);
         }
-        if (oldPorts[i] != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), oldPorts[i]);
     }
     idh_oop_release_exc_port(excPort, YES);
     mach_port_deallocate(mach_task_self(), task);

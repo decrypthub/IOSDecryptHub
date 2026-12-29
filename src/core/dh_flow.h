@@ -11,6 +11,7 @@ typedef struct {unsigned slot;uint64_t token;DHCallContext call;} DHFlowDetached
 // allocation-free and leaves log/JSON emission to the control reader.
 unsigned DHFlowGuardDetach(uint64_t rootToken,DHFlowDetachedGuard *out,unsigned capacity);
 void DHFlowCheck(const DHRawStack *stack);
+int DHFlowHasActiveScope(void);
 void DHFlowBoundary(void);
 int DHFlowOwnsImport(const char *symbol);
 #ifdef __OBJC__

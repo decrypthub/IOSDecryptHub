@@ -19,7 +19,52 @@ import struct
 from pathlib import Path
 from typing import Iterable
 
-from Crypto.Cipher import AES
+try:
+    from Crypto.Cipher import AES as _CryptoAES
+except ImportError:
+    _CryptoAES = None
+
+
+class _PureAES128ECB:
+    """Zero-dependency FIPS-197 AES-128 ECB fallback when pycryptodome is absent."""
+
+    def __init__(self, key: bytes) -> None:
+        if len(key) != 16:
+            raise ValueError("AES-128 key must be 16 bytes")
+        self._rks = _aes128_round_keys(key)
+
+    def _enc_block(self, blk: bytes) -> bytes:
+        st = [blk[i] ^ self._rks[0][i] for i in range(16)]
+        for r in range(1, 10):
+            s = [_AES_SBOX[st[_SHIFT_ROWS[i]]] for i in range(16)]
+            nxt = [0] * 16
+            rk = self._rks[r]
+            for c in range(4):
+                a0, a1, a2, a3 = s[c * 4:c * 4 + 4]
+                nxt[c * 4 + 0] = (_xtime(a0) ^ _xtime(a1) ^ a1 ^ a2 ^ a3) ^ rk[c * 4 + 0]
+                nxt[c * 4 + 1] = (a0 ^ _xtime(a1) ^ _xtime(a2) ^ a2 ^ a3) ^ rk[c * 4 + 1]
+                nxt[c * 4 + 2] = (a0 ^ a1 ^ _xtime(a2) ^ _xtime(a3) ^ a3) ^ rk[c * 4 + 2]
+                nxt[c * 4 + 3] = (_xtime(a0) ^ a0 ^ a1 ^ a2 ^ _xtime(a3)) ^ rk[c * 4 + 3]
+            st = nxt
+        rk10 = self._rks[10]
+        return bytes(_AES_SBOX[st[_SHIFT_ROWS[i]]] ^ rk10[i] for i in range(16))
+
+    def encrypt(self, data: bytes) -> bytes:
+        if len(data) % 16 != 0:
+            raise ValueError("ECB input must be a multiple of 16 bytes")
+        return b"".join(self._enc_block(data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+class AES:
+    MODE_ECB = 1
+
+    @staticmethod
+    def new(key: bytes, mode: int):
+        if _CryptoAES is not None:
+            return _CryptoAES.new(key, _CryptoAES.MODE_ECB)
+        if mode != AES.MODE_ECB:
+            raise ValueError("Only MODE_ECB is supported by pure fallback")
+        return _PureAES128ECB(key)
 
 # ---------------------------------------------------------------------------
 # Shared protocol constants (these are the secrets embedded inside the VMP)

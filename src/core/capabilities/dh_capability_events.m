@@ -92,9 +92,9 @@ static NSString *dh_normalize_pool_label(NSString *raw, BOOL isMain, uint64_t ti
     if (isMain && !raw.length) return @"main-thread";
     NSString *t = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] ?: @"";
     if (!t.length) return tid ? [NSString stringWithFormat:@"unnamed(tid:%llu)", tid] : @"unnamed";
-    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"([-_#./:])\\d+$" options:0 error:nil];
-    NSString *norm = re ? [re stringByReplacingMatchesInString:t options:0 range:NSMakeRange(0, t.length) withTemplate:@"$1*"] : t;
-    return norm;
+    static NSRegularExpression *re = nil; static dispatch_once_t once;
+    dispatch_once(&once, ^{ re = [NSRegularExpression regularExpressionWithPattern:@"([-_#./:])\\d+$" options:0 error:nil]; });
+    return re ? [re stringByReplacingMatchesInString:t options:0 range:NSMakeRange(0, t.length) withTemplate:@"$1*"] : t;
 }
 
 static NSArray<NSDictionary *> *dh_summarize_event_thread_pools(NSArray<DHLogEntry *> *events) {

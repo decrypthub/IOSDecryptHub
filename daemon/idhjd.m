@@ -23,7 +23,7 @@ static int unixListener(void) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     strlcpy(address.sun_path, path, sizeof(address.sun_path));
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd >= 0 && bind(fd, (void *)&address, sizeof(address)) == 0 && chmod(path, 0666) == 0 && listen(fd, 8) == 0)
+    if (fd >= 0 && bind(fd, (void *)&address, sizeof(address)) == 0 && chmod(path, 0666) == 0 && listen(fd, 16) == 0)
         return fd;
     if (fd >= 0) close(fd);
     return -1;
@@ -64,7 +64,7 @@ static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t sta
 
 static void serveMach(mach_port_t port, IDHSessionService *service, dispatch_queue_t stateQueue) {
     dispatch_queue_t acceptQueue=dispatch_queue_create("com.iosdecrypthub.mach.accept",DISPATCH_QUEUE_SERIAL);
-    dispatch_semaphore_t workers=dispatch_semaphore_create(8);
+    dispatch_semaphore_t workers=dispatch_semaphore_create(16);
     dispatch_async(acceptQueue, ^{
         for(;;) {
             @autoreleasepool {
@@ -107,7 +107,7 @@ static void handleLoopback(int fd, const IDHLoopbackServer *loopback, IDHSession
 static dispatch_source_t serve(int fd, void (^handler)(int)) {
     fcntl(fd, F_SETFL, O_NONBLOCK);
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    dispatch_semaphore_t workers = dispatch_semaphore_create(8);
+    dispatch_semaphore_t workers = dispatch_semaphore_create(16);
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     dispatch_source_set_event_handler(source, ^{

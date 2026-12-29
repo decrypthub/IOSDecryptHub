@@ -29,6 +29,18 @@ static NSString *fixtureBundleIdentifier(id self, SEL command) {
 #define NSHomeDirectory fixtureHomeDirectory
 #import "../src/core/log_store.m"
 #import "../src/core/dh_files.m"
+static id dh_objc_handle_resolve(NSString *hid, NSString **errOut) {
+    (void)hid;
+    if (errOut) *errOut = @"handle not retained in fixture";
+    return nil;
+}
+static Class dh_objc_validate_live_object(uint64_t addr, uint64_t *isaOut) {
+    if (!addr) return Nil;
+    id obj = (__bridge id)(void *)(uintptr_t)addr;
+    Class cls = object_getClass(obj);
+    if (isaOut) *isaOut = (uint64_t)(uintptr_t)(__bridge void *)cls;
+    return cls;
+}
 #include "objc_export_production.inc.m"
 #undef NSSearchPathForDirectoriesInDomains
 #undef NSHomeDirectory

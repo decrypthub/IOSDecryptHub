@@ -129,6 +129,9 @@ static void uncertain_boundary(const DHRawStack *stack,unsigned reason,uint64_t 
     *record=(FlowDiagnostic){.sequence=sequence,.thread=thread,.when=DHMonotonicNS(),.task=current?current->id:0,.anchor=anchor,.reason=reason,.stack=*stack};
     pthread_mutex_unlock(&flowLock);dh_call_set_trust(0);errno=savedErrno;
 }
+int DHFlowHasActiveScope(void) {
+    return (!busy && !dh_live_current() && (guardCount > 0 || current != NULL)) ? 1 : 0;
+}
 void DHFlowCheck(const DHRawStack *stack) {
     if (busy || dh_live_current()) return;
     if(!guardCount && !current) {dh_call_set_trust(1);return;}

@@ -658,7 +658,11 @@ static int arm64_is_unconditional_exit(uint32_t w) {
         || w == 0xD65F0BFFU                   // RETAA
         || w == 0xD65F0FFFU                   // RETAB
         || ((w & 0xFC000000U) == 0x14000000U) // B imm26
-        || ((w & 0xFFFFFC1FU) == 0xD61F0000U);// BR Xn
+        || ((w & 0xFFFFFC1FU) == 0xD61F0000U) // BR Xn
+        || ((w & 0xFFFFFC1FU) == 0xD61F081FU) // BRAAZ Xn
+        || ((w & 0xFFFFFC1FU) == 0xD61F0C1FU) // BRABZ Xn
+        || ((w & 0xFFFFFC00U) == 0xD71F0800U) // BRAA Xn, Xm
+        || ((w & 0xFFFFFC00U) == 0xD71F0C00U);// BRAB Xn, Xm
 }
 
 static int arm64_is_adjacent_prologue(uint32_t w) {
@@ -666,7 +670,8 @@ static int arm64_is_adjacent_prologue(uint32_t w) {
         || w == 0xD503237FU                   // PACIBSP
         || w == 0xD503245FU                   // BTI c
         || w == 0xD50324DFU                   // BTI jc
-        || ((w & 0xFFE07FFFU) == 0xA9807BFDU) // STP x29, x30, [sp, #-imm]!
+        || ((w & 0xFFC07FFFU) == 0xA9807BFDU) // STP x29, x30, [sp, #imm]! (incl. negative pre-index)
+        || ((w & 0xFFE003E0U) == 0xA9A003E0U) // STP xA, xB, [sp, #-imm]! (callee-saved negative pre-index)
         || ((w & 0xFFC07FFFU) == 0xA9007BFDU) // STP x29, x30, [sp, #imm]
         || ((w & 0xFF8003FFU) == 0xD10003FFU);// SUB sp, sp, #imm
 }
@@ -692,11 +697,15 @@ static int arm64_is_branch_island_veneer(const uint32_t *w, size_t n) {
     if (!is_adrp_ip) return 0;
     uint32_t r = w0 & 0x1FU;
     int is_add_or_ldr =
-        (((w1 & 0xFF000000U) == 0x91000000U) && ((w1 & 0x1FU) == r) && (((w1 >> 5) & 0x1FU) == r)) ||
+        (((w1 & 0xFF800000U) == 0x91000000U) && ((w1 & 0x1FU) == r) && (((w1 >> 5) & 0x1FU) == r)) ||
         (((w1 & 0xFFC00000U) == 0xF9400000U) && ((w1 & 0x1FU) == r) && (((w1 >> 5) & 0x1FU) == r));
-    int is_br_ip =
-        (((w2 & 0xFFFFFC1FU) == 0xD61F0000U) && (((w2 >> 5) & 0x1FU) == r)) ||
-        (((w2 & 0xFFFFFC00U) == 0xD71F0800U) && (((w2 >> 5) & 0x1FU) == r)); // BRAA/BRAB x16/x17
+    uint32_t br_rn = (w2 >> 5) & 0x1FU;
+    int is_br_ip = (br_rn == r) && (
+        ((w2 & 0xFFFFFC1FU) == 0xD61F0000U) || // BR x16/x17
+        ((w2 & 0xFFFFFC1FU) == 0xD61F081FU) || // BRAAZ x16/x17
+        ((w2 & 0xFFFFFC1FU) == 0xD61F0C1FU) || // BRABZ x16/x17
+        ((w2 & 0xFFFFFC00U) == 0xD71F0800U) || // BRAA x16/x17, Xm
+        ((w2 & 0xFFFFFC00U) == 0xD71F0C00U));  // BRAB x16/x17, Xm
     return is_add_or_ldr && is_br_ip;
 }
 

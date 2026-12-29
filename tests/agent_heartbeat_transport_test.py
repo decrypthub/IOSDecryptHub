@@ -78,7 +78,8 @@ static NSString *scopeFile,*generation;
 static NSDictionary *runtimeSettings;
 static _Atomic int waitsExecuted,diagsExecuted,scopeFailures;
 static _Atomic bool captureReady,throwDiag;
-static _Atomic bool holdDiag,diagHeld;
+static _Atomic bool holdDiag;
+static _Atomic int diagHeldCount;
 static dispatch_semaphore_t diagRelease;
 static NSLock *receiptLock;
 static NSMutableArray *receipts;
@@ -108,8 +109,12 @@ dh_transport_snapshot dh_health_transport_get(void){return (dh_transport_snapsho
 void dh_net_mark_internal_fd(__unused int fd){}
 const char *dh_diag_dump(__unused int b){
  if(atomic_load(&throwDiag) || (MULTIPROCESS && b==DH_DIAG_FILE))[NSException raise:@"OWN_RPC_THROW" format:@"controlled diagnostic failure"];
- if(atomic_load(&holdDiag)){atomic_store(&diagHeld,true);dispatch_semaphore_wait(diagRelease,DISPATCH_TIME_FOREVER);}
+ if(atomic_load(&holdDiag)){atomic_fetch_add(&diagHeldCount,1);dispatch_semaphore_wait(diagRelease,DISPATCH_TIME_FOREVER);}
  return "controlled diagnostic";
+}
+char *dh_diag_dump_copy(int b){
+ const char *s=dh_diag_dump(b);
+ return strdup(s ?: "");
 }
 const char *dh_health_hook_unhooked(void){return "";}
 NSInteger dh_log_category_count(void){return 9;}
@@ -219,19 +224,22 @@ int one_agent_main(void){@autoreleasepool{
  [receiptLock lock];NSDictionary *waitReceipt,*fastReceipt;for(NSDictionary *r in receipts){if([r[@"result"][@"data"][@"timeout"] boolValue])waitReceipt=r;if([r[@"result"][@"data"][@"board"] isEqual:@"general"])fastReceipt=r;}[receiptLock unlock];
  CHECK(waitReceipt && fastReceipt && ![waitReceipt[@"id"] isEqual:fastReceipt[@"id"]] && [waitReceipt[@"processGeneration"] isEqual:generation] && [fastReceipt[@"processGeneration"] isEqual:generation]);fact(@"paired_agent_receipts",@{@"waitCallId":waitReceipt[@"id"],@"fastCallId":fastReceipt[@"id"],@"processGeneration":generation});
  NSDictionary *invalid=DHDeviceRequest(@"get_diag",bound(@{@"board":NSNull.null}));CHECK([invalid[@"error"][@"code"] isEqual:@"invalid_arguments"]);fact(@"invalid_process_arguments_over_Mach",invalid);
- diagRelease=dispatch_semaphore_create(0);atomic_store(&holdDiag,true);__block NSDictionary *held;dispatch_semaphore_t heldDone=dispatch_semaphore_create(0);
- dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{held=DHDeviceRequest(@"get_diag",bound(@{}));dispatch_semaphore_signal(heldDone);}});
- for(unsigned i=0;i<150 && !atomic_load(&diagHeld);i++)usleep(10000);CHECK(atomic_load(&diagHeld));
- NSDictionary *ordinaryBusy=DHDeviceRequest(@"get_diag",bound(@{}));CHECK([ordinaryBusy[@"error"][@"code"] isEqual:@"busy"]);
+ diagRelease=dispatch_semaphore_create(0);atomic_store(&diagHeldCount,0);atomic_store(&holdDiag,true);
+ NSMutableArray *held=[NSMutableArray arrayWithArray:@[NSNull.null,NSNull.null,NSNull.null,NSNull.null]];
+ dispatch_group_t heldGroup=dispatch_group_create();
+ for(unsigned i=0;i<4;i++)dispatch_group_async(heldGroup,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{NSDictionary *r=DHDeviceRequest(@"get_diag",bound(@{}));[receiptLock lock];held[i]=r;[receiptLock unlock];}});
+ for(unsigned i=0;i<300 && atomic_load(&diagHeldCount)<4;i++)usleep(10000);CHECK(atomic_load(&diagHeldCount)==4);
+ NSDictionary *fastReadBusy=DHDeviceRequest(@"get_diag",bound(@{}));CHECK([fastReadBusy[@"error"][@"code"] isEqual:@"busy"] && [fastReadBusy[@"error"][@"details"][@"lane"] isEqual:@"fast_read"] && [fastReadBusy[@"error"][@"details"][@"maxInFlight"] isEqual:@4]);
  #if !BASELINE
- NSString *ordinaryBusyID=NSUUID.UUID.UUIDString.lowercaseString;CHECK(!enqueueCall(@{@"id":ordinaryBusyID,@"name":@"get_diag",@"arguments":@{},@"processGeneration":generation}));CHECK([receipt(ordinaryBusyID)[@"result"][@"error"][@"code"] isEqual:@"busy"]);
+ NSString *fastReadBusyID=NSUUID.UUID.UUIDString.lowercaseString;CHECK(!enqueueCall(@{@"id":fastReadBusyID,@"name":@"get_diag",@"arguments":@{},@"processGeneration":generation}));CHECK([receipt(fastReadBusyID)[@"result"][@"error"][@"code"] isEqual:@"busy"] && [receipt(fastReadBusyID)[@"result"][@"error"][@"details"][@"lane"] isEqual:@"fast_read"]);
  #endif
- atomic_store(&holdDiag,false);dispatch_semaphore_signal(diagRelease);CHECK(dispatch_semaphore_wait(heldDone,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC))==0 && [held[@"ok"] boolValue]);fact(@"ordinary_lane_saturation_bounded",ordinaryBusy);
+ atomic_store(&holdDiag,false);for(unsigned i=0;i<4;i++)dispatch_semaphore_signal(diagRelease);CHECK(dispatch_group_wait(heldGroup,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC))==0);
+ for(NSDictionary *h in held)CHECK([h[@"ok"] boolValue]);fact(@"fast_read_lane_saturation_bounded",fastReadBusy);
  atomic_store(&throwDiag,true);NSDictionary *raised=DHDeviceRequest(@"get_diag",bound(@{@"board":@"file"}));atomic_store(&throwDiag,false);CHECK([raised[@"error"][@"code"] isEqual:@"operation_exception"]);fact(@"rpc_exception",raised);
  CHECK([DHDeviceRequest(@"get_diag",bound(@{@"board":@"sys"}))[@"ok"] boolValue]);CHECK(!atomic_load(&scopeFailures));
  #if !BASELINE
  NSString *staleID=NSUUID.UUID.UUIDString.lowercaseString;unsigned diagBefore=atomic_load(&diagsExecuted);
- for(unsigned i=0;i<100 && atomic_load(&capabilityInFlight);i++)usleep(10000);
+ for(unsigned i=0;i<100 && (atomic_load(&capabilityInFlight) || atomic_load(&fastReadInFlight));i++)usleep(10000);
  CHECK(enqueueCall(@{@"id":staleID,@"name":@"get_diag",@"arguments":@{},@"processGeneration":NSUUID.UUID.UUIDString.lowercaseString}));
  for(unsigned i=0;i<100 && !receipt(staleID);i++)usleep(10000);
  CHECK([receipt(staleID)[@"result"][@"error"][@"code"] isEqual:@"stale_generation"] && diagBefore==(unsigned)atomic_load(&diagsExecuted));
@@ -250,7 +258,11 @@ int one_agent_main(void){@autoreleasepool{
 '''
 
 for key, value in {
-    "CATEGORY": function(core, "static NSInteger category_from_string("),
+    "CATEGORY": "\n".join([
+        function(core, "static NSInteger category_from_value("),
+        function(core, "static NSInteger category_from_string("),
+        function(core, "static BOOL event_passes_context("),
+    ]),
     "WAIT_EVENTS": function(core, "static NSDictionary *tool_wait_events("),
     "GET_DIAG": function(core, "static NSDictionary *tool_get_diag("),
     "GUARDED": core[core.index("static BOOL tool_is_heavy"):core.index("// Public domain boundary")],
@@ -292,6 +304,6 @@ with tempfile.TemporaryDirectory(prefix="idh-agent-timing-") as work:
     app.mkdir()
     (app / "Info.plist").write_text('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Owned</string><key>CFBundleIdentifier</key><string>owned.demo</string></dict></plist>')
     sources = [work / "fixture.m", work / "app/DHDeviceClient.m", work / "src/session/idh_session_ipc.m"] + [root / p for p in ["daemon/idh_session_service.m", "daemon/idh_session_http.m", "daemon/idh_device_api.m", "daemon/idh_session_store.m", "daemon/idh_app_settings.m", "src/core/dh_app_settings_schema.m", "src/core/dh_capture_schema.m"]]
-    command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-incomplete-implementation", "-Wno-deprecated-declarations", "-DDH_DEVICE_SESSIONS=1", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-I"+str(root / "src/core"), "-I"+str(root / "src/server"), "-I"+str(root / "src/session"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(app / "Owned")]
+    command = ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-incomplete-implementation", "-Wno-deprecated-declarations", "-DDH_DEVICE_SESSIONS=1", '-DDH_VERSION_STR="2.0.0"', '-DIDH_MIN_SUPPORTED_IOS="15.0"', "-DIDH_ALIVE_GRACE_SECONDS=5", "-I"+str(root / "src/core"), "-I"+str(root / "src/server"), "-I"+str(root / "src/session"), "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lsqlite3"] + [str(p) for p in sources] + ["-o", str(app / "Owned")]
     subprocess.run(command, check=True)
     raise SystemExit(subprocess.run([str(app / "Owned")] + (["--saturation"] if options.saturation else []), timeout=65).returncode)

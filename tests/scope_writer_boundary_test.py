@@ -9,7 +9,7 @@ checks=[
  ('postinst_never_syncs_or_deletes_any_scope_copy',not any(x in postinst for x in ('LOADER_PREFS','LEGACY_PATH','CONFIG_PATH','enabledBundles.plist','com.iosdecrypthub.enabledBundles'))),
  ('no_unused_default_scope_template_build_input','enabledBundles.default.plist' not in build),
  ('domain_scope_has_no_jb_read_or_write_mirror',not any(x in scope for x in ('idh_config_candidates','idh_config_path','configMirror','mirrored'))),
- ('current_manager_scope_uses_local_domain','DHDeviceRequest(@"set_injection_scope",arguments)' in read('app/DHRootViewController.m')),
+ ('current_manager_scope_uses_local_domain',bool(__import__('re').search(r'DHDeviceRequest\(@"set_injection_scope",\s*arguments\)', read('app/DHRootViewController.m')))),
  ('manager_has_no_direct_scope_api_or_shared_prefs_writer',not any(x in manager for x in ('DHReadEnabledBundles','DHWriteEnabledBundles','dh_loader_prefs_path','updaterRequest','DH_LOADER_PREFS'))),
  ('updater_has_no_scope_mutator_or_shared_prefs_writer',not any(x in updater for x in ('DH_REQ_SET_ENABLED','dh_do_set_enabled','updaterRequest','DH_LOADER_PREFS','com.iosdecrypthub.loader.plist'))),
  ('updater_shell_has_no_scope_sync','sync_enabled' not in wrapper and 'enabledBundles.plist' not in wrapper),

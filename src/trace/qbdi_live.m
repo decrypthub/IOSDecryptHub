@@ -83,7 +83,13 @@ static pthread_mutex_t sessionLock=PTHREAD_MUTEX_INITIALIZER;
 static DHLiveSession *sessions[8];
 static unsigned sessionCount;
 static uint64_t nextSessionId;
+static DHLiveSession *retiredSessions[64];
+static unsigned retiredCursor;
 static _Atomic(DHLiveSession *) armedSession;
+static void disarm_if_matches(DHLiveSession *s) {
+    DHLiveSession *expected = s;
+    atomic_compare_exchange_strong_explicit(&armedSession, &expected, NULL, memory_order_acq_rel, memory_order_relaxed);
+}
 static __thread int inLive;
 int dh_live_current(void) {return inLive || dh_control_is_owner();}
 extern int dh_thunk_in_handler(void);
@@ -259,11 +265,14 @@ static NSDictionary *live_arm(int slot,uint64_t target,uint64_t original,unsigne
             pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"live session busy or eight retained sessions in use; retry after pending read finishes or restart target"};
         }
         DHLiveSession *evicted=sessions[evictIdx];
-        if (atomic_load_explicit(&armedSession,memory_order_acquire)==evicted) {
-            atomic_store_explicit(&armedSession,NULL,memory_order_release);
-        }
+        disarm_if_matches(evicted);
         free_session_buffers(evicted);
-        free(evicted);
+        // Defer freeing the tiny session header across 64 eviction cycles so any lockless reader
+        // in dh_live_claim / dh_live_control_claim that loaded armedSession before disarm finishes safely.
+        DHLiveSession *oldestRetired = retiredSessions[retiredCursor];
+        if (oldestRetired) free(oldestRetired);
+        retiredSessions[retiredCursor] = evicted;
+        retiredCursor = (retiredCursor + 1u) % 64u;
         for (unsigned i=(unsigned)evictIdx; i+1<sessionCount; i++) sessions[i]=sessions[i+1];
         sessions[--sessionCount]=NULL;
     }
@@ -379,7 +388,7 @@ static void detach_control(DHLiveSession *s,unsigned observation,const char *rea
         DHCallContext call=dh_thunk_detach_control((unsigned)s->slot,s->token,&s->entryCall);
         s->control.aborted[s->control.abortCount++]=(DHControlAbortedCall){.slot=(unsigned)s->slot,.token=s->token,.call=call};
     }
-    strlcpy(s->stop,reason,sizeof(s->stop));s->finished=DHMonotonicNS();atomic_store_explicit(&s->state,state,memory_order_release);
+    strlcpy(s->stop,reason,sizeof(s->stop));s->finished=DHMonotonicNS();atomic_store_explicit(&s->state,state,memory_order_release);disarm_if_matches(s);
 }
 void dh_live_control_escape(void *transfer,const char *reason,unsigned observation) {
     DHLiveSession *s=transfer;inLive=0;dh_in_hook=s->originalInternal;detach_control(s,observation,reason,LIVE_ESCAPED);
@@ -460,13 +469,13 @@ DHCPUContext *dh_live_run(DHLiveTransfer *transfer) {
         dh_in_hook=internal;errno=returnedErrno;return &s->exit;
     }
     if (!s->callOK && !s->count) {
-        strlcpy(s->stop,"not-executed-native-forward",sizeof(s->stop));atomic_store(&s->state,LIVE_FAILED);
+        strlcpy(s->stop,"not-executed-native-forward",sizeof(s->stop));atomic_store(&s->state,LIVE_FAILED);disarm_if_matches(s);
         dh_in_hook=internal;errno=s->savedErrno;return NULL;
     }
     if (!s->truncated) strlcpy(s->stop,"normal-return",sizeof(s->stop));
     dh_thunk_live_post(s->slot,&s->exit,&s->entry,s->token,s->original);
     s->nativeRestore=s->control.enabled;
-    atomic_store_explicit(&s->state,LIVE_DONE,memory_order_release);
+    atomic_store_explicit(&s->state,LIVE_DONE,memory_order_release);disarm_if_matches(s);
     dh_in_hook=internal;errno=returnedErrno;return &s->exit;
 #else
     (void)transfer;return NULL;
@@ -550,12 +559,15 @@ NSDictionary *DHLiveCancel(NSString *identifier) {
     pthread_mutex_lock(&sessionLock);DHLiveSession *s=find_session(identifier);
     if (!s) {pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"unknown traceId"};}
     int expected=LIVE_ARMED;BOOL cancelled=atomic_compare_exchange_strong(&s->state,&expected,LIVE_CANCELLED);
-    if (cancelled && atomic_load_explicit(&s->readers,memory_order_acquire)==0) {
-        free_session_buffers(s);
-    }
+    if (cancelled) {
+        disarm_if_matches(s);
+        if (atomic_load_explicit(&s->readers,memory_order_acquire)==0) {
+            free_session_buffers(s);
+        }
 #if DH_HAVE_QBDI
-    else if (cancelled && s->vm) {qbdi_terminateVM(s->vm);s->vm=NULL;}
+        else if (s->vm) {qbdi_terminateVM(s->vm);s->vm=NULL;}
 #endif
+    }
     pthread_mutex_unlock(&sessionLock);
     return @{@"ok":@(cancelled),@"error":cancelled?@"":@"only pending capture can be cancelled; an executing native call is never aborted"};
 }

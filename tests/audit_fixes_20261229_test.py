@@ -143,12 +143,15 @@ class AuditFixes20261229Tests(unittest.TestCase):
             "free_session_buffers(",
             "_Atomic unsigned readers;",
             "static uint64_t nextSessionId;",
+            "retiredSessions[64]",
+            "disarm_if_matches(",
             "cand->control.vmAbandoned",
             "atomic_fetch_add_explicit(&s->readers,1",
             "atomic_fetch_sub_explicit(&s->readers,1",
             "evictIdx",
         ):
             self.assertIn(token, live, f"missing {token!r} in qbdi_live.m")
+        self.assertNotIn("free(evicted);", live, "evicted DHLiveSession header must use deferred retirement to avoid claim UAF")
 
     def test_inline_prologue_hazard_and_thread_filter_hot_update(self) -> None:
         analysis_h = (ROOT / "src/core/analysis.h").read_text(encoding="utf-8")
@@ -159,12 +162,26 @@ class AuditFixes20261229Tests(unittest.TestCase):
         self.assertIn("analysis_check_inline_prologue_hazard(", analysis_h)
         self.assertIn("arm64_is_branch_island_veneer(", analysis_m)
         self.assertIn("arm64_is_adjacent_prologue(", analysis_m)
+        self.assertIn("0xFFC07FFFU) == 0xA9807BFDU", analysis_m)
+        self.assertIn("0xFFE003E0U) == 0xA9A003E0U", analysis_m)
+        self.assertIn("0xD61F081FU", analysis_m)  # BRAAZ
+        self.assertIn("0xD61F0C1FU", analysis_m)  # BRABZ
         self.assertIn("analysis_check_inline_prologue_hazard(", hooks_m)
         self.assertIn("has_exclude_main_thread", thunk_h)
         self.assertIn("has_thread_name", thunk_h)
         self.assertIn("has_exclude_thread_name", thunk_h)
         self.assertIn("thread_filter_seq", thunk_m)
+        self.assertIn("DHFlowHasActiveScope(", thunk_m)
+        self.assertIn("dh_thunk_early_post_guard(", thunk_m)
         self.assertIn("upd.has_exclude_main_thread", hooks_m)
+
+    def test_daemon_workers_exceed_domain_request_budget(self) -> None:
+        idhjd = (ROOT / "daemon/idhjd.m").read_text(encoding="utf-8")
+        http_inc = (ROOT / "daemon/idh_http_listener.inc.m").read_text(encoding="utf-8")
+        service = (ROOT / "daemon/idh_session_service.m").read_text(encoding="utf-8")
+        self.assertIn("_domainRequests = dispatch_semaphore_create(8);", service)
+        self.assertEqual(idhjd.count("dispatch_semaphore_create(16)"), 2, "serveMach and serve must reserve 16 workers for 8 domain calls + Agent heartbeats/results")
+        self.assertIn("_workers = dispatch_semaphore_create(16);", http_inc)
 
 
 if __name__ == "__main__":

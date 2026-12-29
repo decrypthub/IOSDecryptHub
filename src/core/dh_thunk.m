@@ -1259,6 +1259,20 @@ static BOOL dh_hit_passes_thread_filter(const dh_slot_t *s) {
     return YES;
 }
 
+// Early-return post-bridge helper: pays zero libunwind overhead unless this thread already has
+// an in-flight post guard / async scope that might have escaped via exception or longjmp.
+static uint64_t dh_thunk_early_post_guard(uint64_t slot, uint64_t caller_sp, const DHCPUContext *full) {
+    if (DHFlowHasActiveScope() && !atomic_load_explicit(&g_slots[slot].disable_callstack, memory_order_acquire)) {
+        DHRawStack checkStack;
+        memset(&checkStack, 0, sizeof(checkStack));
+        dh_unwind_capture(full, (uint64_t)(g_slots[slot].target ?: g_dh_thunk_orig[slot]), &checkStack);
+        DHFlowCheck(&checkStack);
+    }
+    if (!g_dh_thunk_post[slot]) return 0;
+    atomic_fetch_add_explicit(&g_slot_inflight[slot], 1, memory_order_relaxed);
+    return DHFlowGuardBegin((int)slot, caller_sp);
+}
+
 // token 存在每次汇编帧中。递归、嵌套、同一线程复用均不靠文本/TID 猜配对。
 uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint64_t lr, const DHCPUContext *full) {
     int savedErrno=errno;
@@ -1276,16 +1290,15 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
     // Check enabled / thread-pool filter / max_hits / sample_every / paused BEFORE unwinding so
     // soft-stopped, main-thread, or unrelated worker-pool hits pay zero libunwind overhead.
     if (!atomic_load_explicit(&s->enabled,memory_order_acquire)) {
-        uint64_t guard=0;
-        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
         dh_in_hook=savedInternal;errno=savedErrno;return guard;
     }
     if (!dh_hit_passes_thread_filter(s)) {
         atomic_fetch_add_explicit(&s->filtered_hits, 1, memory_order_relaxed);
-        uint64_t guard=0;
-        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
         dh_in_hook=savedInternal;errno=savedErrno;return guard;
     }
+    const dh_hook_options *o = &g_slot_options[slot];
     uint64_t maxHits = atomic_load_explicit(&s->max_hits, memory_order_relaxed);
     unsigned int sampleEvery = atomic_load_explicit(&s->sample_every, memory_order_relaxed);
     if (sampleEvery == 0) sampleEvery = 1;
@@ -1315,18 +1328,15 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             }
             g_in_thunk = 0;
         }
-        uint64_t guard=0;
-        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
     if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
-        uint64_t guard=0;
-        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
     if ([DHLogStore shared].paused) {
-        uint64_t guard=0;
-        if (g_dh_thunk_post[slot]) {atomic_fetch_add_explicit(&g_slot_inflight[slot],1,memory_order_relaxed);guard=DHFlowGuardBegin((int)slot,caller_sp);}
+        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
     // Unwind and run DHFlowCheck BEFORE DHFlowGuardBegin pushes the current call's guard,
@@ -2666,9 +2676,31 @@ int dh_thunk_list(dh_hook_info *out, int max) {
         out[n].risky_target = g_slots[i].risky_target;
         out[n].spill_to_file = g_slot_options[i].spill_to_file;
         out[n].capture_callstack = !atomic_load_explicit(&g_slots[i].disable_callstack, memory_order_relaxed);
-        out[n].exclude_main_thread = g_slot_options[i].exclude_main_thread;
-        strlcpy(out[n].thread_name, g_slot_options[i].thread_name, sizeof(out[n].thread_name));
-        strlcpy(out[n].exclude_thread_name, g_slot_options[i].exclude_thread_name, sizeof(out[n].exclude_thread_name));
+        {
+            int exclMain = 0;
+            char incPat[64] = {0}, excPat[64] = {0};
+            BOOL stable = NO;
+            for (int attempt = 0; attempt < 6; attempt++) {
+                unsigned seq1 = atomic_load_explicit(&g_slots[i].thread_filter_seq, memory_order_acquire);
+                if (seq1 & 1u) continue;
+                exclMain = atomic_load_explicit(&g_slots[i].exclude_main_thread, memory_order_relaxed);
+                memcpy(incPat, g_slots[i].thread_name, sizeof(incPat));
+                memcpy(excPat, g_slots[i].exclude_thread_name, sizeof(excPat));
+                incPat[sizeof(incPat) - 1] = 0;
+                excPat[sizeof(excPat) - 1] = 0;
+                atomic_thread_fence(memory_order_acquire);
+                unsigned seq2 = atomic_load_explicit(&g_slots[i].thread_filter_seq, memory_order_relaxed);
+                if (seq1 == seq2) { stable = YES; break; }
+            }
+            out[n].exclude_main_thread = stable ? exclMain : atomic_load_explicit(&g_slots[i].exclude_main_thread, memory_order_acquire);
+            if (stable) {
+                strlcpy(out[n].thread_name, incPat, sizeof(out[n].thread_name));
+                strlcpy(out[n].exclude_thread_name, excPat, sizeof(out[n].exclude_thread_name));
+            } else {
+                out[n].thread_name[0] = 0;
+                out[n].exclude_thread_name[0] = 0;
+            }
+        }
         strlcpy(out[n].arg_contains, g_slot_options[i].arg_contains, sizeof(out[n].arg_contains));
         out[n].name    = g_slots[i].name;
         // capture_multi 必须回填: 否则 list_hooks 看不到多窗口配置, 用户没法自查是否真的生效。

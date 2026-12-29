@@ -22,7 +22,7 @@
     _port = port; _handler = [handler copy];
     _control = dispatch_queue_create("com.iosdecrypthub.http.control", DISPATCH_QUEUE_SERIAL);
     _accept = dispatch_queue_create("com.iosdecrypthub.http.accept", DISPATCH_QUEUE_SERIAL);
-    _workers = dispatch_semaphore_create(8);
+    _workers = dispatch_semaphore_create(16);
     _clients = [NSMutableDictionary new]; _status = @"starting";
     return self;
 }
@@ -59,7 +59,7 @@
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(_port),
         .sin_addr.s_addr = htonl(remote ? INADDR_ANY : INADDR_LOOPBACK)};
-    if (bind(fd, (void *)&address, sizeof(address)) || listen(fd, 8) || fcntl(fd, F_SETFL, O_NONBLOCK)) {
+    if (bind(fd, (void *)&address, sizeof(address)) || listen(fd, 16) || fcntl(fd, F_SETFL, O_NONBLOCK)) {
         int error = errno; close(fd); return error;
     }
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, _accept);
