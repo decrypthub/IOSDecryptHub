@@ -700,6 +700,10 @@ static BOOL dh_set_invocation_arg(NSInvocation *inv, NSUInteger invIndex, const 
             if ([argType isEqualToString:@"pointer"] || [argType isEqualToString:@"ptr"]) {
                 uint64_t p = 0;
                 if ([val isKindOfClass:[NSNumber class]]) {
+                    if ([(NSNumber *)val compare:@0] == NSOrderedAscending) {
+                        if (errOut) *errOut = [NSString stringWithFormat:@"%@: negative value not allowed for %@", fallbackLabel, argType];
+                        return NO;
+                    }
                     p = [val unsignedLongLongValue];
                 } else if (!dh_parse_strict_u64(val, &p)) {
                     if (errOut) *errOut = [NSString stringWithFormat:@"%@: invalid pointer value '%@'", fallbackLabel, val ?: @"(nil)"];

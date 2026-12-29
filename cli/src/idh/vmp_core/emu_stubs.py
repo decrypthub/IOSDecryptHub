@@ -105,10 +105,12 @@ class PosixStubsMixin:
     def _get_or_create_stub(self, name: str) -> int:
         if name in self._stub_by_name:
             return self._stub_by_name[name]
-        # Strip version suffix like `memcpy@LIBC`
+        # Strip ELF version suffix (`memcpy@LIBC`) and Mach-O leading underscore (`_memcpy`)
         base = name.split("@", 1)[0]
         if base in self._stub_by_name:
             return self._stub_by_name[base]
+        if base.startswith("_") and base[1:] in self._stub_by_name:
+            return self._stub_by_name[base[1:]]
 
         def _default_noop() -> None:
             self.stub_calls.append({"name": name, "unhandled": True})
@@ -673,31 +675,54 @@ class PosixStubsMixin:
                     break
             return args
 
+        def _read_darwin_stack_varargs(base_ptr: int, max_args: int = 10) -> list[int]:
+            """Read Darwin ARM64 variadic args (passed on stack at 8-byte slots, never in X-regs)."""
+            args: list[int] = []
+            for idx in range(max_args):
+                try:
+                    args.append(struct.unpack("<Q", bytes(uc.mem_read(base_ptr + idx * 8, 8)))[0])
+                except Exception:
+                    break
+            return args
+
+        def _is_macho_abi() -> bool:
+            return self.img is not None and self.img.fmt == "macho"
+
         def s_snprintf() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            _format_from_args(dst, cap, fmt_ptr, [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)])
+            if _is_macho_abi():
+                var_args = _read_darwin_stack_varargs(int(uc.reg_read(A.UC_ARM64_REG_SP)))
+            else:
+                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)]
+            _format_from_args(dst, cap, fmt_ptr, var_args)
 
         def s_snprintf_chk() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X4))
-            _format_from_args(dst, cap, fmt_ptr, [int(uc.reg_read(_XREGS[i])) for i in range(5, 8)])
+            if _is_macho_abi():
+                var_args = _read_darwin_stack_varargs(int(uc.reg_read(A.UC_ARM64_REG_SP)))
+            else:
+                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(5, 8)]
+            _format_from_args(dst, cap, fmt_ptr, var_args)
 
         def s_vsnprintf() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
             ap_ptr = int(uc.reg_read(A.UC_ARM64_REG_X3))
-            _format_from_args(dst, cap, fmt_ptr, _read_aapcs64_va_list(ap_ptr))
+            var_args = _read_darwin_stack_varargs(ap_ptr) if _is_macho_abi() else _read_aapcs64_va_list(ap_ptr)
+            _format_from_args(dst, cap, fmt_ptr, var_args)
 
         def s_vsnprintf_chk() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X4))
             ap_ptr = int(uc.reg_read(A.UC_ARM64_REG_X5))
-            _format_from_args(dst, cap, fmt_ptr, _read_aapcs64_va_list(ap_ptr))
+            var_args = _read_darwin_stack_varargs(ap_ptr) if _is_macho_abi() else _read_aapcs64_va_list(ap_ptr)
+            _format_from_args(dst, cap, fmt_ptr, var_args)
 
         def s_gettimeofday() -> None:
             tv = int(uc.reg_read(A.UC_ARM64_REG_X0))
@@ -965,10 +990,13 @@ class PosixStubsMixin:
             ("time", s_time),
             ("getpid", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 12345)),
             ("gettid", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 12345)),
+            ("usleep", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
             ("arc4random", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0x13579BDF)),
             ("RAND_bytes", s_rand_bytes),
             ("SHA256", s_sha256),
+            ("CC_SHA256", s_sha256),
             ("MD5", s_md5),
+            ("CC_MD5", s_md5),
             ("crc32", s_crc32),
             ("adler32", s_adler32),
             ("compress2", s_compress2),
@@ -1013,17 +1041,50 @@ class PosixStubsMixin:
         }
 
     # ------------------------------------------------------------------
-    # Linux ARM64 Direct Syscall (`svc #0`) Handler — NO double PC+=4!
+    # ARM64 Direct Syscall Handler: Linux (`svc #0`, X8) & iOS Darwin (`svc #0x80`, X16)
     # ------------------------------------------------------------------
+    def _is_darwin_svc(self, uc: Uc) -> bool:
+        pc = int(uc.reg_read(A.UC_ARM64_REG_PC))
+        for probe in (pc - 4, pc):
+            if probe >= 0x1000:
+                try:
+                    w = struct.unpack("<I", bytes(uc.mem_read(probe, 4)))[0]
+                    if w == 0xD4001001:  # svc #0x80
+                        return True
+                    if w == 0xD4000001:  # svc #0
+                        return False
+                except Exception:
+                    pass
+        return self.img is not None and self.img.fmt == "macho"
+
     def _on_intr(self, uc: Uc, intno: int, user_data: Any) -> None:
-        nr = int(uc.reg_read(A.UC_ARM64_REG_X8))
+        # In Unicorn ARM64, EXCP_SWI (svc #imm) is intno == 2 with PC advanced past the SVC.
+        # Non-SVC traps (e.g. EXCP_UDEF=1, EXCP_BKPT=7) leave PC at the faulting instruction;
+        # treating them as syscalls would infinite-loop, so stop cleanly instead.
+        if intno != 2:
+            pc_fault = int(uc.reg_read(A.UC_ARM64_REG_PC))
+            self.syscalls.append({
+                "nr": -int(intno),
+                "name": f"intr_{intno}",
+                "abi": "fault",
+                "pc": hex(pc_fault),
+                "ret": -1,
+            })
+            uc.emu_stop()
+            return
+        is_darwin = self._is_darwin_svc(uc)
+        nr = int(uc.reg_read(A.UC_ARM64_REG_X16 if is_darwin else A.UC_ARM64_REG_X8))
+        if is_darwin and nr >= (1 << 63):
+            nr -= (1 << 64)
         x0 = int(uc.reg_read(A.UC_ARM64_REG_X0))
         x1 = int(uc.reg_read(A.UC_ARM64_REG_X1))
         x2 = int(uc.reg_read(A.UC_ARM64_REG_X2))
-        sc_name = lookup_arm64_syscall_name(nr, darwin=False) or f"svc_{nr}"
+        x3 = int(uc.reg_read(A.UC_ARM64_REG_X3))
+        sc_name = lookup_arm64_syscall_name(abs(nr), darwin=is_darwin) or f"svc_{nr}"
         detail: dict[str, Any] = {
             "nr": nr,
             "name": sc_name,
+            "abi": "darwin" if is_darwin else "linux",
             "pc": hex(uc.reg_read(A.UC_ARM64_REG_PC)),
         }
         if self._replay_boundaries is not None and self._try_replay_boundary("syscall", sc_name):
@@ -1032,10 +1093,75 @@ class PosixStubsMixin:
             self.syscalls.append(detail)
             return
 
-        ret = -38  # -ENOSYS
+        ret = -38  # -ENOSYS (or Darwin errno set via darwin_err)
+        darwin_err = False
         out_writes: list[dict[str, Any]] = []
 
-        if nr == 56:  # openat
+        if is_darwin:
+            if nr == 20:  # getpid
+                ret = 12345
+            elif nr == 24:  # getuid
+                ret = 501
+            elif nr == 372:  # thread_selfid
+                ret = 12345
+            elif nr == 26:  # ptrace (e.g. PT_DENY_ATTACH = 31)
+                detail["request"] = x0
+                ret = 0
+            elif nr == 116:  # gettimeofday
+                if x0 >= 0x10000:
+                    tv_bytes = struct.pack("<QI", self.fixed_time_sec, 123456)
+                    uc.mem_write(x0, tv_bytes)
+                    if self._record_boundaries:
+                        out_writes.append({"argIndex": 0, "offset": 0, "hex": tv_bytes.hex()})
+                ret = 0
+            elif nr == 202:  # sysctl(name, namelen, oldp, oldlenp, newp, newlen)
+                # Handle anti-debug KERN_PROC_PID: CTL_KERN(1), KERN_PROC(14), KERN_PROC_PID(1)
+                ret = 0
+                if x0 >= 0x10000 and x1 >= 3 and x2 >= 0x10000:
+                    try:
+                        mib = struct.unpack("<3I", bytes(uc.mem_read(x0, 12)))
+                        detail["mib"] = list(mib)
+                        if mib == (1, 14, 1):
+                            # Darwin arm64 struct kinfo_proc is 648 bytes; kp_proc.p_flag is uint32 at offset 32 (P_TRACED = 0x800)
+                            req_len = struct.unpack("<Q", bytes(uc.mem_read(x3, 8)))[0] if x3 >= 0x10000 else 648
+                            buf_len = min(max(64, int(req_len)), 648)
+                            kp = bytearray(buf_len)
+                            if self.tracer_pid and buf_len >= 36:
+                                struct.pack_into("<I", kp, 32, 0x800)
+                            uc.mem_write(x2, bytes(kp))
+                            if x3 >= 0x10000:
+                                uc.mem_write(x3, struct.pack("<Q", buf_len))
+                            if self._record_boundaries:
+                                out_writes.append({"argIndex": 2, "offset": 0, "hex": bytes(kp).hex()})
+                    except Exception:
+                        ret = 22  # EINVAL
+                        darwin_err = True
+            elif nr in (5, 398):  # open / open_nocancel
+                path = self.read_cstr(x0).decode("utf-8", "replace")
+                detail["path"] = path
+                ret = 2  # ENOENT
+                darwin_err = True
+            elif nr in (3, 396):  # read / read_nocancel
+                entry = self._fds.get(x0)
+                if entry is None:
+                    ret = 9  # EBADF
+                    darwin_err = True
+                else:
+                    data, pos = entry
+                    chunk = data[pos:pos + x2]
+                    if chunk:
+                        uc.mem_write(x1, chunk)
+                        if self._record_boundaries and len(chunk) <= 4096:
+                            out_writes.append({"argIndex": 1, "offset": 0, "hex": chunk.hex()})
+                    self._fds[x0] = (data, pos + len(chunk))
+                    ret = len(chunk)
+            elif nr in (6, 399):  # close / close_nocancel
+                self._fds.pop(x0, None)
+                ret = 0
+            else:
+                ret = 78  # Darwin ENOSYS
+                darwin_err = True
+        elif nr == 56:  # Linux openat
             path = self.read_cstr(x1).decode("utf-8", "replace")
             detail["path"] = path
             if path == "/proc/self/status":
@@ -1103,4 +1229,8 @@ class PosixStubsMixin:
             if out_writes:
                 ev_b["outMemWrites"] = out_writes
             self._boundary_events.append(ev_b)
+        if is_darwin:
+            nzcv = int(uc.reg_read(A.UC_ARM64_REG_NZCV))
+            nzcv = (nzcv | (1 << 29)) if darwin_err else (nzcv & ~(1 << 29))
+            uc.reg_write(A.UC_ARM64_REG_NZCV, nzcv)
         uc.reg_write(A.UC_ARM64_REG_X0, ret & 0xFFFFFFFFFFFFFFFF)

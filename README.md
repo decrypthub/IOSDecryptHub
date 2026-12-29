@@ -2,9 +2,9 @@
 
 **中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.1.0-1f6feb)
+![Version](https://img.shields.io/badge/version-v2.1.1-1f6feb)
 ![Platform](https://img.shields.io/badge/iOS-15%2B%20Rootless%20%7C%20RootHide-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.3.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.3.1-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
@@ -22,7 +22,7 @@
 
 ### 1. 手机端安装（iOS 15+ 越狱）
 
-在 Sileo 或 Zebra 添加官方签名源，安装 `com.iosdecrypthub`（当前 **v2.1.0**，也可在 [v2.1.0 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.0) 下载 `.deb`）：
+在 Sileo 或 Zebra 添加官方签名源，安装 `com.iosdecrypthub`（当前 **v2.1.1**，也可在 [v2.1.1 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.1) 下载 `.deb`）：
 
 ```text
 https://ios.decrypthub.com/
@@ -80,7 +80,7 @@ idh skills                                          # 查看内置 7 套分析�
 - **仅限授权目标**：请仅在自有或已获授权的设备与应用上使用，不要将服务暴露到公网。
 - **连接信任模型**：手机服务默认仅监听 `127.0.0.1:8088`；局域网模式需手动开启，仅限可信局域网使用（无账号鉴权）。
 - **升级与卸载**：推荐在 Sileo / Zebra 整包升级。普通卸载（`remove`）会保留历史数据与勾选列表；`purge` 会彻底清空。
-- **版本说明**：本仓 Release 的 `latest` 保留给旧更新器兼容，下载最新版本请直接访问 [v2.1.0 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.0) 或 APT 源。
+- **版本说明**：本仓 Release 的 `latest` 保留给旧更新器兼容，下载最新版本请直接访问 [v2.1.1 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.1) 或 APT 源。
 
 ## 文档与开发
 

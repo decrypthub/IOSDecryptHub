@@ -57,11 +57,11 @@ Always respond in Chinese-simplified.
 
 ## 当前基线（2026-12-29）
 
-- **原生越狱主线：`v2.1.0`**（`Makefile` `VERSION := 2.1.0`，最低系统 `iOS 15.0`，**99 项设备总能力**：82 项进程内 + 17 项设备级含 4 项 Mode-0 零注入 Mach 观测 `oop_memory_read`/`oop_scan_crypto`/`oop_sample_threads`/`oop_hw_watch`，Rootless `arm64` + RootHide `arm64/arm64e`）：
-  - 已完成 Rootless + RootHide 双真机 APT 升级 / `remove` / `purge` / `reinstall` 生命周期验收；
+- **原生越狱主线：`v2.1.1`（待合入发布）**（`Makefile` `VERSION := 2.1.1`，最低系统 `iOS 15.0`，**99 项设备总能力**：82 项进程内 + 17 项设备级含 4 项 Mode-0 零注入 Mach 观测 `oop_memory_read`/`oop_scan_crypto`/`oop_sample_threads`/`oop_hw_watch`，Rootless `arm64` + RootHide `arm64/arm64e`）：
+  - 基线 `v2.1.0` 已完成 Rootless + RootHide 双真机 APT 升级 / `remove` / `purge` / `reinstall` 生命周期验收；`v2.1.1` 补齐 `qbdi_live` 延迟释放防 UAF、`analysis.m` 负偏移序言与 PAC 间接分支识别、`dh_thunk` 暂停/过滤早退 flow 守卫、`idhjd` 16-worker 防饿死与 `idh_oop_observer` 跨 64KB 块加密扫描重叠缓冲，已完成远程 Mac 全量单测与双架构 `.deb` 构建（待合并发布与真机复测）；
   - 含导入桩/mid-function 16B/ASLR 漂移硬检、`x30` 内联跳表分发器危险预检、`fast_read` 通道、VMP 安全栈回溯（`arm64_step_frame_safe`）、命中期无锁 seqlock 线程/GCD 队列池过滤（含 ARM64 acquire fence）、全仓清零 `objc_copyClassList()`、QBDI 增强与 WebKit XPC/AppEx Loader 隔离。
   - 新签出源码构建原生包前按 README 准备 Dobby / QBDI 依赖（QBDI 静态构建 `Config.h` 位于 `include-static/QBDI`）。
-- **仓内电脑端 CLI：`cli/` `2.3.0`（`ios-decrypt-hub 2.3.0`）**：2026-12-21 并入本仓，提供 **21 项 CLI MCP 工具**（12 项 `idh_*` + 9 项独立 PC 侧 `vmp_*` 静态分析/Unicorn 混合仿真/Register+Stack-VM 符号提升工具）、7 套内置 AI 逆向 Skill、`idh doctor`、`idh pull-image` 与标准 stdio MCP 网关。
+- **仓内电脑端 CLI：`cli/` `2.3.1`（`ios-decrypt-hub 2.3.1`，待合入发布）**：2026-12-21 并入本仓，提供 **21 项 CLI MCP 工具**（12 项 `idh_*` + 9 项独立 PC 侧 `vmp_*` 静态分析/Unicorn 混合仿真/Register+Stack-VM 符号提升工具，完整支持 iOS Mach-O `LC_DYLD_CHAINED_FIXUPS`、Darwin `svc #0x80`、Darwin 栈变参 ABI 与 ARMv8.1 LSE 原子指令）、7 套内置 AI 逆向 Skill、`idh doctor`、`idh pull-image` 与标准 stdio MCP 网关。
 - 详细迭代与验证边界以 `docs/PROGRESS.md` 顶部和 `../docs/active-work.json` 为准。
 
 ## 2026-11-28 LAN 原生收口补充（持久结构约束）

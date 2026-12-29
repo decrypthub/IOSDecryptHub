@@ -1,3 +1,4 @@
 *.sh text eol=lf
 *.patch text eol=lf
 Makefile text eol=lf
+cli/src/idh/prompts/** text eol=lf

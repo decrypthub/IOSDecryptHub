@@ -76,7 +76,9 @@ def ensure_bench_binary() -> Path | None:
     cc_cmd, out_name = found
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if not GEN_HEADER.is_file():
-        subprocess.run([sys.executable, str(VMP_CC), "--gen-header", str(GEN_HEADER)], cwd=str(BENCH_DIR), check=True)
+        gen = subprocess.run([sys.executable, str(VMP_CC), "--gen-header", str(GEN_HEADER)], cwd=str(BENCH_DIR), capture_output=True, text=True)
+        if gen.returncode != 0 or not GEN_HEADER.is_file():
+            return None
     out_path = BUILD_DIR / out_name
     cmd = [*cc_cmd, "-O2", "-fno-omit-frame-pointer", "-Isrc", *CORE_SRCS, "-o", str(out_path)]
     proc = subprocess.run(cmd, cwd=str(BENCH_DIR), capture_output=True, text=True)

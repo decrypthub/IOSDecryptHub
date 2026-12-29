@@ -873,6 +873,42 @@ def _lift_vm_handler_body(
                 })
             continue
 
+        if mnem in {"ldp", "ldnp"} and len(ops) >= 3 and vsp_c:
+            d0, d1 = _canon_reg(ops[0]), _canon_reg(ops[1])
+            base, idx_r, _sh, imm_off, wb_d = _parse_mem_bracket(ops, 2)
+            w_bytes = _load_store_width_bytes("ldr", ops[0])
+            if base == vsp_c and idx_r is None and w_bytes == vsp_elem_bytes:
+                eff_vsp_off = vsp_delta + imm_off
+                if wb_d:
+                    vsp_delta += wb_d
+                    reg_env[vsp_c] = _bin_e("+", _sym_e("VSP"), _const_e(vsp_delta), mba_cnt) if vsp_delta >= 0 else _bin_e("-", _sym_e("VSP"), _const_e(-vsp_delta), mba_cnt)
+                if (eff_vsp_off % vsp_elem_bytes) == 0:
+                    slot0 = eff_vsp_off // vsp_elem_bytes
+                    if _CANON_REG_RE.match(d0) and d0 != vsp_c:
+                        reg_env[d0] = ("vstack", slot0)
+                        if d0 == "x0":
+                            reg_env_dirty_x0 = True
+                    if _CANON_REG_RE.match(d1) and d1 != vsp_c:
+                        reg_env[d1] = ("vstack", slot0 + 1)
+                        if d1 == "x0":
+                            reg_env_dirty_x0 = True
+                continue
+
+        if mnem in {"stp", "stnp"} and len(ops) >= 3 and vsp_c:
+            v0, v1 = _eval_op(ops[0]), _eval_op(ops[1])
+            base, idx_r, _sh, imm_off, wb_s = _parse_mem_bracket(ops, 2)
+            w_bytes = _load_store_width_bytes("str", ops[0])
+            if base == vsp_c and idx_r is None and w_bytes == vsp_elem_bytes:
+                eff_vsp_off = vsp_delta + imm_off
+                if wb_s:
+                    vsp_delta += wb_s
+                    reg_env[vsp_c] = _bin_e("+", _sym_e("VSP"), _const_e(vsp_delta), mba_cnt) if vsp_delta >= 0 else _bin_e("-", _sym_e("VSP"), _const_e(-vsp_delta), mba_cnt)
+                if (eff_vsp_off % vsp_elem_bytes) == 0:
+                    slot0 = eff_vsp_off // vsp_elem_bytes
+                    effects.append({"kind": "vstack_store", "slotOff": slot0, "valExpr": v0})
+                    effects.append({"kind": "vstack_store", "slotOff": slot0 + 1, "valExpr": v1})
+                continue
+
         if _LOAD_RE.match(mnem) and len(ops) >= 2 and mnem not in {"ldp", "ldnp"}:
             dst = _canon_reg(ops[0])
             if not _CANON_REG_RE.match(dst):

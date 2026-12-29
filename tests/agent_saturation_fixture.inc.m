@@ -12,7 +12,7 @@ static NSDictionary *saturationHTTP(uint16_t port, NSDictionary *agent) {
     int fd=socket(AF_INET,SOCK_STREAM,0);IDHSessionConfigureSocket(fd);
     struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons(port),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
     if(connect(fd,(void *)&address,sizeof(address))){close(fd);return nil;}
-    NSDictionary *request=@{@"protocol":@"idh.device/1",@"requestId":NSUUID.UUID.UUIDString,@"operation":@"wait_events",@"arguments":saturationArguments(agent,@{@"timeout_ms":@12000})};
+    NSDictionary *request=@{@"protocol":@"idh.device/1",@"requestId":NSUUID.UUID.UUIDString,@"operation":@"get_diag",@"arguments":saturationArguments(agent,@{})};
     NSData *json=[NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
     NSString *header=[NSString stringWithFormat:@"POST /api/device HTTP/1.1\r\nHost: localhost\r\nContent-Length: %lu\r\n\r\n",(unsigned long)json.length];
     NSData *bytes=[header dataUsingEncoding:NSUTF8StringEncoding];IDHSessionWriteBytes(fd,bytes.bytes,bytes.length);IDHSessionWriteBytes(fd,json.bytes,json.length);
@@ -47,19 +47,19 @@ static int saturationMain(void) {
         NSDictionary *initial=health(service,queue);CHECK([initial[@"apps"] count]==8);
         for(NSDictionary *agent in agents){BOOL found=NO;for(NSDictionary *app in initial[@"apps"])if([app[@"processGeneration"] isEqual:agent[@"processGeneration"]])found=[app[@"pid"] intValue]==[agent[@"task"] processIdentifier];CHECK(found);}
         fact(@"eight_actual_Agent_processes",initial);
-        NSMutableArray *results=[NSMutableArray arrayWithArray:@[NSNull.null,NSNull.null,NSNull.null,NSNull.null]];dispatch_group_t waits=dispatch_group_create();NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
-        for(unsigned i=0;i<4;i++)dispatch_group_async(waits,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{NSDictionary *r=DHDeviceRequest(@"wait_events",saturationArguments(agents[i],@{@"timeout_ms":@12000}));[receiptLock lock];results[i]=r;[receiptLock unlock];}});
+        NSMutableArray *results=[NSMutableArray arrayWithArray:@[NSNull.null,NSNull.null,NSNull.null,NSNull.null,NSNull.null,NSNull.null,NSNull.null,NSNull.null]];dispatch_group_t waits=dispatch_group_create();NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
+        for(unsigned i=0;i<8;i++)dispatch_group_async(waits,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{NSDictionary *r=DHDeviceRequest(@"wait_events",saturationArguments(agents[i],@{@"timeout_ms":@12000}));[receiptLock lock];results[i]=r;[receiptLock unlock];}});
         __block NSUInteger admitted=0;
-        for(unsigned i=0;i<300 && admitted!=4;i++){dispatch_sync(queue,^{admitted=[[service valueForKey:@"forwards"] count];});usleep(10000);}CHECK(admitted==4);
-        // Four other real processes: per-generation lane busy cannot produce
-        // these rejections. All eight calls use the real Unix SDK/listener.
+        for(unsigned i=0;i<300 && admitted!=8;i++){dispatch_sync(queue,^{admitted=[[service valueForKey:@"forwards"] count];});usleep(10000);}CHECK(admitted==8);
+        // Fast-read get_diag calls on distinct agents: per-generation wait-lane busy
+        // cannot produce these rejections; only the shared 8-slot daemon budget rejects them.
         NSMutableArray *excess=[NSMutableArray arrayWithArray:@[NSNull.null,NSNull.null,NSNull.null,NSNull.null]];dispatch_group_t rejected=dispatch_group_create();dispatch_semaphore_t gate=dispatch_semaphore_create(0);
-        for(unsigned i=0;i<4;i++)dispatch_group_async(rejected,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{dispatch_semaphore_wait(gate,DISPATCH_TIME_FOREVER);NSDictionary *r=DHDeviceRequest(@"wait_events",saturationArguments(agents[4+i],@{@"timeout_ms":@12000}));[receiptLock lock];excess[i]=r;[receiptLock unlock];}});
+        for(unsigned i=0;i<4;i++)dispatch_group_async(rejected,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{dispatch_semaphore_wait(gate,DISPATCH_TIME_FOREVER);NSDictionary *r=DHDeviceRequest(@"get_diag",saturationArguments(agents[i],@{}));[receiptLock lock];excess[i]=r;[receiptLock unlock];}});
         for(unsigned i=0;i<4;i++)dispatch_semaphore_signal(gate);
         CHECK(dispatch_group_wait(rejected,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC))==0);
-        for(NSDictionary *r in excess)CHECK([r[@"error"][@"code"] isEqual:@"busy"] && [r[@"error"][@"details"][@"maxInFlight"] isEqual:@4]);
-        fact(@"four_excess_distinct_generation_SDK_calls_busy",@{@"responses":excess,@"admitted":@(admitted)});
-        for(unsigned i=4;i<6;i++){NSDictionary *r=saturationHTTP(port,agents[i]);CHECK([r[@"error"][@"code"] isEqual:@"busy"] && [r[@"error"][@"details"][@"maxInFlight"] isEqual:@4]);fact(@"HTTP_shares_the_same_four_slots",r);}
+        for(NSDictionary *r in excess)CHECK([r[@"error"][@"code"] isEqual:@"busy"] && [r[@"error"][@"details"][@"maxInFlight"] isEqual:@8]);
+        fact(@"four_excess_fast_read_SDK_calls_daemon_busy",@{@"responses":excess,@"admitted":@(admitted)});
+        for(unsigned i=4;i<6;i++){NSDictionary *r=saturationHTTP(port,agents[i]);CHECK([r[@"error"][@"code"] isEqual:@"busy"] && [r[@"error"][@"details"][@"maxInFlight"] isEqual:@8]);fact(@"HTTP_shares_the_same_eight_slots",r);}
         NSDictionary *forged=IDHSessionRequest(@{@"action":@"agent_result",@"processGeneration":agents[0][@"processGeneration"],@"id":NSUUID.UUID.UUIDString.lowercaseString,@"result":IDHCapabilitySuccess(@{})});CHECK([forged[@"error"] isEqual:@"stale_generation"]);
         while(NSProcessInfo.processInfo.systemUptime-start<6.2){CHECK([health(service,queue)[@"apps"] count]==8);usleep(100000);}
         fact(@"all_eight_heartbeats_survive_saturation_beyond_TTL",health(service,queue));
@@ -67,8 +67,8 @@ static int saturationMain(void) {
         NSMutableSet *requestIDs=[NSMutableSet new],*callIDs=[NSMutableSet new],*resultGenerations=[NSMutableSet new];
         for(NSDictionary *r in results){CHECK([r[@"ok"] boolValue] && [r[@"data"][@"waited_ms"] doubleValue]>=11900);[requestIDs addObject:r[@"requestId"]];}
         [receiptLock lock];for(NSDictionary *r in receipts)if([r[@"result"][@"data"][@"timeout"] boolValue]){[callIDs addObject:r[@"id"]];[resultGenerations addObject:r[@"processGeneration"]];}[receiptLock unlock];
-        CHECK(requestIDs.count==4 && callIDs.count==4 && resultGenerations.count==4 && [health(service,queue)[@"apps"] count]==8);
-        fact(@"four_real_Agent_results_reach_waiters_without_ID_generation_crosstalk",@{@"responses":results,@"callIds":callIDs.allObjects,@"processGenerations":resultGenerations.allObjects});
+        CHECK(requestIDs.count==8 && callIDs.count==8 && resultGenerations.count==8 && [health(service,queue)[@"apps"] count]==8);
+        fact(@"eight_real_Agent_results_reach_waiters_without_ID_generation_crosstalk",@{@"responses":results,@"callIds":callIDs.allObjects,@"processGenerations":resultGenerations.allObjects});
         for(unsigned i=0;i<6;i++){NSDictionary *r=IDHSessionRequestWithTimeout(@{@"action":@"device_request",@"request":@{}},IDH_SESSION_DEVICE_REQUEST_TIMEOUT_MS);CHECK(![r[@"ok"] boolValue]);}
         for(unsigned round=0;round<2;round++){
             NSMutableArray *again=[NSMutableArray arrayWithArray:@[NSNull.null,NSNull.null,NSNull.null,NSNull.null]];dispatch_group_t group=dispatch_group_create();

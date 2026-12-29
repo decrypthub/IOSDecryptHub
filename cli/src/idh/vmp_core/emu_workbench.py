@@ -100,6 +100,12 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 "(install with: pip install capstone unicorn pyelftools)"
             )
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        # Enable ARMv8.1+ LSE atomics (ldaddal/casal) & ARMv8.3+ PAC emitted by Xcode for iOS/macOS arm64/arm64e
+        if hasattr(A, "UC_CPU_ARM64_MAX") and hasattr(self.uc, "ctl_set_cpu_model"):
+            try:
+                self.uc.ctl_set_cpu_model(A.UC_CPU_ARM64_MAX)
+            except Exception:
+                pass
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
         self.image_base = image_base
         self.tracer_pid = tracer_pid
@@ -231,21 +237,56 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
     # ------------------------------------------------------------------
     def load_image(self, path: str | Path) -> None:
         self.img = load_binary(path)
-        min_va = min(seg.vaddr for seg in self.img.segments)
-        max_va = max(seg.vaddr + seg.memsz for seg in self.img.segments)
-        # If ELF starts near 0 (PIE), relocate to self.image_base
+        loadable = [
+            seg for seg in self.img.segments
+            if seg.memsz > 0 and seg.name != "__PAGEZERO" and (seg.readable or seg.writable or seg.executable)
+        ]
+        if not loadable:
+            raise ValueError(f"Binary image contains no loadable segments: {path}")
+        min_va = min(seg.vaddr for seg in loadable)
+        # Relocate PIE ELF / Mach-O dylib starting near 0 to self.image_base; preserve Mach-O MH_EXECUTE at 0x100000000
         self.image_slide = self.image_base if min_va < 0x10000000 else 0
-        lo = _align_down(min_va + self.image_slide)
-        hi = _align_up(max_va + self.image_slide)
-        self.uc.mem_map(lo, hi - lo, UC_PROT_ALL)
-        for seg in self.img.segments:
+        # Map merged page-aligned segment intervals individually so huge Mach-O gaps never cause OOM or collide with heap/stubs
+        intervals = sorted(
+            (_align_down(seg.vaddr + self.image_slide), _align_up(seg.vaddr + seg.memsz + self.image_slide))
+            for seg in loadable
+        )
+        merged: list[list[int]] = []
+        for lo, hi in intervals:
+            if merged and lo <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        for lo, hi in merged:
+            if hi > lo:
+                self.uc.mem_map(lo, hi - lo, UC_PROT_ALL)
+        for seg in loadable:
             if seg.filesz > 0:
                 blob = self.img.data[seg.fileoff:seg.fileoff + seg.filesz]
                 self.uc.mem_write(seg.vaddr + self.image_slide, blob)
 
-        # Apply ELF relocations (RELATIVE + GLOB_DAT / JUMP_SLOT / ABS64)
+        # Apply ELF or Mach-O chained fixup relocations & imports
         if self.img.fmt == "elf":
             self._apply_elf_relocations(Path(path))
+        elif self.img.fmt == "macho":
+            self._apply_macho_relocations()
+
+    def _apply_macho_relocations(self) -> None:
+        assert self.img is not None
+        for slot_va, target_va in self.img.relatives.items():
+            hi8 = target_va & (0xFF << 56)
+            lo = (target_va & 0x00FFFFFFFFFFFFFF) + self.image_slide
+            resolved = hi8 | (lo & 0x00FFFFFFFFFFFFFF)
+            self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", resolved & 0xFFFFFFFFFFFFFFFF))
+        for slot_va, sym_name in self.img.imports.items():
+            addend = self.img.import_addends.get(slot_va, 0)
+            if sym_name in ("___stack_chk_guard", "__stack_chk_guard"):
+                target = _TLS_BASE + 0x28 + addend
+            elif sym_name in self.img.symbols:
+                target = self.img.symbols[sym_name] + self.image_slide + addend
+            else:
+                target = self._get_or_create_stub(sym_name) + addend
+            self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
 
     def _apply_elf_relocations(self, path: Path) -> None:
         from elftools.elf.elffile import ELFFile

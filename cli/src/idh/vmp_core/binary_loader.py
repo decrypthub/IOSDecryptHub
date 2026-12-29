@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import struct
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -100,7 +101,8 @@ class LoadedImage:
     symbols: dict[str, int] = field(default_factory=dict)
     addr_to_sym: dict[int, str] = field(default_factory=dict)
     imports: dict[int, str] = field(default_factory=dict)  # got/slot vaddr -> symbol
-    relatives: dict[int, int] = field(default_factory=dict)  # R_AARCH64_RELATIVE slot vaddr -> target addend VA
+    import_addends: dict[int, int] = field(default_factory=dict)  # optional non-zero addend on bind slot
+    relatives: dict[int, int] = field(default_factory=dict)  # R_AARCH64_RELATIVE / Mach-O rebase slot vaddr -> target VA
 
     def va_to_off(self, va: int) -> int | None:
         for s in self.sections:
@@ -248,13 +250,26 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
 
     pos = 32
     symtab_cmd = None
+    chained_fixups_cmd = None
+    raw_segments: list[tuple[str, int, int, int]] = []
+    text_base = 0
     for _ in range(ncmds):
+        if pos + 8 > len(slice_data):
+            break
         cmd, cmdsize = struct.unpack_from("<II", slice_data, pos)
+        if cmdsize < 8 or pos + cmdsize > len(slice_data):
+            break
         if cmd == 0x19:  # LC_SEGMENT_64
             segname = slice_data[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
             vmaddr, vmsize, fileoff, filesize, _maxprot, initprot, nsects, _sflags = struct.unpack_from(
                 "<QQQQIIII", slice_data, pos + 24
             )
+            raw_segments.append((segname, vmaddr, fileoff, filesize))
+            if segname == "__TEXT":
+                text_base = vmaddr
+            if segname == "__PAGEZERO" or (initprot == 0 and filesize == 0 and nsects == 0):
+                pos += cmdsize
+                continue
             img.segments.append(Segment(
                 name=segname,
                 vaddr=vmaddr,
@@ -288,6 +303,8 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                 spos += 80
         elif cmd == 0x2:  # LC_SYMTAB
             symtab_cmd = struct.unpack_from("<IIII", slice_data, pos + 8)
+        elif cmd == 0x80000034 and cmdsize >= 16:  # LC_DYLD_CHAINED_FIXUPS
+            chained_fixups_cmd = struct.unpack_from("<II", slice_data, pos + 8)
         pos += cmdsize
 
     if symtab_cmd:
@@ -301,8 +318,185 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                     name = strtab[n_strx:end].decode("utf-8", "replace")
                     img.symbols[name] = n_value
                     img.addr_to_sym.setdefault(n_value, name)
+    if chained_fixups_cmd:
+        _parse_macho_chained_fixups(
+            slice_data,
+            chained_fixups_cmd[0],
+            chained_fixups_cmd[1],
+            raw_segments,
+            text_base,
+            img,
+        )
     _ = slice_off
     return img
+
+
+def _parse_macho_chained_fixups(
+    slice_data: bytes,
+    dataoff: int,
+    datasize: int,
+    raw_segments: list[tuple[str, int, int, int]],
+    text_base: int,
+    img: LoadedImage,
+) -> None:
+    """Decode LC_DYLD_CHAINED_FIXUPS binds and rebases into `img.imports` and `img.relatives`."""
+    if datasize < 28 or dataoff + datasize > len(slice_data):
+        return
+    fixups_ver, starts_off, imports_off, symbols_off, imports_cnt, imports_fmt, symbols_fmt = struct.unpack_from(
+        "<7I", slice_data, dataoff
+    )
+    if fixups_ver != 0:
+        return
+    sym_start = dataoff + symbols_off
+    sym_end = dataoff + datasize
+    if sym_start > sym_end:
+        return
+    sym_raw = slice_data[sym_start:sym_end]
+    if symbols_fmt == 1:
+        try:
+            sym_blob = zlib.decompress(sym_raw)
+        except Exception:
+            return
+    elif symbols_fmt == 0:
+        sym_blob = sym_raw
+    else:
+        return
+
+    def _read_sym(off: int) -> str:
+        if off < 0 or off >= len(sym_blob):
+            return ""
+        end = sym_blob.find(b"\x00", off)
+        if end < 0:
+            end = len(sym_blob)
+        return sym_blob[off:end].decode("utf-8", "replace")
+
+    imp_pos = dataoff + imports_off
+    imports_list: list[tuple[str, int]] = []
+    cnt = min(imports_cnt, 200000)
+    if imports_fmt == 1:  # DYLD_CHAINED_IMPORT
+        if imp_pos + cnt * 4 > len(slice_data):
+            return
+        for i in range(cnt):
+            w = struct.unpack_from("<I", slice_data, imp_pos + i * 4)[0]
+            imports_list.append((_read_sym((w >> 9) & 0x7FFFFF), 0))
+    elif imports_fmt == 2:  # DYLD_CHAINED_IMPORT_ADDEND
+        if imp_pos + cnt * 8 > len(slice_data):
+            return
+        for i in range(cnt):
+            w, addend = struct.unpack_from("<Ii", slice_data, imp_pos + i * 8)
+            imports_list.append((_read_sym((w >> 9) & 0x7FFFFF), int(addend)))
+    elif imports_fmt == 3:  # DYLD_CHAINED_IMPORT_ADDEND64
+        if imp_pos + cnt * 16 > len(slice_data):
+            return
+        for i in range(cnt):
+            w, addend = struct.unpack_from("<Qq", slice_data, imp_pos + i * 16)
+            imports_list.append((_read_sym((w >> 32) & 0xFFFFFFFF), int(addend)))
+    else:
+        return
+
+    starts_base = dataoff + starts_off
+    if starts_base + 4 > len(slice_data):
+        return
+    seg_count = struct.unpack_from("<I", slice_data, starts_base)[0]
+    for si in range(min(seg_count, 256)):
+        if starts_base + 4 + (si + 1) * 4 > len(slice_data):
+            break
+        seg_info_rel = struct.unpack_from("<I", slice_data, starts_base + 4 + si * 4)[0]
+        if seg_info_rel == 0:
+            continue
+        seg_info_pos = starts_base + seg_info_rel
+        if seg_info_pos + 22 > len(slice_data):
+            continue
+        _info_sz, page_size, ptr_fmt, seg_offset, _max_valid, page_count = struct.unpack_from(
+            "<IHHQIH", slice_data, seg_info_pos
+        )
+        if page_size == 0 or page_count == 0:
+            continue
+        if si < len(raw_segments):
+            _sname, seg_vmaddr, seg_fileoff, _seg_filesz = raw_segments[si]
+        else:
+            seg_vmaddr = text_base + seg_offset
+            seg_fileoff = seg_offset
+        starts_arr_pos = seg_info_pos + 22
+        if starts_arr_pos + page_count * 2 > len(slice_data):
+            continue
+        for pi in range(page_count):
+            ps = struct.unpack_from("<H", slice_data, starts_arr_pos + pi * 2)[0]
+            if ps == 0xFFFF:  # DYLD_CHAINED_PTR_START_NONE
+                continue
+            chain_starts: list[int] = []
+            if ps & 0x8000:  # DYLD_CHAINED_PTR_START_MULTI
+                ov_idx = ps & 0x7FFF
+                for _ in range(1024):
+                    ov_pos = starts_arr_pos + ov_idx * 2
+                    if ov_pos + 2 > len(slice_data):
+                        break
+                    sub = struct.unpack_from("<H", slice_data, ov_pos)[0]
+                    chain_starts.append(sub & 0x7FFF)
+                    if sub & 0x8000:  # DYLD_CHAINED_PTR_START_LAST
+                        break
+                    ov_idx += 1
+            else:
+                chain_starts.append(ps)
+            page_file_base = seg_fileoff + pi * page_size
+            page_vm_base = seg_vmaddr + pi * page_size
+            max_steps = (page_size // 4) + 1
+            for start_off in chain_starts:
+                cur_off = start_off
+                for _ in range(max_steps):
+                    file_pos = page_file_base + cur_off
+                    slot_va = page_vm_base + cur_off
+                    if file_pos + 8 > len(slice_data):
+                        break
+                    raw = struct.unpack_from("<Q", slice_data, file_pos)[0]
+                    if ptr_fmt in (2, 6):  # DYLD_CHAINED_PTR_64 / DYLD_CHAINED_PTR_64_OFFSET
+                        is_bind = (raw >> 63) & 1
+                        step = ((raw >> 51) & 0xFFF) * 4
+                        if is_bind:
+                            ordinal = raw & 0xFFFFFF
+                            inline_addend = (raw >> 24) & 0xFF
+                            if ordinal < len(imports_list):
+                                sym_name, sym_addend = imports_list[ordinal]
+                                if sym_name:
+                                    img.imports[slot_va] = sym_name
+                                    tot_add = sym_addend + inline_addend
+                                    if tot_add:
+                                        img.import_addends[slot_va] = tot_add
+                        else:
+                            target = raw & 0xFFFFFFFFF
+                            high8 = (raw >> 36) & 0xFF
+                            base_va = (text_base + target) if ptr_fmt == 6 else target
+                            img.relatives[slot_va] = base_va | (high8 << 56)
+                    elif ptr_fmt in (1, 7, 12):  # DYLD_CHAINED_PTR_ARM64E / _USERLAND / _USERLAND24
+                        is_auth = (raw >> 63) & 1
+                        is_bind = (raw >> 62) & 1
+                        step = ((raw >> 51) & 0x7FF) * 8
+                        if is_bind:
+                            ordinal = (raw & 0xFFFFFF) if ptr_fmt == 12 else (raw & 0xFFFF)
+                            inline_addend = 0
+                            if not is_auth:
+                                a19 = (raw >> 32) & 0x7FFFF
+                                inline_addend = a19 - (1 << 19) if (a19 & (1 << 18)) else a19
+                            if ordinal < len(imports_list):
+                                sym_name, sym_addend = imports_list[ordinal]
+                                if sym_name:
+                                    img.imports[slot_va] = sym_name
+                                    tot_add = sym_addend + inline_addend
+                                    if tot_add:
+                                        img.import_addends[slot_va] = tot_add
+                        else:
+                            if is_auth:
+                                img.relatives[slot_va] = text_base + (raw & 0xFFFFFFFF)
+                            else:
+                                target = raw & 0x7FFFFFFFFFF
+                                high8 = (raw >> 43) & 0xFF
+                                base_va = (text_base + target) if ptr_fmt in (7, 12) else target
+                                img.relatives[slot_va] = base_va | (high8 << 56)
+                    else:
+                        break
+                    if step == 0:
+                        break
+                    cur_off += step
 
 
 def load_binary(path: str | Path) -> LoadedImage:
@@ -334,20 +528,25 @@ def index_macho_cfstrings(img: LoadedImage, *, limit: int = 50000) -> list[dict[
     sec = next((s for s in img.sections if s.name == "__cfstring"), None)
     if sec is None:
         return []
+    text_seg = next((s for s in img.segments if s.name == "__TEXT"), None)
+    text_base = text_seg.vaddr if text_seg is not None else 0x100000000
     out: list[dict[str, Any]] = []
     # Each CFConstantString is 32 bytes: [isa, flags, data_ptr, length]
     count = min(sec.size // 32, limit)
     for i in range(count):
         va = sec.vaddr + i * 32
         off = sec.fileoff + i * 32
+        if off + 32 > len(img.data):
+            break
         _isa, flags, raw_ptr, length = struct.unpack_from("<QQQQ", img.data, off)
         if length > 4096:
             continue
-        str_va = decode_chained_ptr(raw_ptr)
-        raw_s = img.read_va(str_va, int(length)) if str_va else None
+        str_va = img.relatives.get(va + 16) or decode_chained_ptr(raw_ptr, image_base=text_base)
+        is_utf16 = bool(flags & 0x10)
+        byte_len = int(length) * (2 if is_utf16 else 1)
+        raw_s = img.read_va(str_va, byte_len) if str_va else None
         if raw_s is None:
             continue
-        is_utf16 = bool(flags & 0x10)
         try:
             text = raw_s.decode("utf-16-le" if is_utf16 else "utf-8", errors="replace")
         except Exception:

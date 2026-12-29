@@ -1,3 +1,28 @@
+# 2026-12-29 IDH 发版前深度代码审计修复、iOS Mach-O 离线仿真全链路补齐与 Mac 全量回归（收敛至 `v2.1.1` / `cli 2.3.1`，当前分支待合并发版）
+
+- **Native Agent & Daemon 核心修复**：
+  - `src/core/dh_thunk.m` & `src/core/dh_flow.{h,m}`：恢复 `b7e6fa1` 误删的 `const dh_hook_options *o = &g_slot_options[slot];` 消除 19 处编译阻断；新增零开销 `DHFlowHasActiveScope()` + `dh_thunk_early_post_guard()`，彻底修复暂停/过滤/禁用早退路径下 `longjmp`/异常逃逸导致的 `paused bridge accounting leaked`；`dh_thunk_list` 读取线程过滤快照改走 `thread_filter_seq` seqlock；同步修复 `src/core/dh_flow_selftest.m` `CFBridgingRetain` 限定符告警。
+  - `src/trace/qbdi_live.m`：新增 `disarm_if_matches()`（终态/淘汰时 CAS 清除 `armedSession`）与 64 槽延迟释放环 `retiredSessions[64]`，淘汰时立即释放大缓冲、延迟回收会话头，消除与无锁 `dh_live_claim`/`dh_live_control_claim` 的 UAF 竞态。
+  - `src/core/analysis.m`：修正 `arm64_is_adjacent_prologue` 位掩码（`0xFFC07FFFU == 0xA9807BFDU` + `0xFFE003E0U == 0xA9A003E0U`），消除漏判负偏移 `stp x29, x30, [sp, #-16]!` 序言；修正 `arm64_is_branch_island_veneer` `ADD` 掩码并补齐 ARM64e `BRAAZ`/`BRABZ`/`BRAA`/`BRAB` 判定。
+  - `daemon/idhjd.m`、`daemon/idh_http_listener.inc.m`、`daemon/idh_session_service.m`：将 `serveMach`/`serve`/`IDHHTTPListener` 工作并发由 `8` 提升至 `16`（`listen` backlog 同步提至 `16`），根治 `_domainRequests` 提至 `8` 后并发 8 个长请求饿死 Agent 心跳与 `agent_result` 的潜在死锁。
+  - `daemon/idh_oop_observer.inc.m`：`IDHOopScanCrypto` 增加 240B 跨 64KB 块重叠扫描缓冲防漏扫跨页 AES 密钥表/常量；`IDHOopHwWatch` 在 `oldCount == 0` 时显式调用 `task_set_exception_ports(..., MACH_PORT_NULL, ...)` 兜底解绑。
+  - `src/core/capabilities/dh_capability_events.m` & `src/core/dh_objc_ext.m`：`dh_normalize_pool_label` 通过 `dispatch_once` 缓存正则；`{type:"pointer"|"ptr"}` 拒绝负 `NSNumber`。
+- **PC 侧 `cli/src/idh/vmp_core/`、Prompts 与测试夹具修复**：
+  - `binary_loader.py` & `emu_workbench.py`：完整解析 `LC_DYLD_CHAINED_FIXUPS`（`DYLD_CHAINED_PTR_64`/`_64_OFFSET`/`_ARM64E`/`_USERLAND`/`_USERLAND24` 及 `imports_format` 1/2/3 与 `START_MULTI`）并应用 Mach-O rebase + bind（含 `___stack_chk_guard` 指向 `_TLS_BASE+0x28`）；过滤 `__PAGEZERO` 按合并分段映射消除 `MH_EXECUTE` 4GiB OOM 与偏移错误；启用 `UC_CPU_ARM64_MAX` 支持 Xcode 默认生成的 ARMv8.1 LSE 原子指令（`ldaddal` 等）；修正 `index_macho_cfstrings` UTF-16 字节长度与越界保护及 `cmdsize < 8` 防护。
+  - `emu_stubs.py`：补齐 Darwin ARM64 `svc #0x80`（`X16` + CF 错误位 ABI：`getpid`/`getuid`/`thread_selfid`/`ptrace`/`gettimeofday`/`sysctl` `KERN_PROC_PID`/`open`/`read`/`close`）、Mach-O 前导 `_` 桩匹配、`CC_SHA256`/`CC_MD5`/`usleep` 桩，修复 Darwin ARM64 `snprintf`/`vsnprintf` 栈传递变参 ABI，并修复 `_on_intr` 对非 SVC 异常（`intno != 2` 如 `brk`/`udef`）改为安全停机而非死循环。
+  - `binary_vmp.py`、`vm_handler_lifter.py`、`tracedb.py`：同步 `detect_x30_dispatchers` `sxtw`/`ldrsw`/`xN` 与尾指令边界；补齐 Stack-VM `ldp`/`stp` 双槽提升；清理 TraceDB 脚本残留 `[ADH TraceDB]` 标识。
+  - `cli/src/idh/prompts/` & `.gitattributes`：修正 `dynamic-hook-and-trace.md` 错误的 `objc_call` 描述符示例，强制 `cli/src/idh/prompts/**` LF 换行并重算 `index.json` 全部 LF SHA-256 摘要，消除 `PromptStore.update()` 校验失败。
+  - `tests/` & `tests/vmp_benchmark/`：`vmp_cc.py` 增加零依赖纯 Python FIPS-197 `_PureAES128ECB` 回退使无 `pycryptodome` 的 Mac/CI 可直接构建真机基准；同步更新 `agent_heartbeat_transport_test.py`、`agent_saturation_fixture.inc.m`、`dump_source_fence_test.py`、`objc_export_path_fixture.m`、`scope_writer_boundary_test.py` 并扩充 `tests/audit_fixes_20261229_test.py` 与 `cli/tests/test_audit_fixes_20261229.py`。
+- **版本号收敛（`v2.1.1` / `cli 2.3.1`）与验证证据**：
+  - **Windows 本地**：全量 CLI `pytest` **240 passed / 0 failed**；14 项根仓契约/架构单测 + `IDH/docs/tools/check_idh_docs.py --check`（**15/15 PASS**）；`cli/scripts/build_component.py`、`python -m build` 与 `twine check` 全绿。
+  - **远程 macOS 构建机（Xcode `iPhoneOS27.3.sdk`）**：
+    - `tests/run_pathless_host_tests.py` **11/11 PASS**（含 `heartbeat` 与 8 进程/16 worker `saturation`）；
+    - `bash tests/verify_architecture.sh` **PASS=46 / FAIL=0**；
+    - 全量原生 `Makefile` 测试（`test-hook-runtime`、`test-unwind-runtime`、`test-operation-runtime`、`test-flow-runtime`、`test-unwind-recipes`、`test-control-breakpoint-forward`、`test-http-listener`、`test-device-api`、`test-capability-contract`、`test-dlsym-redirect`、`test-webkit-probe`、`test-manager-surface`、`test-product-contract`、`test-capture-*`、`test-app-settings`、`test-updater`、`test-hook-ios-build`、`test-unwind-recipes-ios-build`、`package_lifecycle_test.py` 6/6、`scope_writer_boundary_test.py` 10/10、`objc_export_path_test.py` 156/156、`network_replace_payload_test.py` 5/5、`idh_oop_selftest` `-Wall -Wextra -Werror` macOS+iOS）**100% 全绿**；
+    - 完整双架构 `make deb` 产出 `v2.1.1` Rootless `arm64` + RootHide `arm64/arm64e` `.deb` 并通过静态轻 Loader 与 Mach 认证契约校验；
+    - `tests/vmp_benchmark/Makefile.ios` 零告警编出真实 `iPhoneOS27.3.sdk` `MH_DYLIB` 与 `MH_EXECUTE`（含 4GiB `__PAGEZERO`），在 `Arm64EmuWorkbench` 中 L1/L2/L3/L4 全部达成 **100% Oracle 逐字节一致**且自动提取全部活体 AES-128 密钥计划。
+  - **未执行范围**：当前修改保留在特性分支本地提交，**尚未**合并至 `main`、**尚未**推送 tag 或发布到 GitHub Release / PyPI / APT、**尚未**在越狱真机执行 `v2.1.1` 实机复测（待合并其他并行分支后统一验收与发版）。
+
 # 2026-12-29 IDH 架构去债与线程/GCD 队列池可观测性加固（零 unwind 前置线程池过滤 + 安全 UTF-8 线程/队列元数据 + 三端强类型参数 SSOT 契约测试；待 Mac 编译与真机复测）
 
 - **Native Agent 线程与 GCD 队列池可观测性及前置过滤（`src/core/dh_event.m`、`src/core/dh_thunk.{h,m}`、`src/core/capabilities/dh_capability_{hooks,events,catalog}.m`）**：

@@ -1,6 +1,6 @@
 # IOSDecryptHub 当前源码与实现索引
 
-当前 main 为 2.1.x 正式主线（原生 `v2.1.0` 99 项能力与仓内 `cli/` `2.3.0` 21 项 MCP 工具已正式发布，APT 源与 PyPI 同步更新）。聚合工作区先读 [IDH总索引](../../docs/INDEX.md) 与 [当前源码身份](../../docs/active-work.json)，冻结候选验收源与实机当前安装身份仍分开核对。
+当前 2.1.x 主线已收敛至待发布版本 `v2.1.1`（99 项设备总能力）与仓内 `cli/` `2.3.1`（21 项 MCP 工具，含 Mach-O Chained Fixups / Darwin `svc #0x80` / ARMv8.1 LSE 离线仿真；已通过 Windows 与远程 Mac `iPhoneOS27.3.sdk` 全量单测及双架构 `.deb` 构建，尚未合入 `main` 与发布至 APT/PyPI）。聚合工作区先读 [IDH总索引](../../docs/INDEX.md) 与 [当前源码身份](../../docs/active-work.json)，冻结候选验收源与实机当前安装身份仍分开核对。
 
 | 要查什么 | 文档与实现入口 |
 |---|---|

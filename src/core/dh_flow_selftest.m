@@ -131,7 +131,7 @@ static void function_body(void *p) {IDHFlowProbe *probe=CFBridgingRelease(p);[pr
         dispatch_source_set_registration_handler_f(source,source_registration_f);
         // Compare the same sequence with capture off/on. The forwarding slot
         // receives libdispatch's actual context instead of interpreting it.
-        dispatch_set_context(source,CFBridgingRetain(second));dispatch_set_finalizer_f(source,source_finalize_f);
+        dispatch_set_context(source,(void *)CFBridgingRetain(second));dispatch_set_finalizer_f(source,source_finalize_f);
     } else {
         dispatch_block_t event=^{source_event(run,3);};
         if(mode==14)event=dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,QOS_CLASS_UTILITY,0,event);

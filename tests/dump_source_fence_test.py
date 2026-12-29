@@ -210,6 +210,7 @@ with tempfile.TemporaryDirectory(prefix="idh-dump-source-") as temp:
         # restrictions, text/hex formatting, preview limits and file I/O run.
         files = (root / "src/core/dh_files.m").read_text()
         files = files.replace(function(files, "static NSString *dh_files_container(void)"), "extern NSString *IDHFixtureFilesContainer(void);\nstatic NSString *dh_files_container(void){return IDHFixtureFilesContainer();}")
+        files += "\n" + function((root / "src/core/log_store.m").read_text(), "NSString *DHHexFromData(")
         files += "\n" + function((root / "src/core/log_store.m").read_text(), "NSString *DHHexDumpFromData(")
         (temp / "files.m").write_text(files)
         sources.append(temp / "files.m")
