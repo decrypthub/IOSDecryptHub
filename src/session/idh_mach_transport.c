@@ -29,6 +29,7 @@ extern kern_return_t bootstrap_check_in(mach_port_t,const char *,mach_port_t *);
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -512,8 +513,19 @@ static int idh_resolve_bootstrap_state_path(char *out, size_t out_size) {
         size_t dir_len = (size_t)(hit - copy) + strlen(marker);
         if (dir_len >= sizeof(copy)) return -1;
         copy[dir_len] = '\0';
+#if IDH_ROOT_HIDE
+        // IDH-16: RootHide .jbroot-/usr/lib/IOSDecryptHub is read-only; publish ipc-bootstrap.conf in writable jbroot /var/db/idhjd-v1/.
+        char root_prefix[PATH_MAX];
+        size_t prefix_len = (size_t)(hit - copy);
+        if (prefix_len >= sizeof(root_prefix)) return -1;
+        memcpy(root_prefix, copy, prefix_len);
+        root_prefix[prefix_len] = '\0';
+        int n = snprintf(out, out_size, "%s/var/db/idhjd-v1/%s", root_prefix, IDH_BOOTSTRAP_CONF_NAME);
+        return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+#else
         int n = snprintf(out, out_size, "%s%s", copy, IDH_BOOTSTRAP_CONF_NAME);
         return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+#endif
     }
     /* Loader lives at ${PREFIX}/Library/MobileSubstrate/DynamicLibraries/<dylib>
      * (or ${PREFIX}/usr/lib/TweakInject/<dylib> in fixtures): strip 4 components. */
@@ -522,7 +534,11 @@ static int idh_resolve_bootstrap_state_path(char *out, size_t out_size) {
         if (!slash) return -1;
         *slash = '\0';
     }
+#if IDH_ROOT_HIDE
+    int n = snprintf(out, out_size, "%s/var/db/idhjd-v1/%s", copy, IDH_BOOTSTRAP_CONF_NAME);
+#else
     int n = snprintf(out, out_size, "%s/usr/lib/IOSDecryptHub/%s", copy, IDH_BOOTSTRAP_CONF_NAME);
+#endif
     return (n > 0 && (size_t)n < out_size) ? 0 : -1;
 }
 
@@ -1070,6 +1086,66 @@ static int idh_resolve_loopback_peer_kernel(uint16_t peer_port_net, uint16_t loc
     proc_path_fn ppath = (proc_path_fn)dlsym(RTLD_DEFAULT, "proc_pidpath");
     if (!pinfo || !pfdinfo || !ppath) { errno = ENOSYS; return -1; }
 
+    uint32_t loopback_net = htonl(INADDR_LOOPBACK);
+    pid_t self_pid = getpid();
+    pid_t matched_pid = 0;
+    uid_t matched_uid = 0;
+    int matches = 0;
+
+    // IDH-16: fast-path check recently verified loopback client PIDs before scanning KERN_PROC_ALL!
+    static pthread_mutex_t s_pid_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+    static pid_t s_pid_cache[32];
+    static uid_t s_uid_cache[32];
+    static unsigned s_pid_cache_count = 0;
+    pid_t cached_pids[32];
+    uid_t cached_uids[32];
+    unsigned n_cached = 0;
+    pthread_mutex_lock(&s_pid_cache_lock);
+    n_cached = s_pid_cache_count;
+    if (n_cached > 32) n_cached = 32;
+    for (unsigned ci = 0; ci < n_cached; ci++) {
+        cached_pids[ci] = s_pid_cache[ci];
+        cached_uids[ci] = s_uid_cache[ci];
+    }
+    pthread_mutex_unlock(&s_pid_cache_lock);
+
+    for (unsigned ci = 0; ci < n_cached; ci++) {
+        pid_t pid = cached_pids[ci];
+        if (pid <= 1 || pid == self_pid) continue;
+        int fd_bytes = pinfo(pid, IDH_PROC_PIDLISTFDS, 0, NULL, 0);
+        if (fd_bytes <= 0) continue;
+        size_t alloc_bytes = (size_t)fd_bytes + 16u * sizeof(struct idh_proc_fdinfo);
+        struct idh_proc_fdinfo *fds = (struct idh_proc_fdinfo *)malloc(alloc_bytes);
+        if (!fds) continue;
+        int got = pinfo(pid, IDH_PROC_PIDLISTFDS, 0, fds, (int)alloc_bytes);
+        if (got > 0) {
+            size_t nfds = (size_t)got / sizeof(struct idh_proc_fdinfo);
+            for (size_t j = 0; j < nfds; j++) {
+                if (fds[j].proc_fdtype != IDH_PROX_FDTYPE_SOCKET) continue;
+                union { struct idh_socket_fdinfo info; uint8_t pad[1024]; } sbuf;
+                memset(&sbuf, 0, sizeof(sbuf));
+                int sn = pfdinfo(pid, fds[j].proc_fd, IDH_PROC_PIDFDSOCKETINFO, &sbuf, (int)sizeof(sbuf));
+                if (sn < (int)sizeof(struct idh_socket_fdinfo)) continue;
+                const struct idh_socket_info *si = &sbuf.info.psi;
+                if (si->soi_family != AF_INET || si->soi_kind != IDH_SOCKINFO_TCP) continue;
+                const struct idh_in_sockinfo *ini = &si->soi_proto.pri_tcp.tcpsi_ini;
+                if (!(ini->insi_vflag & IDH_INI_IPV4)) continue;
+                if (ini->insi_laddr.ina_46.i46a_addr4.s_addr != loopback_net ||
+                    ini->insi_faddr.ina_46.i46a_addr4.s_addr != loopback_net) continue;
+                if ((uint16_t)ini->insi_lport == peer_port_net &&
+                    (uint16_t)ini->insi_fport == local_port_net) {
+                    matched_pid = pid;
+                    matched_uid = cached_uids[ci];
+                    matches = 1;
+                    break;
+                }
+            }
+        }
+        free(fds);
+        if (matches == 1) break;
+    }
+
+    if (matches == 0) {
     int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
     size_t proc_bytes = 0;
     if (sysctl(mib, 3, NULL, &proc_bytes, NULL, 0) != 0 || proc_bytes < sizeof(struct kinfo_proc)) {
@@ -1085,11 +1161,6 @@ static int idh_resolve_loopback_peer_kernel(uint16_t peer_port_net, uint16_t loc
         return -1;
     }
     size_t count = proc_bytes / sizeof(struct kinfo_proc);
-    uint32_t loopback_net = htonl(INADDR_LOOPBACK);
-    pid_t self_pid = getpid();
-    pid_t matched_pid = 0;
-    uid_t matched_uid = 0;
-    int matches = 0;
 
     for (size_t i = 0; i < count; i++) {
         pid_t pid = procs[i].kp_proc.p_pid;
@@ -1137,7 +1208,29 @@ static int idh_resolve_loopback_peer_kernel(uint16_t peer_port_net, uint16_t loc
         if (matches > 1) break;
     }
     free(procs);
+    }
     if (matches != 1 || matched_pid <= 1) { errno = EACCES; return -1; }
+    // Record matched PID in MRU cache
+    pthread_mutex_lock(&s_pid_cache_lock);
+    int found_slot = -1;
+    for (unsigned ci = 0; ci < s_pid_cache_count && ci < 32; ci++) {
+        if (s_pid_cache[ci] == matched_pid) { found_slot = (int)ci; break; }
+    }
+    if (found_slot < 0) {
+        if (s_pid_cache_count < 32) {
+            s_pid_cache[s_pid_cache_count] = matched_pid;
+            s_uid_cache[s_pid_cache_count] = matched_uid;
+            s_pid_cache_count++;
+        } else {
+            memmove(s_pid_cache, s_pid_cache + 1, 31 * sizeof(pid_t));
+            memmove(s_uid_cache, s_uid_cache + 1, 31 * sizeof(uid_t));
+            s_pid_cache[31] = matched_pid;
+            s_uid_cache[31] = matched_uid;
+        }
+    } else {
+        s_uid_cache[found_slot] = matched_uid;
+    }
+    pthread_mutex_unlock(&s_pid_cache_lock);
     memset(app, 0, sizeof(*app));
     app->pid = matched_pid;
     app->euid = matched_uid;
@@ -1265,6 +1358,14 @@ int IDHMachPublishBootstrapState(const char *service, const IDHLoopbackServer *l
     free(ext_sys);
 
     char tmp[PATH_MAX];
+    char parent[PATH_MAX];
+    strlcpy(parent, path, sizeof(parent));
+    char *last_slash = strrchr(parent, '/');
+    if (last_slash && last_slash != parent) {
+        *last_slash = '\0';
+        (void)mkdir(parent, 0755);
+        (void)chmod(parent, 0755);
+    }
     int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
     if (tlen <= 0 || (size_t)tlen >= sizeof(tmp)) { errno = ENAMETOOLONG; return -1; }
     (void)unlink(tmp);

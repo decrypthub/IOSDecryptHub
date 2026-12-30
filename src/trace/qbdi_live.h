@@ -46,6 +46,9 @@ NSDictionary *DHLiveControlArmVmp(int slot,unsigned maxInstructions,unsigned max
                                   uint64_t skipInsns, BOOL recordSimd, BOOL recordMem, BOOL captureCallstack,
                                   uint64_t startPc, const DHLivePcRange *pcRanges, unsigned pcRangeCount,
                                   const uint64_t *onlyPcs, unsigned onlyPcCount);
+// IDH-08: Parse optional trace_mode ("full"|"compact"|"edges"), extra_modules, extra_ranges into TLS for next Arm call.
+BOOL DHLiveSetPendingOptions(NSDictionary *args, NSString **error);
+BOOL DHLivePendingIsCompact(void);
 NSDictionary *DHLiveState(void);
 #endif
 #ifdef __cplusplus

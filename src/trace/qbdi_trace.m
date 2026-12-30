@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <time.h>
 #include <string.h>
 #include <ptrauth.h>
@@ -35,12 +36,100 @@ static uint64_t dh_trace_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+enum { DH_TRACE_MODE_FULL = 0, DH_TRACE_MODE_COMPACT = 1, DH_TRACE_MODE_EDGES = 2 };
+#define DH_TRACE_MAX_MEM 8
+
+typedef struct {
+    int traceMode;
+    char extraModules[16][128];
+    unsigned extraModuleCount;
+    DHTracePcRange extraRanges[16];
+    unsigned extraRangeCount;
+} DHTracePendingExtras;
+static __thread DHTracePendingExtras g_trace_pending_extras;
+
+static BOOL trace_parse_addr(id raw, uint64_t *out) {
+    if (!raw || !out) return NO;
+    if ([raw isKindOfClass:NSNumber.class]) { *out = [raw unsignedLongLongValue]; return YES; }
+    if ([raw isKindOfClass:NSString.class]) {
+        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!s.length) return NO;
+        const char *c = s.UTF8String; char *end = NULL;
+        unsigned long long v = strtoull(c, &end, 0);
+        if (end == c || (end && *end != '\0')) return NO;
+        *out = (uint64_t)v;
+        return YES;
+    }
+    return NO;
+}
+
+BOOL DHQBDITraceSetPendingOptions(NSDictionary *args, NSString **error) {
+    memset(&g_trace_pending_extras, 0, sizeof(g_trace_pending_extras));
+    if (!args) return YES;
+    id modeObj = args[@"trace_mode"];
+    if (modeObj != nil) {
+        if (![modeObj isKindOfClass:NSString.class]) {
+            if (error) *error = @"trace_mode must be 'full', 'compact', or 'edges'";
+            return NO;
+        }
+        NSString *m = [(NSString *)modeObj lowercaseString];
+        if ([m isEqualToString:@"full"]) g_trace_pending_extras.traceMode = DH_TRACE_MODE_FULL;
+        else if ([m isEqualToString:@"compact"]) g_trace_pending_extras.traceMode = DH_TRACE_MODE_COMPACT;
+        else if ([m isEqualToString:@"edges"]) g_trace_pending_extras.traceMode = DH_TRACE_MODE_EDGES;
+        else {
+            if (error) *error = @"trace_mode must be 'full', 'compact', or 'edges'";
+            return NO;
+        }
+    }
+    id emObj = args[@"extra_modules"];
+    if (emObj != nil) {
+        if (![emObj isKindOfClass:NSArray.class] || [(NSArray *)emObj count] > 16) {
+            if (error) *error = @"extra_modules must be an array of at most 16 image names";
+            return NO;
+        }
+        NSArray *arr = emObj;
+        for (NSUInteger i = 0; i < arr.count; i++) {
+            if (![arr[i] isKindOfClass:NSString.class] || ![(NSString *)arr[i] length]) {
+                if (error) *error = @"extra_modules entries must be non-empty strings";
+                return NO;
+            }
+            strlcpy(g_trace_pending_extras.extraModules[i], [(NSString *)arr[i] UTF8String], 128);
+        }
+        g_trace_pending_extras.extraModuleCount = (unsigned)arr.count;
+    }
+    id erObj = args[@"extra_ranges"];
+    if (erObj != nil) {
+        if (![erObj isKindOfClass:NSArray.class] || [(NSArray *)erObj count] > 16) {
+            if (error) *error = @"extra_ranges must be an array of at most 16 {start, end} objects";
+            return NO;
+        }
+        NSArray *arr = erObj;
+        for (NSUInteger i = 0; i < arr.count; i++) {
+            id item = arr[i]; uint64_t lo = 0, hi = 0;
+            if (![item isKindOfClass:NSDictionary.class] || !trace_parse_addr(item[@"start"], &lo) ||
+                !trace_parse_addr(item[@"end"], &hi) || lo >= hi) {
+                if (error) *error = @"each extra_ranges entry requires valid start < end addresses";
+                return NO;
+            }
+            g_trace_pending_extras.extraRanges[i].start = lo;
+            g_trace_pending_extras.extraRanges[i].end = hi;
+        }
+        g_trace_pending_extras.extraRangeCount = (unsigned)arr.count;
+    }
+    return YES;
+}
+
+BOOL DHQBDITracePendingIsCompact(void) {
+    return g_trace_pending_extras.traceMode != DH_TRACE_MODE_FULL;
+}
+
 #if DH_HAVE_QBDI
 
 typedef struct {
     NSMutableArray *insns;
     int             max;
     int             count;
+    int             traceMode;
     uint64_t        skipRemaining;
     uint64_t        skipped;
     uint64_t        filtered;
@@ -136,11 +225,61 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
         c->stop = "time-limit";
         return QBDI_STOP;
     }
+    if (c->traceMode != DH_TRACE_MODE_FULL) {
+        uint32_t cflags = 0;
+        if (c->traceMode == DH_TRACE_MODE_EDGES) {
+            const InstAnalysis *a = qbdi_getInstAnalysis(vm, QBDI_ANALYSIS_INSTRUCTION);
+            if (a) {
+                if (a->isBranch) cflags |= 1u;
+                if (a->isCall) cflags |= 2u;
+                if (a->isReturn) cflags |= 4u;
+                if (a->affectControlFlow) cflags |= 8u;
+            }
+            if (c->count > 0 && cflags == 0) {
+                c->filtered++;
+                return QBDI_CONTINUE;
+            }
+        }
+        size_t est = (c->recordRegs && gpr ? 840u : 48u) + (c->recordMem ? 240u : 0u);
+        if (c->count > 0 && c->estJsonBytes + est > DH_TRACE_MAX_JSON_BYTES) {
+            c->truncated = YES;
+            c->stop = "response-budget";
+            return QBDI_STOP;
+        }
+        c->estJsonBytes += est;
+        NSMutableDictionary *row = [@{@"pc": @(curPc)} mutableCopy];
+        if (cflags) row[@"flags"] = @(cflags);
+        if (c->recordRegs && gpr) {
+            uint64_t rv[16] = {
+                gpr->x0, gpr->x1, gpr->x2, gpr->x3, gpr->x4, gpr->x5, gpr->x6, gpr->x7,
+                gpr->x8, gpr->x9, gpr->x10, gpr->x11, gpr->x12, gpr->x13, gpr->x14, gpr->x15
+            };
+            uint64_t rvHi[15] = {
+                gpr->x16, gpr->x17, gpr->x18, gpr->x19, gpr->x20, gpr->x21, gpr->x22, gpr->x23,
+                gpr->x24, gpr->x25, gpr->x26, gpr->x27, gpr->x28, gpr->x29, gpr->lr
+            };
+            NSMutableArray *regs = [NSMutableArray arrayWithCapacity:16];
+            for (int ri = 0; ri < 16; ri++) [regs addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rv[ri]]];
+            NSMutableArray *regsHi = [NSMutableArray arrayWithCapacity:15];
+            for (int ri = 0; ri < 15; ri++) [regsHi addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rvHi[ri]]];
+            row[@"sp"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->sp];
+            row[@"nzcv"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->nzcv];
+            row[@"x0_x15"] = regs;
+            row[@"x16_x30"] = regsHi;
+        }
+        [c->insns addObject:row];
+        if (c->recordMem) {
+            c->lastRow = row;
+            c->lastRowPc = curPc;
+        }
+        c->count++;
+        return QBDI_CONTINUE;
+    }
     const InstAnalysis *a = qbdi_getInstAnalysis(
         vm, (AnalysisType)(QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY));
     if (a) {
-        size_t est = (c->recordRegs && gpr ? 460u : 112u)
-                   + (c->recordMem ? 210u : 0u)
+        size_t est = (c->recordRegs && gpr ? 820u : 112u)
+                   + (c->recordMem ? 240u : 0u)
                    + (a->mnemonic ? strlen(a->mnemonic) : 0u)
                    + (a->disassembly ? strlen(a->disassembly) : 0u);
         if (c->count > 0 && c->estJsonBytes + est > DH_TRACE_MAX_JSON_BYTES) {
@@ -160,12 +299,22 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
                 gpr->x0, gpr->x1, gpr->x2, gpr->x3, gpr->x4, gpr->x5, gpr->x6, gpr->x7,
                 gpr->x8, gpr->x9, gpr->x10, gpr->x11, gpr->x12, gpr->x13, gpr->x14, gpr->x15
             };
+            uint64_t rvHi[15] = {
+                gpr->x16, gpr->x17, gpr->x18, gpr->x19, gpr->x20, gpr->x21, gpr->x22, gpr->x23,
+                gpr->x24, gpr->x25, gpr->x26, gpr->x27, gpr->x28, gpr->x29, gpr->lr
+            };
             NSMutableArray *regs = [NSMutableArray arrayWithCapacity:16];
             for (int ri = 0; ri < 16; ri++) {
                 [regs addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rv[ri]]];
             }
+            NSMutableArray *regsHi = [NSMutableArray arrayWithCapacity:15];
+            for (int ri = 0; ri < 15; ri++) {
+                [regsHi addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rvHi[ri]]];
+            }
             row[@"sp"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->sp];
+            row[@"nzcv"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->nzcv];
             row[@"x0_x15"] = regs;
+            row[@"x16_x30"] = regsHi;
         }
         [c->insns addObject:row];
         if (c->recordMem) {
@@ -191,8 +340,8 @@ static VMAction dh_trace_post_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr,
         if (ma) free(ma);
         return QBDI_CONTINUE;
     }
-    NSMutableArray *marr = [NSMutableArray arrayWithCapacity:MIN(n, (size_t)2)];
-    for (size_t i = 0; i < n && marr.count < 2; i++) {
+    NSMutableArray *marr = [NSMutableArray arrayWithCapacity:MIN(n, (size_t)DH_TRACE_MAX_MEM)];
+    for (size_t i = 0; i < n && marr.count < DH_TRACE_MAX_MEM; i++) {
         if ((uint64_t)ma[i].instAddress != expectedPc) continue;
         NSString *opStr = (ma[i].type == QBDI_MEMORY_READ_WRITE) ? @"rw"
                         : ((ma[i].type & QBDI_MEMORY_WRITE) ? @"w" : @"r");
@@ -293,7 +442,10 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
     NSUInteger sretSize, uint64_t skipInsns, BOOL recordRegs, BOOL recordMem,
     uint64_t startPc, const DHTracePcRange *pcRanges, unsigned pcRangeCount,
     const uint64_t *onlyPcs, unsigned onlyPcCount) {
+    DHTracePendingExtras extras = g_trace_pending_extras;
+    memset(&g_trace_pending_extras, 0, sizeof(g_trace_pending_extras));
 #if !DH_HAVE_QBDI
+    (void)extras;
     (void)module; (void)symbol; (void)addr; (void)args; (void)argc; (void)maxInsns; (void)maxMs;
     (void)buffers; (void)sretSize; (void)skipInsns; (void)recordRegs; (void)recordMem;
     (void)startPc; (void)pcRanges; (void)pcRangeCount; (void)onlyPcs; (void)onlyPcCount;
@@ -343,7 +495,11 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
         [seen addObject:index];[ownedBuffers addObject:data];[bufferArgs addObject:index];[bufferSizes addObject:@(length)];
     }
     if (maxInsns < 1) maxInsns = 1;
-    if (maxInsns > 65536) maxInsns = 65536;
+    if (extras.traceMode != DH_TRACE_MODE_FULL) {
+        if (maxInsns > 524288) maxInsns = 524288;
+    } else {
+        if (maxInsns > 65536) maxInsns = 65536;
+    }
     if (maxMs < 50) maxMs = 50;
     if (maxMs > 30000) maxMs = 30000;
 
@@ -383,6 +539,7 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
     DHTraceCtx ctx = {0};
     ctx.insns = insns;
     ctx.max = maxInsns;
+    ctx.traceMode = extras.traceMode;
     ctx.skipRemaining = skipInsns;
     ctx.startPc = startPc;
     ctx.startedRecording = (startPc == 0);
@@ -400,9 +557,33 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
     ctx.stop = "completed";
 
     BOOL instrumented = qbdi_addInstrumentedModuleFromAddr(vm, (rword)(uintptr_t)target);
+    unsigned extraModulesAdded = 0, extraRangesAdded = 0;
     uint32_t cbId = QBDI_INVALID_EVENTID;
     BOOL memOk = YES;
     if (instrumented) {
+        if (extras.extraModuleCount > 0) {
+            uint32_t imgCount = _dyld_image_count();
+            for (unsigned mi = 0; mi < extras.extraModuleCount; mi++) {
+                NSString *needle = [@(extras.extraModules[mi]) lowercaseString];
+                for (uint32_t ii = 0; ii < imgCount; ii++) {
+                    const char *iname = _dyld_get_image_name(ii);
+                    if (!iname) continue;
+                    NSString *ip = @(iname);
+                    if ([ip.lastPathComponent.lowercaseString isEqualToString:needle] ||
+                        [ip.lowercaseString rangeOfString:needle].location != NSNotFound) {
+                        const struct mach_header *ih = _dyld_get_image_header(ii);
+                        if (ih && qbdi_addInstrumentedModuleFromAddr(vm, (rword)(uintptr_t)ih)) {
+                            extraModulesAdded++;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        for (unsigned ri = 0; ri < extras.extraRangeCount; ri++) {
+            qbdi_addInstrumentedRange(vm, (rword)extras.extraRanges[ri].start, (rword)extras.extraRanges[ri].end);
+            extraRangesAdded++;
+        }
         cbId = qbdi_addCodeCB(vm, QBDI_PREINST, dh_trace_cb, &ctx, 0);
         if (cbId != QBDI_INVALID_EVENTID && recordMem) {
             memOk = qbdi_recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) &&
@@ -482,6 +663,9 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
         @"only_pc_count": @(onlyPcCount),
         @"record_regs": @(recordRegs ? YES : NO),
         @"record_mem": @(recordMem ? YES : NO),
+        @"trace_mode": extras.traceMode == DH_TRACE_MODE_EDGES ? @"edges" : (extras.traceMode == DH_TRACE_MODE_COMPACT ? @"compact" : @"full"),
+        @"extra_modules_added": @(extraModulesAdded),
+        @"extra_ranges_added": @(extraRangesAdded),
         @"truncated": ctx.truncated ? @YES : @NO,
         @"stop_reason": ctx.stop ? @(ctx.stop) : @"completed",
         @"next_skip_insns": ctx.truncated ? @(ctx.skipped + ctx.count) : (id)[NSNull null],

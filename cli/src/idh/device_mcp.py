@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from . import __version__
@@ -22,6 +24,7 @@ _CONFIRMATION = {"type": "boolean", "description": "CLI-local confirmation of th
 
 
 _MCP_PRETTY_THRESHOLD = 4096
+_MCP_RESPONSE_BUDGET = 49152  # 48 KiB response budget guard against chat context overflow (IDH-06)
 
 
 def _validate_arguments_error(value: Any, schema: dict[str, Any], path: str = "$") -> str | None:
@@ -85,10 +88,47 @@ def _valid_arguments(value: Any, schema: dict[str, Any]) -> bool:
 
 
 def mcp_result(data: dict[str, Any], *, error: bool = False) -> dict[str, Any]:
-    compact = json.dumps(data, ensure_ascii=False)
-    text = json.dumps(data, ensure_ascii=False, indent=2) if len(compact) > _MCP_PRETTY_THRESHOLD else compact
+    compact = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    # IDH-06: compact JSON for large payloads (>4 KiB), pretty only for small replies;
+    # spill >48 KiB non-error payloads to disk so LLM chat context never overflows.
+    out_data = data
+    if not error and len(compact.encode("utf-8")) > _MCP_RESPONSE_BUDGET:
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="idh-mcp-spill-", suffix=".json", delete=False) as fp:
+                fp.write(compact)
+                spill_path = fp.name
+            summary: dict[str, Any] = {
+                "ok": data.get("ok", True),
+                "truncated": True,
+                "originalBytes": len(compact.encode("utf-8")),
+                "budgetBytes": _MCP_RESPONSE_BUDGET,
+                "spilledPath": spill_path,
+                "hint": "Response exceeded 48 KiB MCP context budget; full JSON written to spilledPath. Use offset/limit or filter parameters to paginate.",
+            }
+            for k, v in data.items():
+                if k in summary:
+                    continue
+                if isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 256):
+                    summary[k] = v
+                elif isinstance(v, list):
+                    summary[f"{k}Count"] = len(v)
+                    preview_items = []
+                    budget_left = 12000
+                    for item in v[:20]:
+                        s_item = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                        if len(s_item) > budget_left:
+                            break
+                        preview_items.append(item)
+                        budget_left -= len(s_item)
+                    if preview_items:
+                        summary[k] = preview_items
+            out_data = summary
+            compact = json.dumps(out_data, ensure_ascii=False, separators=(",", ":"))
+        except OSError:
+            pass
+    text = compact
     return {"content": [{"type": "text", "text": text}],
-            "structuredContent": data, "isError": error}
+            "structuredContent": out_data, "isError": error}
 
 
 def mcp_error(error: DeviceError) -> dict[str, Any]:
@@ -280,7 +320,61 @@ class DeviceMCPServer:
                             stop_on_error=args.get("stop_on_error", True),
                             resolve_unique_process=True,
                         )
+                        # IDH-17: enrich failed batch step errors with expectedSchema / similarOperations.
+                        for step_res in payload.get("results", []):
+                            if isinstance(step_res, dict) and step_res.get("ok") is False and isinstance(step_res.get("error"), dict):
+                                err_obj = step_res["error"]
+                                enriched = self._enrich_call_error(
+                                    DeviceError(
+                                        str(err_obj.get("code") or "error"),
+                                        str(err_obj.get("message") or ""),
+                                        err_obj.get("details"),
+                                    ),
+                                    str(step_res.get("operation") or ""),
+                                )
+                                if enriched.details is not None:
+                                    err_obj["details"] = enriched.details
                         result = mcp_result(payload, error=(payload.get("ok") is False))
+                    elif name == "idh_pull_file":
+                        if args.get("allow_mutation") is not True:
+                            raise DeviceError("mutation_confirmation_required", "Local file write requires allow_mutation=true", status=400)
+                        payload = self.application.pull_sandbox_file(
+                            args["remote_path"],
+                            args["output"],
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                            force=args.get("force", False),
+                            chunk_size=args.get("chunk_size", 262144),
+                        )
+                        result = mcp_result(payload)
+                    elif name == "idh_pull_image":
+                        if args.get("allow_mutation") is not True:
+                            raise DeviceError("mutation_confirmation_required", "Local file write requires allow_mutation=true", status=400)
+                        payload = self.application.pull_image(
+                            args["output"],
+                            image=args.get("image"),
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                            force=args.get("force", False),
+                            chunk_size=args.get("chunk_size", 262144),
+                            offset=args.get("offset", 0),
+                            size=args.get("size"),
+                            full_macho=args.get("full_macho", False),
+                        )
+                        result = mcp_result(payload)
+                    elif name == "idh_dump_memory":
+                        if args.get("allow_mutation") is not True:
+                            raise DeviceError("mutation_confirmation_required", "Local file write requires allow_mutation=true", status=400)
+                        payload = self.application.dump_memory_to_file(
+                            args["address"],
+                            args["size"],
+                            args["output"],
+                            bundle_id=args.get("bundleId"),
+                            generation=args.get("processGeneration"),
+                            force=args.get("force", False),
+                            chunk_size=args.get("chunk_size", 262144),
+                        )
+                        result = mcp_result(payload)
                     elif name == "idh_pull_trace":
                         if args.get("allow_mutation") is not True:
                             raise DeviceError("mutation_confirmation_required", "Local trace file write requires allow_mutation=true", status=400)
@@ -466,6 +560,40 @@ class DeviceMCPServer:
                     "sinceTsMs": {"type": "integer", "minimum": 0}, "untilTsMs": {"type": "integer", "minimum": 0},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_pull_file", "description": "Download a decrypted dump, spill_to_file capture, or sandbox file from the iOS App container to a local PC path (atomic write + SHA-256). Requires allow_mutation=true.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["remote_path", "output", "allow_mutation"], "properties": {
+                    "remote_path": {"type": "string", "description": "App container path (e.g. from start_dump/dump_status or spill_to_file)"},
+                    "output": {"type": "string", "description": "Local destination path on PC"},
+                    "force": {"type": "boolean", "description": "Overwrite existing local file (default false)"},
+                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 1048576, "description": "Chunk size in bytes (default 262144)"},
+                    "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
+                    "allow_mutation": _CONFIRMATION}},
+             "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_pull_image", "description": "Stream a loaded Mach-O image from live iOS process memory to a local PC file for offline vmp_* analysis/emulation. Set full_macho=true to reconstruct all readable LC_SEGMENT_64 segments (__TEXT, __DATA_CONST, __DATA, __LINKEDIT) with cryptid=0; default dumps __TEXT. Requires allow_mutation=true.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["output", "allow_mutation"], "properties": {
+                    "output": {"type": "string", "description": "Local destination Mach-O path on PC"},
+                    "image": {"type": "string", "description": "Image name or 'main' (default main)"},
+                    "full_macho": {"type": "boolean", "description": "Reconstruct full Mach-O across all LC_SEGMENT_64 segments (default false)"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Byte offset inside __TEXT when full_macho=false"},
+                    "size": {"type": "integer", "minimum": 1, "description": "Byte length when full_macho=false"},
+                    "force": {"type": "boolean", "description": "Overwrite existing local file (default false)"},
+                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 262144},
+                    "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
+                    "allow_mutation": _CONFIRMATION}},
+             "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+            {"name": "idh_dump_memory", "description": "Stream an arbitrary live memory region (up to 512 MiB) from the iOS target directly to a local PC file (atomic write + SHA-256). Requires allow_mutation=true.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["address", "size", "output", "allow_mutation"], "properties": {
+                    "address": {"type": ["string", "integer"], "description": "Start address (hex string or int)"},
+                    "size": {"type": "integer", "minimum": 1, "maximum": 536870912, "description": "Byte count (up to 512 MiB)"},
+                    "output": {"type": "string", "description": "Local destination path on PC"},
+                    "force": {"type": "boolean", "description": "Overwrite existing local file (default false)"},
+                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 262144},
+                    "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
+                    "allow_mutation": _CONFIRMATION}},
+             "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
             {"name": "idh_pull_trace", "description": "Drain all pages of a completed live/control QBDI trace (trace_live_read) into a local atomic JSONL file + .meta.json sidecar with SHA-256 so up to 65536 instructions (with registers and optional mem[]) stay on PC disk instead of flooding chat context. Requires allow_mutation=true for local file write.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["trace_id", "output", "allow_mutation"], "properties": {
@@ -494,7 +622,20 @@ class DeviceMCPServer:
 
     @staticmethod
     def _vmp_tools() -> list[dict[str, Any]]:
-        return vmp_tool_definitions(platform="ios")
+        tools = copy.deepcopy(vmp_tool_definitions(platform="ios"))
+        # IDH-01: expose optional iOS Mode-0 `pid` on live-bridge VMP tools while keeping decrypthub-vmp-core neutral.
+        pid_prop = {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 2147483647,
+            "description": "Optional iOS PID for Mode-0 out-of-process Mach memory reads (no dylib injection required)",
+        }
+        for tool in tools:
+            if tool.get("name") in {"vmp_snapshot_for_emu", "vmp_emu_run", "vmp_emu_dispatch", "vmp_emu_diff", "vmp_probe_crypto", "vmp_verify_oracle"}:
+                props = tool.get("inputSchema", {}).get("properties")
+                if isinstance(props, dict) and "pid" not in props:
+                    props["pid"] = copy.deepcopy(pid_prop)
+        return tools
 
     def _build_vmp_live_bridge(self, tool_args: dict[str, Any]) -> LiveBridge:
         bundle_id = tool_args.get("bundleId")
@@ -513,8 +654,10 @@ class DeviceMCPServer:
                     if isinstance(res, dict) and isinstance(res.get("base64"), str) and res["base64"]:
                         return base64.b64decode(res["base64"])
                 except Exception:
-                    pass
-            op_args: dict[str, Any] = {"addr": hex(va), "size": int(size), "encoding": "base64", "include_hexdump": False}
+                    if not bundle_id and not generation:
+                        return None
+            # IDH-01: read_memory strict schema requires "address" (NOT "addr")!
+            op_args: dict[str, Any] = {"address": hex(va), "size": int(size), "encoding": "base64", "include_hexdump": False}
             if isinstance(bundle_id, str) and bundle_id:
                 op_args["bundleId"] = bundle_id
             if isinstance(generation, str) and generation:

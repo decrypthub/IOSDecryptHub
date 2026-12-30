@@ -41,6 +41,10 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
     uint64_t startPc, const DHTracePcRange *pcRanges, unsigned pcRangeCount,
     const uint64_t *onlyPcs, unsigned onlyPcCount);
 
+// IDH-08: Parse optional trace_mode ("full"|"compact"|"edges"), extra_modules, extra_ranges into TLS for next trace_function call.
+BOOL DHQBDITraceSetPendingOptions(NSDictionary *args, NSString **error);
+BOOL DHQBDITracePendingIsCompact(void);
+
 // 当前切片是否实际链接 QBDI；arm64e 链接启用 QBDI_PTRAUTH 的独立构建。
 BOOL DHQBDIAvailable(void);
 

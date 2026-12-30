@@ -23,7 +23,7 @@ extern unsigned qbdi_idhNativeHandoffOption(void);
 extern int qbdi_idhSetOriginalA64Reader(int (*)(uint64_t,uint32_t *));
 #endif
 
-extern void *g_dh_thunk_orig[DH_THUNK_COUNT];
+extern void *g_dh_thunk_orig[DH_THUNK_TOTAL_COUNT];
 extern void *dh_live_control_claim(uint64_t,const DHCPUContext *);
 extern void *dh_live_control_resume(void *,const DHCPUContext *,uint64_t,unsigned);
 extern void dh_live_control_escape(void *,const char *,unsigned);
@@ -33,7 +33,7 @@ typedef struct {
     _Atomic uint64_t sequence,target;
     _Atomic uint32_t word,kind;
 } ControlBoundary;
-static ControlBoundary boundaries[DH_THUNK_COUNT];
+static ControlBoundary boundaries[DH_THUNK_TOTAL_COUNT];
 static _Atomic(DHControlSession *) owner;
 static pthread_mutex_t prepareLock=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int attempted,prepared;
@@ -56,22 +56,22 @@ static uint64_t raw(uint64_t pointer) {return (uint64_t)ptrauth_strip((void *)(u
 static uint64_t native_symbol(const char *name) {int saved=dh_in_hook;dh_in_hook=1;uint64_t pointer=raw((uint64_t)dlsym(RTLD_DEFAULT,name));dh_in_hook=saved;return pointer;}
 
 int dh_control_publish(unsigned slot,uint64_t target,unsigned kind,const uint8_t *bytes,unsigned length) {
-    if(slot>=DH_THUNK_COUNT || !bytes || length<4 || !target || target%4 || kind<DH_CONTROL_ROOT || kind>DH_CONTROL_LONGJMP)return 0;
+    if(slot>=DH_THUNK_TOTAL_COUNT || !bytes || length<4 || !target || target%4 || kind<DH_CONTROL_ROOT || kind>DH_CONTROL_LONGJMP)return 0;
     ControlBoundary *b=&boundaries[slot];uint32_t word;memcpy(&word,bytes,4);
     atomic_fetch_add_explicit(&b->sequence,1,memory_order_acq_rel);
     atomic_store_explicit(&b->target,target,memory_order_relaxed);atomic_store_explicit(&b->word,word,memory_order_relaxed);
     atomic_store_explicit(&b->kind,kind,memory_order_relaxed);atomic_fetch_add_explicit(&b->sequence,1,memory_order_release);return 1;
 }
 void dh_control_unpublish(unsigned slot) {
-    if(slot>=DH_THUNK_COUNT)return;ControlBoundary *b=&boundaries[slot];
+    if(slot>=DH_THUNK_TOTAL_COUNT)return;ControlBoundary *b=&boundaries[slot];
     atomic_fetch_add_explicit(&b->sequence,1,memory_order_acq_rel);atomic_store(&b->kind,0);atomic_store(&b->target,0);
     atomic_fetch_add_explicit(&b->sequence,1,memory_order_release);
 }
 unsigned dh_control_boundary_kind(unsigned slot) {
-    if(slot>=DH_THUNK_COUNT)return 0;return atomic_load_explicit(&boundaries[slot].kind,memory_order_acquire);
+    if(slot>=DH_THUNK_TOTAL_COUNT)return 0;return atomic_load_explicit(&boundaries[slot].kind,memory_order_acquire);
 }
 uint64_t dh_control_breakpoint_entry(uint64_t pc) {
-    for(unsigned i=0;i<DH_THUNK_COUNT;i++) {
+    for(unsigned i=0;i<DH_THUNK_TOTAL_COUNT;i++) {
         ControlBoundary *b=&boundaries[i];uint64_t before=atomic_load_explicit(&b->sequence,memory_order_acquire);
         if(!before || before&1)continue;
         unsigned kind=atomic_load_explicit(&b->kind,memory_order_relaxed);
@@ -80,7 +80,7 @@ uint64_t dh_control_breakpoint_entry(uint64_t pc) {
     return 0;
 }
 static int original_instruction(uint64_t pc,uint32_t *word) {
-    for(unsigned i=0;i<DH_THUNK_COUNT;i++) {
+    for(unsigned i=0;i<DH_THUNK_TOTAL_COUNT;i++) {
         ControlBoundary *b=&boundaries[i];uint64_t before=atomic_load_explicit(&b->sequence,memory_order_acquire);
         if(!before || before&1)continue;
         unsigned kind=atomic_load_explicit(&b->kind,memory_order_relaxed);
@@ -121,7 +121,7 @@ static void prune_spans(DHControlSession *c,uint64_t sp) {
 }
 static int checkpoint(DHControlSession *c,uint64_t pc) {
 #if DH_HAVE_QBDI
-    for(unsigned i=0;i<DH_THUNK_COUNT;i++)if(dh_control_boundary_kind(i)==DH_CONTROL_CHECKPOINT && atomic_load(&boundaries[i].target)==pc)return 1;
+    for(unsigned i=0;i<DH_THUNK_TOTAL_COUNT;i++)if(dh_control_boundary_kind(i)==DH_CONTROL_CHECKPOINT && atomic_load(&boundaries[i].target)==pc)return 1;
     char error[256]={0};dh_hook_options options;dh_thunk_options_default(&options);
     int slot=dh_thunk_install_native_boundary(pc,DH_CONTROL_CHECKPOINT,&options,"QBDI native continuation",error,sizeof(error));
     if(slot<0){gap(c,error[0]?error:"checkpoint installation failed",pc,0);return 0;}return 1;
@@ -353,6 +353,6 @@ NSDictionary *DHControlSnapshot(const DHControlSession *c) {
 }
 NSDictionary *DHControlState(void) {
     char reason[256];pthread_mutex_lock(&prepareLock);strlcpy(reason,prepareReason,sizeof(reason));pthread_mutex_unlock(&prepareLock);
-    unsigned roots=0,points=0,observers=0;for(unsigned i=0;i<DH_THUNK_COUNT;i++){unsigned kind=dh_control_boundary_kind(i);roots+=kind==DH_CONTROL_ROOT;points+=kind==DH_CONTROL_CHECKPOINT;observers+=kind==DH_CONTROL_SETJMP || kind==DH_CONTROL_LONGJMP;}
-    return @{@"prepared":@(atomic_load(&prepared)!=0),@"attempted":@(atomic_load(&attempted)!=0),@"active":@(atomic_load(&owner)!=NULL),@"reason":@(reason),@"rootScope":@"App/owned fixture code; system helpers remain native",@"retainedRoots":@(roots),@"retainedContinuations":@(points),@"jumpEntries":@(observers),@"patchesRetainedUntilRestart":@YES,@"breakpointBackend":DHControlBreakpointState()};
+    unsigned roots=0,points=0,observers=0;for(unsigned i=0;i<DH_THUNK_TOTAL_COUNT;i++){unsigned kind=dh_control_boundary_kind(i);roots+=kind==DH_CONTROL_ROOT;points+=kind==DH_CONTROL_CHECKPOINT;observers+=kind==DH_CONTROL_SETJMP || kind==DH_CONTROL_LONGJMP;}
+    return @{@"prepared":@(atomic_load(&prepared)!=0),@"attempted":@(atomic_load(&attempted)!=0),@"active":@(atomic_load(&owner)!=NULL),@"reason":@(reason),@"rootScope":@"App/owned fixture code; system helpers remain native",@"retainedRoots":@(roots),@"retainedContinuations":@(points),@"continuationCapacity":@(DH_THUNK_CONTROL_COUNT),@"jumpEntries":@(observers),@"patchesRetainedUntilRestart":@YES,@"breakpointBackend":DHControlBreakpointState()};
 }

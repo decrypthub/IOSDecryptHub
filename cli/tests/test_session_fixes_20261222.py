@@ -65,10 +65,11 @@ def test_mcp_result_pretty_prints_large_payloads_only():
     small = mcp_result({"ok": True, "count": 2})
     assert "\n" not in small["content"][0]["text"]
 
+    # IDH-06: large payloads MUST stay compact (no indent=2 bloat) to prevent LLM context overflow.
     big_payload = {"ok": True, "instructions": [{"pc": f"0x{i:x}", "disasm": "nop"} for i in range(200)]}
     big = mcp_result(big_payload)
     text = big["content"][0]["text"]
-    assert "\n" in text
+    assert "\n" not in text
     assert json.loads(text) == big_payload
 
 

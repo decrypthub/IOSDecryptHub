@@ -53,12 +53,12 @@ int dh_thunk_inline_available(void) {
 }
 
 // asm 尾调用要用的「原函数指针表」—— thunk 用 slot 索引它跳转。必须是全局符号(asm 引用)。
-void *g_dh_thunk_orig[DH_THUNK_COUNT];
+void *g_dh_thunk_orig[DH_THUNK_TOTAL_COUNT];
 
 // 需要记录返回值的槽位标记 (1 = 走 post 路径: 先调原函数, 抓到返回值再返回)。
 // 必须是全局符号, 汇编里按 slot 索引读。
-uint8_t g_dh_thunk_post[DH_THUNK_COUNT];
-uint16_t g_dh_thunk_stack_bytes[DH_THUNK_COUNT];
+uint8_t g_dh_thunk_post[DH_THUNK_TOTAL_COUNT];
+uint16_t g_dh_thunk_stack_bytes[DH_THUNK_TOTAL_COUNT];
 
 // 槽位注册表 (单调分配; 软停不回收, 硬停后退休)。
 typedef struct {
@@ -106,18 +106,19 @@ typedef struct {
     int              patched_len;
 } dh_slot_t;
 
-static dh_slot_t g_slots[DH_THUNK_COUNT];
+static dh_slot_t g_slots[DH_THUNK_TOTAL_COUNT];
 static _Atomic int g_next_slot = 0;
+static _Atomic int g_next_control_slot = DH_THUNK_COUNT;
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread const dh_hook_options *g_pending_options;
 static __thread const char *g_pending_method_label;
 
 static int dh_thunk_install_method_labeled(const char *className, const char *selector, int classMethod, const char *label);
 static __thread unsigned g_pending_control_kind;
-static dh_hook_options g_slot_options[DH_THUNK_COUNT];
-static NSDictionary *g_slot_targets[DH_THUNK_COUNT];
-static _Atomic int g_slot_published[DH_THUNK_COUNT];
-static _Atomic uint64_t g_slot_inflight[DH_THUNK_COUNT];
+static dh_hook_options g_slot_options[DH_THUNK_TOTAL_COUNT];
+static NSDictionary *g_slot_targets[DH_THUNK_TOTAL_COUNT];
+static _Atomic int g_slot_published[DH_THUNK_TOTAL_COUNT];
+static _Atomic uint64_t g_slot_inflight[DH_THUNK_TOTAL_COUNT];
 static void dh_prepare_slot_options(int slot);
 static BOOL dh_addr_is_executable(uint64_t addr);
 enum { DH_NATIVE_ADAPTERS=16 };
@@ -133,9 +134,42 @@ int dh_thunk_is_inline_patched(uint64_t address) {
     for (int i=0;i<count;i++)
         if (g_slots[i].used && g_slots[i].kind==DH_HOOK_INLINE &&
             (uint64_t)(uintptr_t)g_slots[i].target==address) { found=1;break; }
+    if (!found) {
+        int cend = atomic_load(&g_next_control_slot); if (cend > DH_THUNK_TOTAL_COUNT) cend = DH_THUNK_TOTAL_COUNT;
+        for (int i=DH_THUNK_COUNT; i<cend; i++)
+            if (g_slots[i].used && g_slots[i].kind==DH_HOOK_INLINE &&
+                (uint64_t)(uintptr_t)g_slots[i].target==address) { found=1;break; }
+    }
     for(unsigned i=0;i<g_adapter_count;i++)if((uint64_t)(uintptr_t)g_adapters[i].target==address){found=1;break;}
     pthread_mutex_unlock(&g_install_lock);
     return found;
+}
+
+unsigned dh_thunk_restore_patched_bytes_in_buffer(uint64_t runtimeAddr, uint8_t *buf, size_t len) {
+    if (!buf || len == 0 || runtimeAddr == 0) return 0;
+    uint64_t bufEnd = runtimeAddr + (uint64_t)len;
+    if (bufEnd < runtimeAddr) return 0;
+    unsigned restored = 0;
+    pthread_mutex_lock(&g_install_lock);
+    int ranges[2][2] = {
+        {0, MIN(atomic_load_explicit(&g_next_slot, memory_order_acquire), DH_THUNK_COUNT)},
+        {DH_THUNK_COUNT, MIN(atomic_load_explicit(&g_next_control_slot, memory_order_acquire), DH_THUNK_TOTAL_COUNT)},
+    };
+    for (int r = 0; r < 2; r++) {
+        for (int i = ranges[r][0]; i < ranges[r][1]; i++) {
+            dh_slot_t *s = &g_slots[i];
+            if (!s->used || s->kind != DH_HOOK_INLINE || !s->target || s->saved_len <= 0) continue;
+            uint64_t tStart = (uint64_t)(uintptr_t)ptrauth_strip(s->target, ptrauth_key_function_pointer);
+            uint64_t tEnd = tStart + (uint64_t)s->saved_len;
+            if (tEnd <= runtimeAddr || tStart >= bufEnd) continue;
+            uint64_t ovStart = tStart > runtimeAddr ? tStart : runtimeAddr;
+            uint64_t ovEnd = tEnd < bufEnd ? tEnd : bufEnd;
+            memcpy(buf + (ovStart - runtimeAddr), s->saved + (ovStart - tStart), (size_t)(ovEnd - ovStart));
+            restored++;
+        }
+    }
+    pthread_mutex_unlock(&g_install_lock);
+    return restored;
 }
 static int dh_unsafe_runtime_symbol(const char *symbol) {
     if (!symbol) return 0;
@@ -273,8 +307,90 @@ int dh_thunk_validate_options(const dh_hook_options *o, char *err, size_t errsz)
         if (!failure && o->return_type != 'v' && !dh_method_arg_type(ret)) failure = "ABI return must be void or a GPR scalar/pointer";
         if (!failure && o->return_type == 'v' && o->capture_ret_multi[0]) failure = "void ABI has no return registers to capture";
     }
+    else if ((o->has_override_return || o->override_arg_mask) && !o->allow_mutation)
+        failure = "override_return and override_args require explicit allow_mutation:true";
+    else if (o->has_override_return && o->abi_declared && o->return_type == 'v')
+        failure = "override_return cannot be used on void return ABI";
     if (failure) { if (err && errsz) snprintf(err, errsz, "%s", failure); return -1; }
     return 0;
+}
+
+static BOOL dh_parse_u64_scalar(id raw, uint64_t *out) {
+    if (!raw || !out) return NO;
+    if ([raw isKindOfClass:NSNumber.class]) {
+        *out = [raw unsignedLongLongValue];
+        return YES;
+    }
+    if ([raw isKindOfClass:NSString.class]) {
+        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!s.length) return NO;
+        const char *c = s.UTF8String; char *end = NULL;
+        unsigned long long v = strtoull(c, &end, 0);
+        if (end == c || (end && *end != '\0')) return NO;
+        *out = (uint64_t)v;
+        return YES;
+    }
+    return NO;
+}
+
+BOOL dh_thunk_parse_extended_options(NSDictionary *args, dh_hook_options *o, NSString **error) {
+    if (!args || !o) return YES;
+    for (NSString *key in @[@"capture_full_regs", @"capture_simd", @"allow_mutation"]) {
+        id v = args[key];
+        if (v && (![v isKindOfClass:NSNumber.class] || ([v doubleValue] != 0 && [v doubleValue] != 1))) {
+            if (error) *error = [key stringByAppendingString:@" must be a boolean"];
+            return NO;
+        }
+    }
+    o->capture_full_regs = [args[@"capture_full_regs"] boolValue] ? 1 : 0;
+    o->capture_simd = [args[@"capture_simd"] boolValue] ? 1 : 0;
+    o->allow_mutation = [args[@"allow_mutation"] boolValue] ? 1 : 0;
+    if (args[@"override_return"] != nil) {
+        if (!o->allow_mutation) {
+            if (error) *error = @"override_return requires explicit allow_mutation:true";
+            return NO;
+        }
+        uint64_t val = 0;
+        if (!dh_parse_u64_scalar(args[@"override_return"], &val)) {
+            if (error) *error = @"override_return must be an integer, boolean, or hex/decimal string";
+            return NO;
+        }
+        o->has_override_return = 1;
+        o->override_return_val = val;
+    }
+    if (args[@"override_args"] != nil) {
+        if (!o->allow_mutation) {
+            if (error) *error = @"override_args requires explicit allow_mutation:true";
+            return NO;
+        }
+        if (![args[@"override_args"] isKindOfClass:NSDictionary.class]) {
+            if (error) *error = @"override_args must be an object mapping x0..x7 to integer/hex values";
+            return NO;
+        }
+        NSDictionary *oa = args[@"override_args"];
+        for (id k in oa) {
+            if (![k isKindOfClass:NSString.class]) {
+                if (error) *error = @"override_args keys must be x0..x7";
+                return NO;
+            }
+            NSString *ks = [(NSString *)k lowercaseString];
+            if ([ks hasPrefix:@"x"]) ks = [ks substringFromIndex:1];
+            char *end = NULL;
+            long idx = strtol(ks.UTF8String, &end, 10);
+            if (!end || *end != '\0' || idx < 0 || idx > 7) {
+                if (error) *error = @"override_args keys must be x0..x7";
+                return NO;
+            }
+            uint64_t val = 0;
+            if (!dh_parse_u64_scalar(oa[k], &val)) {
+                if (error) *error = [NSString stringWithFormat:@"override_args[%@] must be an integer or hex string", k];
+                return NO;
+            }
+            o->override_arg_mask |= (uint8_t)(1u << idx);
+            o->override_args[idx] = val;
+        }
+    }
+    return YES;
 }
 
 int dh_thunk_install_configured(dh_hook_kind kind, const char *owner, const char *name,
@@ -292,7 +408,7 @@ int dh_thunk_install_configured(dh_hook_kind kind, const char *owner, const char
             "Hook the calling function or pass allow_hot_libc:true if strictly necessary.", name ?: "");
         return -6;
     }
-    int post = options->capture_return || options->capture_after || options->capture_ret_multi[0];
+    int post = options->capture_return || options->capture_after || options->capture_ret_multi[0] || options->has_override_return;
     if (kind == DH_HOOK_METHOD && post && !options->fixed_abi) {
         if (err && errsz) snprintf(err, errsz, "method post ABI requires post_abi=fixed-nonvariadic; runtime metadata does not identify variadic methods");
         return -6;
@@ -384,13 +500,13 @@ static void dh_prepare_slot_options(int slot) {
     strlcpy(s->thread_name, o->thread_name, sizeof(s->thread_name));
     strlcpy(s->exclude_thread_name, o->exclude_thread_name, sizeof(s->exclude_thread_name));
     atomic_store_explicit(&s->thread_filter_seq, 0, memory_order_release);
-    g_dh_thunk_post[slot] = o->capture_return || o->capture_after || o->capture_ret_multi[0];
+    g_dh_thunk_post[slot] = o->capture_return || o->capture_after || o->capture_ret_multi[0] || o->has_override_return;
     g_dh_thunk_stack_bytes[slot] = s->method_stack_bytes;
     g_slot_targets[slot] = DHTargetIdentity(s->target ?: g_dh_thunk_orig[slot]);
 }
 
 NSDictionary *dh_thunk_metadata(int slot) {
-    if (slot < 0 || slot >= DH_THUNK_COUNT || !g_slots[slot].used) return @{};
+    if (slot < 0 || slot >= DH_THUNK_TOTAL_COUNT || !g_slots[slot].used) return @{};
     dh_slot_t *s = &g_slots[slot];
     BOOL known = s->kind == DH_HOOK_METHOD || g_slot_options[slot].abi_declared;
     BOOL post = known && s->method_simple_gpr && s->method_arg_count <= 32 &&
@@ -429,7 +545,7 @@ __asm__(
 "_dh_thunk_table:\n"
 ".cfi_startproc\n"
 ".set _dht_idx, 0\n"
-".rept 256\n"
+".rept 768\n"
 ".cfi_def_cfa sp, 0\n"
 "  stp x16, x17, [sp, #-16]!\n"
 ".cfi_def_cfa_offset 16\n"
@@ -753,7 +869,7 @@ static inline void *dh_slot_addr(int i) { (void)i; return NULL; }
 static inline IMP dh_slot_imp(int i) { (void)i; return NULL; }
 #define DH_THUNK_ARM64 0
 #endif
-uint64_t dh_thunk_native_context_entry(unsigned slot){return slot<DH_THUNK_COUNT && dh_slot_addr((int)slot)?(uint64_t)dh_slot_addr((int)slot)+4:0;}
+uint64_t dh_thunk_native_context_entry(unsigned slot){return slot<DH_THUNK_TOTAL_COUNT && dh_slot_addr((int)slot)?(uint64_t)dh_slot_addr((int)slot)+4:0;}
 
 // 线程内重入保护: 处理器会调 Foundation(可能再触发被 hook 的底层函数), 用 TLS 标志防无限递归。
 static __thread int g_in_thunk = 0;
@@ -1276,7 +1392,7 @@ static uint64_t dh_thunk_early_post_guard(uint64_t slot, uint64_t caller_sp, con
 // token 存在每次汇编帧中。递归、嵌套、同一线程复用均不靠文本/TID 猜配对。
 uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint64_t lr, const DHCPUContext *full) {
     int savedErrno=errno;
-    if (slot >= DH_THUNK_COUNT) return 0;
+    if (slot >= DH_THUNK_TOTAL_COUNT) return 0;
     dh_slot_t *s = &g_slots[slot];
     if (g_in_thunk) {if(g_dh_thunk_post[slot])atomic_fetch_add(&g_slot_inflight[slot],1);return 0;}
     // Filter out self-calls from decrypt_helper.dylib on fishhook import hooks
@@ -1299,41 +1415,57 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
         dh_in_hook=savedInternal;errno=savedErrno;return guard;
     }
     const dh_hook_options *o = &g_slot_options[slot];
+    BOOL hasArgFilter = (o->arg_contains[0] != '\0');
     uint64_t maxHits = atomic_load_explicit(&s->max_hits, memory_order_relaxed);
     unsigned int sampleEvery = atomic_load_explicit(&s->sample_every, memory_order_relaxed);
     if (sampleEvery == 0) sampleEvery = 1;
-    uint64_t hits = atomic_fetch_add_explicit(&s->hits, 1, memory_order_relaxed) + 1;
-    uint64_t baseline = atomic_load_explicit(&s->hits_baseline, memory_order_relaxed);
-    uint64_t hitsSince = hits >= baseline ? (hits - baseline) : hits;
-    if (maxHits > 0 && hitsSince > maxHits) {
-        if (atomic_exchange_explicit(&s->enabled, 0, memory_order_acq_rel) == 1) {
-            atomic_store_explicit(&s->auto_paused, 1, memory_order_release);
-            g_in_thunk = 1;
-            @autoreleasepool {
-                DHLogEntry *pe = [DHLogEntry new];
-                pe.category = DHCategoryOther;
-                pe.algorithm = @"hook-state";
-                pe.operation = @(s->name);
-                pe.eventPayload = @{
-                    @"reason": @"max_hits_reached",
-                    @"slot": @(slot),
-                    @"maxHits": @(maxHits),
-                    @"hitsSinceInstall": @(maxHits),
-                    @"partial": @YES,
-                    @"autoPaused": @YES,
-                };
-                pe.detail = [NSString stringWithFormat:@"slot=%llu auto-paused after max_hits=%llu (partial=true)", slot, maxHits];
-                pe.timestamp = DHTimestampNow();
-                [[DHLogStore shared] append:pe];
+    uint64_t hitsSince = 0;
+    if (!hasArgFilter) {
+        uint64_t hits = atomic_fetch_add_explicit(&s->hits, 1, memory_order_relaxed) + 1;
+        uint64_t baseline = atomic_load_explicit(&s->hits_baseline, memory_order_relaxed);
+        hitsSince = hits >= baseline ? (hits - baseline) : hits;
+        if (maxHits > 0 && hitsSince > maxHits) {
+            if (atomic_exchange_explicit(&s->enabled, 0, memory_order_acq_rel) == 1) {
+                atomic_store_explicit(&s->auto_paused, 1, memory_order_release);
+                g_in_thunk = 1;
+                @autoreleasepool {
+                    DHLogEntry *pe = [DHLogEntry new];
+                    pe.category = DHCategoryOther;
+                    pe.algorithm = @"hook-state";
+                    pe.operation = @(s->name);
+                    pe.eventPayload = @{
+                        @"reason": @"max_hits_reached",
+                        @"slot": @(slot),
+                        @"maxHits": @(maxHits),
+                        @"hitsSinceInstall": @(maxHits),
+                        @"partial": @YES,
+                        @"autoPaused": @YES,
+                    };
+                    pe.detail = [NSString stringWithFormat:@"slot=%llu auto-paused after max_hits=%llu (partial=true)", slot, maxHits];
+                    pe.timestamp = DHTimestampNow();
+                    [[DHLogStore shared] append:pe];
+                }
+                g_in_thunk = 0;
             }
-            g_in_thunk = 0;
+            uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
+            dh_in_hook=savedInternal; errno=savedErrno; return guard;
         }
-        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
-        dh_in_hook=savedInternal; errno=savedErrno; return guard;
+        if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
+            uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
+            dh_in_hook=savedInternal; errno=savedErrno; return guard;
+        }
     }
-    if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
-        uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
-        dh_in_hook=savedInternal; errno=savedErrno; return guard;
+    // Apply declarative argument overrides before forwarding when enabled & allow_mutation=true (IDH-14).
+    // Capture original entry registers first for event reporting.
+    uint64_t origEntryGpr[9];
+    memcpy(origEntryGpr, gpr, sizeof(origEntryGpr));
+    if (o->allow_mutation && o->override_arg_mask) {
+        for (int k = 0; k < 8; k++) {
+            if (o->override_arg_mask & (1u << k)) {
+                gpr[k] = o->override_args[k];
+                if (full) ((DHCPUContext *)full)->x[k] = o->override_args[k];
+            }
+        }
     }
     if ([DHLogStore shared].paused) {
         uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
@@ -1358,14 +1490,26 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
     __block uint64_t retToken = guard;
     @autoreleasepool {
         NSMutableDictionary *regs = [NSMutableDictionary dictionary];
-        for (int i = 0; i < 9; i++) regs[[NSString stringWithFormat:@"x%d", i]] = dh_hex_u64(gpr[i]);
+        if (o->capture_full_regs && full) {
+            for (int i = 0; i < 29; i++) regs[[NSString stringWithFormat:@"x%d", i]] = dh_hex_u64(i < 9 ? origEntryGpr[i] : full->x[i]);
+            regs[@"fp"] = dh_hex_u64(full->x[29]);
+            regs[@"lr"] = dh_hex_u64(full->x[30]);
+            regs[@"sp"] = dh_hex_u64(full->sp);
+            regs[@"nzcv"] = dh_hex_u64(full->nzcv);
+            regs[@"fpcr"] = dh_hex_u64(full->fpcr);
+            regs[@"fpsr"] = dh_hex_u64(full->fpsr);
+        } else {
+            for (int i = 0; i < 9; i++) regs[[NSString stringWithFormat:@"x%d", i]] = dh_hex_u64(origEntryGpr[i]);
+        }
         NSMutableArray *args = [NSMutableArray array], *memory = [NSMutableArray array];
-        NSMutableString *detail = [NSMutableString stringWithFormat:@"slot=%llu hits=%llu\ncaller_lr=0x%llx caller_sp=0x%llx\n", slot, hitsSince, lr, caller_sp];
+        uint64_t previewHits = hasArgFilter ? (atomic_load_explicit(&s->hits, memory_order_relaxed) + 1) : hitsSince;
+        NSMutableString *detail = [NSMutableString stringWithFormat:@"slot=%llu hits=%llu\ncaller_lr=0x%llx caller_sp=0x%llx\n", slot, previewHits, lr, caller_sp];
         unsigned registerCount = s->kind == DH_HOOK_METHOD ? 6 : 8;
         unsigned firstRegister = s->kind == DH_HOOK_METHOD ? 2 : 0;
         uint8_t stack[256]; vm_size_t got = 0;
         if (s->method_simple_gpr && s->method_stack_bytes)
             vm_read_overwrite(mach_task_self(), (vm_address_t)caller_sp, s->method_stack_bytes, (vm_address_t)stack, &got);
+        BOOL wantDescribe = atomic_load_explicit(&s->describe_args, memory_order_relaxed) != 0;
         if (s->method_simple_gpr) {
             for (unsigned i = 0; i < s->method_arg_count && i < 32; i++) {
                 const char *type = s->argument_types[i];
@@ -1373,7 +1517,7 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                 BOOL readable = YES;
                 NSDictionary *location;
                 if (i < registerCount) {
-                    value = gpr[i + firstRegister];
+                    value = origEntryGpr[i + firstRegister];
                     location = @{@"kind": @"register", @"name": [NSString stringWithFormat:@"x%u", i + firstRegister]};
                 } else {
                     unsigned offset = s->method_stack_args[i - registerCount].offset;
@@ -1387,24 +1531,148 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                 if (readable) {
                     arg[@"value"] = dh_hex_u64(value);
                     [detail appendFormat:@"arg%u=%@\n", i, arg[@"value"]];
-                    if (atomic_load_explicit(&s->describe_args, memory_order_relaxed) && dh_method_arg_type(type) == 2) {
-                        NSDictionary *object = nil;
-                        int descMax = atomic_load_explicit(&s->describe_max_bytes, memory_order_relaxed);
-                        if (descMax < 1 || descMax > DH_THUNK_DESCRIBE_MAX) descMax = o->describe_max_bytes;
-                        // 类型编码已确认是对象(@/#), 走 trusted 路径, 避免在命中线程 realize 全类表。
-                        NSString *description = dh_describe_arg(value, &object, YES, descMax, o->describe_depth,
-                                                                (int)slot, hitsSince, @"entry", o->spill_to_file != 0);
-                        if (object) arg[@"object"] = object;
-                        if (description.length) [detail appendFormat:@"  arg%u = %@\n", i, description];
+                    if (wantDescribe) {
+                        if (dh_method_arg_type(type) == 2) {
+                            NSDictionary *object = nil;
+                            int descMax = atomic_load_explicit(&s->describe_max_bytes, memory_order_relaxed);
+                            if (descMax < 1 || descMax > DH_THUNK_DESCRIBE_MAX) descMax = o->describe_max_bytes;
+                            NSString *description = dh_describe_arg(value, &object, YES, descMax, o->describe_depth,
+                                                                    (int)slot, previewHits, @"entry", o->spill_to_file != 0);
+                            if (object) arg[@"object"] = object;
+                            if (description.length) [detail appendFormat:@"  arg%u = %@\n", i, description];
+                        } else if (type[0] == '^' || type[0] == '*') {
+                            NSString *cstr = dh_describe_cstr(value);
+                            if (cstr.length) {
+                                arg[@"cstr"] = cstr;
+                                [detail appendFormat:@"  arg%u(cstr) = \"%@\"\n", i, cstr];
+                            }
+                        }
                     }
                 }
                 [args addObject:arg];
             }
+        } else if (wantDescribe) {
+            // IDH-09: Wire dh_describe_cstr for native hook_import / hook_inline without explicit ABI.
+            for (unsigned i = 0; i < 4; i++) {
+                NSString *cstr = dh_describe_cstr(origEntryGpr[i]);
+                if (cstr.length) {
+                    [args addObject:@{
+                        @"index": @(i),
+                        @"location": @{@"kind": @"register", @"name": [NSString stringWithFormat:@"x%u", i]},
+                        @"value": dh_hex_u64(origEntryGpr[i]),
+                        @"cstr": cstr,
+                        @"status": @"captured",
+                    }];
+                    [detail appendFormat:@"  x%u(cstr) = \"%@\"\n", i, cstr];
+                }
+            }
         }
+        // IDH-09: Capture entry memory windows BEFORE evaluating arg_contains so native hooks
+        // can filter against captured buffer text/hex and unmatched hits never consume max_hits.
+        NSMutableDictionary *memMeta = [NSMutableDictionary dictionary];
+        NSData *capturedInputData = nil;
+        if (o->ptr_arg >= 0) {
+            int capMax = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
+            if (capMax < 1 || capMax > DH_THUNK_CAPTURE_MAX) capMax = o->max_bytes;
+            uint64_t requested = o->len_arg >= 0 ? origEntryGpr[o->len_arg] : (uint64_t)capMax;
+            NSDictionary *window = dh_window(origEntryGpr[o->ptr_arg], requested, capMax,
+                o->capture_after ? @"leave" : @"entry", [NSString stringWithFormat:@"x%d", o->ptr_arg], o->capture_after);
+            [memory addObject:window];
+            NSUInteger capLen = [window[@"capturedLength"] unsignedIntegerValue];
+            BOOL isTrunc = [window[@"truncated"] boolValue];
+            memMeta[@"captureLogicalLength"] = @(requested);
+            memMeta[@"captureCapturedLength"] = @(capLen);
+            memMeta[@"captureTruncated"] = @(isTrunc);
+            if (detail.length && ![detail hasSuffix:@"\n"]) [detail appendString:@"\n"];
+            if (!o->capture_after) {
+                capturedInputData = DHDataFromHex(window[@"hex"]);
+                [detail appendFormat:@"capture_memory x%d @%@ captured=%luB / logical_len=%lluB (cap=%dB%@)\n",
+                 o->ptr_arg, window[@"address"] ?: @"0x0", (unsigned long)capLen, requested, capMax,
+                 isTrunc ? @", TRUNCATED" : @""];
+            } else {
+                [detail appendFormat:@"capture_memory x%d @%@ logical_len=%lluB (deferred until return, cap=%dB)\n",
+                 o->ptr_arg, window[@"address"] ?: @"0x0", requested, capMax];
+            }
+        }
+        uint64_t entryAllRegsBuf[29];
+        if (full) {
+            memcpy(entryAllRegsBuf, full->x, sizeof(entryAllRegsBuf));
+            memcpy(entryAllRegsBuf, origEntryGpr, sizeof(origEntryGpr));
+        }
+        const uint64_t *entryAllRegs = full ? entryAllRegsBuf : origEntryGpr;
+        int entryRegCount = full ? 29 : 9;
+        char activeMulti[96] = {0};
+        BOOL hasMulti = NO;
+        int v0 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
+        if (v0 == 0) {
+            if (o->capture_multi[0]) {
+                strlcpy(activeMulti, o->capture_multi, sizeof(activeMulti));
+                hasMulti = YES;
+            }
+        } else {
+            for (int tries = 0; tries < 3; tries++) {
+                int v1 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
+                if (v1 & 1) continue;
+                strlcpy(activeMulti, s->capture_multi, sizeof(activeMulti));
+                // ARM64 seqlock acquire fence: prevent strlcpy loads from floating past v2 check (IDH-09).
+                atomic_thread_fence(memory_order_acquire);
+                int v2 = atomic_load_explicit(&s->capture_multi_ready, memory_order_relaxed);
+                if (v1 == v2) { hasMulti = (activeMulti[0] != 0); break; }
+                activeMulti[0] = 0;
+            }
+        }
+        int multiCap = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
+        if (multiCap < 1 || multiCap > DH_THUNK_CAPTURE_MAX) multiCap = o->max_bytes;
+        if (hasMulti) dh_add_windows(memory, activeMulti, entryAllRegs, entryRegCount, multiCap, @"entry", detail, @"win");
+
         BOOL matchedFilter = YES;
-        if (o->arg_contains[0]) {
+        if (hasArgFilter) {
             NSString *needle = @(o->arg_contains);
             matchedFilter = ([detail rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound);
+            if (!matchedFilter && memory.count > 0) {
+                for (NSDictionary *win in memory) {
+                    NSString *hex = [win[@"hex"] isKindOfClass:NSString.class] ? win[@"hex"] : nil;
+                    if (!hex.length) continue;
+                    if ([hex rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        matchedFilter = YES; break;
+                    }
+                    NSData *raw = DHDataFromHex(hex.length > 8192 ? [hex substringToIndex:8192] : hex);
+                    if (raw.length) {
+                        NSString *ascii = [[NSString alloc] initWithData:raw encoding:NSISOLatin1StringEncoding];
+                        if (ascii && [ascii rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                            matchedFilter = YES; break;
+                        }
+                    }
+                }
+            }
+            if (!matchedFilter) {
+                atomic_fetch_add_explicit(&s->filtered_hits, 1, memory_order_relaxed);
+            } else {
+                // Only matched hits count against max_hits / sample_every when arg_contains is active (IDH-09).
+                uint64_t hits = atomic_fetch_add_explicit(&s->hits, 1, memory_order_relaxed) + 1;
+                uint64_t baseline = atomic_load_explicit(&s->hits_baseline, memory_order_relaxed);
+                hitsSince = hits >= baseline ? (hits - baseline) : hits;
+                if (maxHits > 0 && hitsSince > maxHits) {
+                    if (atomic_exchange_explicit(&s->enabled, 0, memory_order_acq_rel) == 1) {
+                        atomic_store_explicit(&s->auto_paused, 1, memory_order_release);
+                        DHLogEntry *pe = [DHLogEntry new];
+                        pe.category = DHCategoryOther;
+                        pe.algorithm = @"hook-state";
+                        pe.operation = @(s->name);
+                        pe.eventPayload = @{
+                            @"reason": @"max_hits_reached", @"slot": @(slot),
+                            @"maxHits": @(maxHits), @"hitsSinceInstall": @(maxHits),
+                            @"partial": @YES, @"autoPaused": @YES,
+                        };
+                        pe.detail = [NSString stringWithFormat:@"slot=%llu auto-paused after max_hits=%llu (partial=true)", slot, maxHits];
+                        pe.timestamp = DHTimestampNow();
+                        [[DHLogStore shared] append:pe];
+                    }
+                    matchedFilter = NO;
+                } else if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
+                    matchedFilter = NO;
+                }
+            }
         }
         if (matchedFilter) {
             DHCallContext call = dh_call_begin(g_dh_thunk_post[slot], DHMonotonicNS());
@@ -1417,57 +1685,32 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             e.algorithm = s->kind == DH_HOOK_METHOD ? @"objc-hook" : s->kind == DH_HOOK_INLINE ? @"inline-hook" : @"import-hook";
             e.operation = @(s->name);
             NSMutableDictionary *evtCtx = [dh_function_context(e, (int)slot, call, @"entry") mutableCopy];
-            if (o->ptr_arg >= 0) {
-                int capMax = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
-                if (capMax < 1 || capMax > DH_THUNK_CAPTURE_MAX) capMax = o->max_bytes;
-                uint64_t requested = o->len_arg >= 0 ? gpr[o->len_arg] : (uint64_t)capMax;
-                NSDictionary *window = dh_window(gpr[o->ptr_arg], requested, capMax,
-                    o->capture_after ? @"leave" : @"entry", [NSString stringWithFormat:@"x%d", o->ptr_arg], o->capture_after);
-                [memory addObject:window];
-                NSUInteger capLen = [window[@"capturedLength"] unsignedIntegerValue];
-                BOOL isTrunc = [window[@"truncated"] boolValue];
-                evtCtx[@"captureLogicalLength"] = @(requested);
-                evtCtx[@"captureCapturedLength"] = @(capLen);
-                evtCtx[@"captureTruncated"] = @(isTrunc);
-                if (detail.length && ![detail hasSuffix:@"\n"]) [detail appendString:@"\n"];
-                if (!o->capture_after) {
-                    e.input = DHDataFromHex(window[@"hex"]);
-                    [detail appendFormat:@"capture_memory x%d @%@ captured=%luB / logical_len=%lluB (cap=%dB%@)\n",
-                     o->ptr_arg, window[@"address"] ?: @"0x0", (unsigned long)capLen, requested, capMax,
-                     isTrunc ? @", TRUNCATED" : @""];
-                } else {
-                    [detail appendFormat:@"capture_memory x%d @%@ logical_len=%lluB (deferred until return, cap=%dB)\n",
-                     o->ptr_arg, window[@"address"] ?: @"0x0", requested, capMax];
-                }
-            }
+            if (memMeta.count) [evtCtx addEntriesFromDictionary:memMeta];
+            if (capturedInputData) e.input = capturedInputData;
             e.eventContext = evtCtx;
-            const uint64_t *entryAllRegs = full ? full->x : gpr;
-            int entryRegCount = full ? 29 : 9;
-            char activeMulti[96] = {0};
-            BOOL hasMulti = NO;
-            int v0 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
-            if (v0 == 0) {
-                if (o->capture_multi[0]) {
-                    strlcpy(activeMulti, o->capture_multi, sizeof(activeMulti));
-                    hasMulti = YES;
-                }
-            } else {
-                for (int tries = 0; tries < 3; tries++) {
-                    int v1 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
-                    if (v1 & 1) continue;
-                    strlcpy(activeMulti, s->capture_multi, sizeof(activeMulti));
-                    int v2 = atomic_load_explicit(&s->capture_multi_ready, memory_order_acquire);
-                    if (v1 == v2) { hasMulti = (activeMulti[0] != 0); break; }
-                    activeMulti[0] = 0;
-                }
-            }
-            int multiCap = atomic_load_explicit(&s->capture_max_bytes, memory_order_relaxed);
-            if (multiCap < 1 || multiCap > DH_THUNK_CAPTURE_MAX) multiCap = o->max_bytes;
-            if (hasMulti) dh_add_windows(memory, activeMulti, entryAllRegs, entryRegCount, multiCap, @"entry", detail, @"win");
-            e.eventPayload = @{@"rawRegisters": regs, @"arguments": args, @"memory": memory,
+            NSMutableDictionary *payload = [@{
+                @"rawRegisters": regs, @"arguments": args, @"memory": memory,
                 @"caller": @{@"lr": dh_hex_u64(lr), @"sp": dh_hex_u64(caller_sp)},
-                @"stack":DHStackDictionary(&captureStack),
-                @"abi": dh_thunk_metadata((int)slot)[@"abi"]};
+                @"stack": DHStackDictionary(&captureStack),
+                @"abi": dh_thunk_metadata((int)slot)[@"abi"],
+            } mutableCopy];
+            if (o->capture_simd && full) {
+                NSMutableArray *simd = [NSMutableArray arrayWithCapacity:32];
+                for (unsigned qi = 0; qi < 32; qi++) {
+                    [simd addObject:[NSString stringWithFormat:@"%016llx%016llx",
+                        (uint64_t)(full->q[qi] >> 64), (uint64_t)full->q[qi]]];
+                }
+                payload[@"simd"] = simd;
+            }
+            if (o->allow_mutation && o->override_arg_mask) {
+                NSMutableDictionary *ov = [NSMutableDictionary dictionary];
+                for (int k = 0; k < 8; k++) {
+                    if (o->override_arg_mask & (1u << k)) ov[[NSString stringWithFormat:@"x%d", k]] = dh_hex_u64(o->override_args[k]);
+                }
+                payload[@"overriddenArgs"] = ov;
+                [detail appendFormat:@"override_args applied: %@\n", ov];
+            }
+            e.eventPayload = payload;
             e.detail = detail;
             e.callStack = [NSString stringWithFormat:@"Direct caller (unsymbolicated): %@",dh_hex_u64(lr)];
             e.timestamp = DHTimestampNow();
@@ -1482,31 +1725,43 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
                            uint64_t *entry_regs, uint64_t token) {
     int savedErrno=errno;
     (void)orig;
-    if (slot >= DH_THUNK_COUNT) return;
+    if (slot >= DH_THUNK_TOTAL_COUNT) return;
     DHFlowGuardEnd(token);
     atomic_fetch_sub_explicit(&g_slot_inflight[slot], 1, memory_order_relaxed);
     DHCallContext call = dh_call_end(token); // 软停/暂停后也必须弹出，不能污染后续调用。
     dh_slot_t *s = &g_slots[slot];
-    if (!token || (token>>63) || !atomic_load_explicit(&s->enabled, memory_order_acquire) || g_in_thunk) {errno=savedErrno;return;}
+    const dh_hook_options *o = &g_slot_options[slot];
+    BOOL enabledNow = atomic_load_explicit(&s->enabled, memory_order_acquire) != 0;
+    uint64_t originalRet0 = regs[0];
+    BOOL didOverrideRet = NO;
+    if (enabledNow && o->allow_mutation && o->has_override_return) {
+        regs[0] = o->override_return_val;
+        didOverrideRet = YES;
+    }
+    if (!token || (token>>63) || !enabledNow || g_in_thunk) {errno=savedErrno;return;}
     g_in_thunk = 1;
     int savedInternal=dh_in_hook; dh_in_hook=1;
     @autoreleasepool {
-        const dh_hook_options *o = &g_slot_options[slot];
         DHLogEntry *e = [DHLogEntry new]; e.category = DHCategoryOther;
         e.algorithm = s->kind == DH_HOOK_METHOD ? @"objc-hook" : s->kind == DH_HOOK_INLINE ? @"inline-hook" : @"import-hook";
         e.operation = @(s->name);
         NSMutableArray *memory = [NSMutableArray array];
-        NSMutableDictionary *value = [@{@"type": @(s->return_type), @"requested": @(o->capture_return),
-            @"available": @(o->capture_return && s->return_type[0] != 'v')} mutableCopy];
+        NSMutableDictionary *value = [@{@"type": @(s->return_type), @"requested": @(o->capture_return || didOverrideRet),
+            @"available": @((o->capture_return || didOverrideRet) && s->return_type[0] != 'v')} mutableCopy];
+        if (didOverrideRet) {
+            value[@"originalValue"] = dh_hex_u64(originalRet0);
+            value[@"overriddenValue"] = dh_hex_u64(regs[0]);
+            value[@"overridden"] = @YES;
+        }
         NSMutableString *detail = [NSMutableString stringWithFormat:@"slot=%llu return\nx0(ret)=0x%llx x1=0x%llx", slot, regs[0], regs[1]];
-        if (o->capture_return && s->return_type[0] != 'v') {
+        if (didOverrideRet) [detail appendFormat:@" (overridden from 0x%llx)", originalRet0];
+        if ((o->capture_return || didOverrideRet) && s->return_type[0] != 'v') {
             value[@"value"] = dh_hex_u64(regs[0]);
             if (dh_method_arg_type(s->return_type) == 2) {
                 NSDictionary *object = nil;
                 uint64_t curHits = atomic_load_explicit(&s->hits, memory_order_relaxed);
                 int descMax = atomic_load_explicit(&s->describe_max_bytes, memory_order_relaxed);
                 if (descMax <= 0) descMax = o->describe_max_bytes;
-                // 返回类型编码已确认是对象, 同样跳过全类表校验。
                 NSString *description = dh_describe_arg(regs[0], &object, YES, descMax, o->describe_depth,
                                                         (int)slot, curHits, @"leave", o->spill_to_file != 0);
                 if (object) value[@"object"] = object;
@@ -1550,7 +1805,7 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
 }
 
 void dh_thunk_abandon(unsigned slot,uint64_t token,const char *reason,const DHCallContext *snapshot) {
-    if(slot>=DH_THUNK_COUNT)return;
+    if(slot>=DH_THUNK_TOTAL_COUNT)return;
     atomic_fetch_sub(&g_slot_inflight[slot],1);DHCallContext call=dh_call_end(token);
     if(!call.tracked && snapshot && snapshot->id==token)call=*snapshot;
     if(!token || (token>>63))return;
@@ -1569,6 +1824,12 @@ void dh_thunk_abandon(unsigned slot,uint64_t token,const char *reason,const DHCa
 static int dh_alloc_slot(void) {
     int i = atomic_fetch_add_explicit(&g_next_slot, 1, memory_order_relaxed);
     if (i >= DH_THUNK_COUNT) { atomic_fetch_sub_explicit(&g_next_slot, 1, memory_order_relaxed); return -1; }
+    return i;
+}
+
+static int dh_alloc_control_slot(void) {
+    int i = atomic_fetch_add_explicit(&g_next_control_slot, 1, memory_order_relaxed);
+    if (i >= DH_THUNK_TOTAL_COUNT) { atomic_fetch_sub_explicit(&g_next_control_slot, 1, memory_order_relaxed); return -1; }
     return i;
 }
 
@@ -1926,6 +2187,14 @@ int dh_thunk_install_inline(const char *module, const char *symbol, uint64_t add
                 if(err && errsz)snprintf(err,errsz,"native control boundary overlaps retained Inline slot %d",i);pthread_mutex_unlock(&g_install_lock);return -5;
             }
         }
+        int cend = atomic_load(&g_next_control_slot);
+        for (int i = DH_THUNK_COUNT; i < cend && i < DH_THUNK_TOTAL_COUNT; i++) if (g_slots[i].used && g_slots[i].kind == DH_HOOK_INLINE) {
+            uint64_t prior=(uint64_t)g_slots[i].target;
+            if (begin < prior + 4 && prior < begin + length) {
+                if (err && errsz) snprintf(err, errsz, "native control boundary overlaps retained checkpoint slot %d", i);
+                pthread_mutex_unlock(&g_install_lock); return -5;
+            }
+        }
     }
     int total = atomic_load_explicit(&g_next_slot, memory_order_relaxed);
     if (total > DH_THUNK_COUNT) total = DH_THUNK_COUNT;
@@ -1937,6 +2206,18 @@ int dh_thunk_install_inline(const char *module, const char *symbol, uint64_t add
             if (err) snprintf(err, errsz,
                 "target 0x%llx is already inline-hooked at slot %d; use update_slot=%d to hot-update observation options or relaunch_app to reinstall",
                 (unsigned long long)(uintptr_t)target, i, i);
+            return -5;
+        }
+    }
+    int ctotal = atomic_load_explicit(&g_next_control_slot, memory_order_relaxed);
+    if (ctotal > DH_THUNK_TOTAL_COUNT) ctotal = DH_THUNK_TOTAL_COUNT;
+    for (int i = DH_THUNK_COUNT; i < ctotal; i++) {
+        dh_slot_t *old = &g_slots[i];
+        if (old->used && old->kind == DH_HOOK_INLINE && old->target == target) {
+            pthread_mutex_unlock(&g_install_lock);
+            if (err) snprintf(err, errsz,
+                "target 0x%llx is reserved by native control checkpoint slot %d; restart target before hooking it",
+                (unsigned long long)(uintptr_t)target, i);
             return -5;
         }
     }
@@ -1967,10 +2248,13 @@ int dh_thunk_install_inline(const char *module, const char *symbol, uint64_t add
         if (err) snprintf(err, errsz, "retired inline configurations are immutable; restart the target before installing again");
         return -5;
     }
-    int slot = dh_alloc_slot();
+    BOOL useControlPool = (g_pending_control_kind == DH_CONTROL_CHECKPOINT);
+    int slot = useControlPool ? dh_alloc_control_slot() : dh_alloc_slot();
     if (slot < 0) {
         pthread_mutex_unlock(&g_install_lock);
-        if (err) snprintf(err, errsz, "hook slots exhausted (capacity %d)", DH_THUNK_COUNT);
+        if (err) snprintf(err, errsz, "%s exhausted (capacity %d)",
+                          useControlPool ? "control checkpoint slots" : "hook slots",
+                          useControlPool ? DH_THUNK_CONTROL_COUNT : DH_THUNK_COUNT);
         return -1;
     }
     dh_slot_t *s = &g_slots[slot];
@@ -2031,8 +2315,13 @@ int dh_thunk_install_inline(const char *module, const char *symbol, uint64_t add
         s->saved_len = 0;
         s->patched_len = 0;
         int last = slot + 1;
-        atomic_compare_exchange_strong_explicit(&g_next_slot, &last, slot,
-                                                memory_order_relaxed, memory_order_relaxed);
+        if (useControlPool) {
+            atomic_compare_exchange_strong_explicit(&g_next_control_slot, &last, slot,
+                                                    memory_order_relaxed, memory_order_relaxed);
+        } else {
+            atomic_compare_exchange_strong_explicit(&g_next_slot, &last, slot,
+                                                    memory_order_relaxed, memory_order_relaxed);
+        }
         pthread_mutex_unlock(&g_install_lock);
         const char *nearReason=nearBoundary?DobbyNearContextLastError():"";
         if (err) snprintf(err, errsz, "DobbyHook(0x%llx) failed: rc=%d orig=%p%s%s%s%s",
@@ -2063,12 +2352,18 @@ int dh_thunk_install_native_boundary(uint64_t address,unsigned kind,const dh_hoo
         if(error && size)snprintf(error,size,"control root requires an explicit fixed GPR ABI and return capture");return -6;
     }
     address=(uint64_t)ptrauth_strip((void *)address,ptrauth_key_function_pointer);
-    pthread_mutex_lock(&g_install_lock);int count=atomic_load(&g_next_slot);
-    for(int i=0;i<count && i<DH_THUNK_COUNT;i++)if(g_slots[i].used && g_slots[i].kind==DH_HOOK_INLINE && (uint64_t)g_slots[i].target==address) {
-        int same=dh_control_boundary_kind(i)==kind && atomic_load(&g_slot_published[i]) &&
-            !atomic_load(&g_slots[i].retired) && !memcmp(&g_slot_options[i],options,sizeof(*options));
-        pthread_mutex_unlock(&g_install_lock);
-        if(!same && error && size)snprintf(error,size,"target is already reserved by a different immutable Inline configuration");return same?i:-5;
+    pthread_mutex_lock(&g_install_lock);
+    int ranges[2][2] = {
+        {0, MIN(atomic_load(&g_next_slot), DH_THUNK_COUNT)},
+        {DH_THUNK_COUNT, MIN(atomic_load(&g_next_control_slot), DH_THUNK_TOTAL_COUNT)},
+    };
+    for (int r = 0; r < 2; r++) {
+        for (int i = ranges[r][0]; i < ranges[r][1]; i++) if (g_slots[i].used && g_slots[i].kind == DH_HOOK_INLINE && (uint64_t)g_slots[i].target == address) {
+            int same=dh_control_boundary_kind(i)==kind && atomic_load(&g_slot_published[i]) &&
+                !atomic_load(&g_slots[i].retired) && !memcmp(&g_slot_options[i],options,sizeof(*options));
+            pthread_mutex_unlock(&g_install_lock);
+            if(!same && error && size)snprintf(error,size,"target is already reserved by a different immutable Inline configuration");return same?i:-5;
+        }
     }
     pthread_mutex_unlock(&g_install_lock);
     unsigned prior=g_pending_control_kind;g_pending_control_kind=kind;
@@ -2511,7 +2806,8 @@ static void dh_thunk_sync_post(int slot) {
              && s->capture_ret_multi[0] != 0;
     int need = atomic_load_explicit(&s->capture_return, memory_order_relaxed)
             || atomic_load_explicit(&s->capture_after, memory_order_relaxed)
-            || retOn;
+            || retOn
+            || g_slot_options[slot].has_override_return;
     g_dh_thunk_post[slot] = need ? 1 : 0;
 }
 

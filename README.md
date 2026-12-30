@@ -2,9 +2,9 @@
 
 **中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.1.1-1f6feb)
+![Version](https://img.shields.io/badge/version-v2.2.0-1f6feb)
 ![Platform](https://img.shields.io/badge/iOS-15%2B%20Rootless%20%7C%20RootHide-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.3.1-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-ios--decrypt--hub%202.4.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
@@ -15,14 +15,14 @@
 - **运行时抓证据**：不需要代理或证书，直接记录常见加解密、网络请求、Keychain 与文件行为，并关联调用栈。
 - **动态 Hook 与指令追踪**：支持 `hook_import`、`hook_method`、`hook_inline` 和 QBDI 指令轨迹（含访存记录与检查点过滤）。
 - **内存、反汇编与砸壳**：支持 ASLR 安全的多跳指针链读取、符号化、交叉引用、反汇编以及 FairPlay 脱壳。
-- **专为 AI 设计**：`idh mcp` 暴露 **21 个稳定工具**（12 个设备/轨迹/技能工具 + 9 个共享 PC 侧 VMP 静态/反汇编/Unicorn 仿真/Oracle 验真 `vmp_*` 工具；底层覆盖 **99 项能力**：82 项进程内 + 17 项设备级含 4 项 Mode-0 零注入 Mach 观测），内置 **7 套分析技能**。
+- **专为 AI 设计**：`idh mcp` 暴露 **24 个稳定工具**（15 个设备/拉取/轨迹/技能工具 + 9 个共享 PC 侧 VMP 静态/反汇编/Unicorn 仿真/Oracle 验真 `vmp_*` 工具；底层覆盖 **101 项能力**：82 项进程内 + 19 项设备级含 6 项 Mode-0 零注入 Mach 观测），内置 **7 套分析技能**。
 - **按 App 隔离**：只在手机 Manager 勾选并重启的目标 App 中注入，未勾选应用不受影响；改状态操作必须显式确认。
 
 ## 快速开始
 
 ### 1. 手机端安装（iOS 15+ 越狱）
 
-在 Sileo 或 Zebra 添加官方签名源，安装 `com.iosdecrypthub`（当前 **v2.1.1**，也可在 [v2.1.1 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.1) 下载 `.deb`）：
+在 Sileo 或 Zebra 添加官方签名源，安装 `com.iosdecrypthub`（当前 **v2.2.0**，也可在 [v2.2.0 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.2.0) 下载 `.deb`）：
 
 ```text
 https://ios.decrypthub.com/
@@ -80,7 +80,7 @@ idh skills                                          # 查看内置 7 套分析�
 - **仅限授权目标**：请仅在自有或已获授权的设备与应用上使用，不要将服务暴露到公网。
 - **连接信任模型**：手机服务默认仅监听 `127.0.0.1:8088`；局域网模式需手动开启，仅限可信局域网使用（无账号鉴权）。
 - **升级与卸载**：推荐在 Sileo / Zebra 整包升级。普通卸载（`remove`）会保留历史数据与勾选列表；`purge` 会彻底清空。
-- **版本说明**：本仓 Release 的 `latest` 保留给旧更新器兼容，下载最新版本请直接访问 [v2.1.1 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.1) 或 APT 源。
+- **版本说明**：本仓 Release 的 `latest` 保留给旧更新器兼容，下载最新版本请直接访问 [v2.2.0 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.2.0) 或 APT 源。
 
 ## 文档与开发
 

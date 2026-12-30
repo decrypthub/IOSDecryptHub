@@ -7,6 +7,7 @@
 #include <mach/thread_act.h>
 #include <mach/vm_prot.h>
 #include <mach/vm_region.h>
+#include <mach-o/dyld_images.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -279,15 +280,23 @@ NSDictionary *IDHOopMemoryRead(NSDictionary *arguments) {
 // 2. oop_scan_crypto
 // ---------------------------------------------------------------------------
 NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
-    uint64_t pidVal = 0, maxRegions = 256, maxHits = 32;
+    uint64_t pidVal = 0, maxRegions = 512, maxHits = 32, maxBytesMb = 64;
     if (!idh_oop_parse_u64(arguments[@"pid"], &pidVal) || pidVal < 2 || pidVal > INT32_MAX)
         return idh_oop_err(@"invalid_arguments", @"valid pid >= 2 required");
     if (arguments[@"max_regions"] != nil &&
-        (!idh_oop_parse_u64(arguments[@"max_regions"], &maxRegions) || maxRegions < 1 || maxRegions > 1024))
-        return idh_oop_err(@"invalid_arguments", @"max_regions must be in 1..1024");
+        (!idh_oop_parse_u64(arguments[@"max_regions"], &maxRegions) || maxRegions < 1 || maxRegions > 2048))
+        return idh_oop_err(@"invalid_arguments", @"max_regions must be in 1..2048");
     if (arguments[@"max_hits"] != nil &&
         (!idh_oop_parse_u64(arguments[@"max_hits"], &maxHits) || maxHits < 1 || maxHits > 128))
         return idh_oop_err(@"invalid_arguments", @"max_hits must be in 1..128");
+    if (arguments[@"max_bytes_mb"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"max_bytes_mb"], &maxBytesMb) || maxBytesMb < 1 || maxBytesMb > 256))
+        return idh_oop_err(@"invalid_arguments", @"max_bytes_mb must be in 1..256");
+    NSString *scanMode = [arguments[@"scan_mode"] isKindOfClass:NSString.class] ? arguments[@"scan_mode"] : @"all";
+    if (![@[@"all", @"keys", @"luts"] containsObject:scanMode])
+        return idh_oop_err(@"invalid_arguments", @"scan_mode must be all|keys|luts");
+    BOOL scanKeys = ![scanMode isEqualToString:@"luts"];
+    BOOL scanLuts = ![scanMode isEqualToString:@"keys"];
 
     pid_t pid = (pid_t)pidVal;
     mach_port_t task = MACH_PORT_NULL;
@@ -302,13 +311,27 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
     static const uint8_t kAesSboxHead[16] = {
         0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76
     };
+    static const uint8_t kAesInvSboxHead[16] = {
+        0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb
+    };
+    static const uint8_t kAesTe0Head[16] = {
+        0xa5,0x63,0x63,0xc6,0x84,0x7c,0x7c,0xf8,0x99,0x77,0x77,0xee,0x8d,0x7b,0x7b,0xf6
+    };
     static const uint8_t kSha256KLE[16] = {
         0x98,0x2f,0x8a,0x42,0x91,0x44,0x37,0x71,0xcf,0xfb,0xc0,0xb5,0xa5,0xdb,0xb5,0xe9
     };
+    static const uint8_t kSm4SboxHead[16] = {
+        0xd6,0x90,0xe9,0xfe,0xcc,0xe1,0x3d,0xb7,0x16,0xb6,0x14,0xc2,0x28,0xfb,0x2c,0x05
+    };
+    static const uint8_t kChaChaSigma[16] = {
+        'e','x','p','a','n','d',' ','3','2','-','b','y','t','e',' ','k'
+    };
 
     const size_t kChunkCap = 65536;
-    const size_t kOverlap = 240; // AES-256 key schedule size (60 * 4B) to avoid missing schedules spanning 64KB chunk boundaries
-    const uint64_t kMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
+    const size_t kOverlap = 240;
+    const uint64_t kMaxTotalBytes = maxBytesMb * 1024ULL * 1024ULL;
+    const uint64_t kMaxRoBytes = scanKeys ? (kMaxTotalBytes / 2ULL) : kMaxTotalBytes;
+    const uint64_t kPerRegionCap = 32ULL * 1024ULL * 1024ULL;
     uint8_t *buf = (uint8_t *)malloc(kOverlap + kChunkCap);
     if (!buf) {
         mach_port_deallocate(mach_task_self(), task);
@@ -321,6 +344,7 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
     natural_t depth = 0;
     uint64_t regionsScanned = 0;
     uint64_t bytesScanned = 0;
+    uint64_t roBytesScanned = 0;
 
     while (regionsScanned < maxRegions && bytesScanned < kMaxTotalBytes) {
         struct vm_region_submap_info_64 info;
@@ -338,18 +362,20 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
         BOOL readable = (info.protection & VM_PROT_READ) != 0;
         BOOL writable = (info.protection & VM_PROT_WRITE) != 0;
         BOOL executable = (info.protection & VM_PROT_EXECUTE) != 0;
-        // Include non-shared-cache r-x __TEXT regions (< 0x180000000) because Mach-O __TEXT,__const
-        // holds white-box AES LUTs and crypto S-boxes/constants; AES key schedules still scan writable only.
-        if (readable && (!executable || cur < 0x180000000ULL) && regSize >= 4096 && regSize <= 16ULL * 1024ULL * 1024ULL) {
+        BOOL wantRegion = readable && regSize >= 4096 && (!executable || cur < 0x180000000ULL);
+        if (!writable && (!scanLuts || roBytesScanned >= kMaxRoBytes)) wantRegion = NO;
+        if (wantRegion) {
             regionsScanned++;
             mach_vm_address_t highStart = 0;
             uint64_t highSpan = 0;
             double highEntSum = 0.0;
             uint64_t highBlocks = 0;
             size_t tailLen = 0;
+            mach_vm_size_t regionLimit = regSize > kPerRegionCap ? kPerRegionCap : regSize;
 
-            for (mach_vm_size_t off = 0; off < regSize && bytesScanned < kMaxTotalBytes; off += kChunkCap) {
-                mach_vm_size_t toRead = regSize - off;
+            for (mach_vm_size_t off = 0; off < regionLimit && bytesScanned < kMaxTotalBytes; off += kChunkCap) {
+                if (!writable && roBytesScanned >= kMaxRoBytes) break;
+                mach_vm_size_t toRead = regionLimit - off;
                 if (toRead > kChunkCap) toRead = kChunkCap;
                 mach_vm_size_t got = 0;
                 if (mach_vm_read_overwrite(task, cur + off, toRead, (mach_vm_address_t)(uintptr_t)chunk, &got) != KERN_SUCCESS || got < 16) {
@@ -357,12 +383,12 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
                     break;
                 }
                 bytesScanned += got;
+                if (!writable) roBytesScanned += got;
                 const uint8_t *scanBase = chunk - tailLen;
                 size_t scanLen = tailLen + (size_t)got;
                 mach_vm_address_t scanAddr = cur + off - tailLen;
 
-                // 1) Scan live AES-128 / AES-256 expanded key schedules on writable regions (with 240B cross-chunk overlap)
-                if (writable && aesHits.count < maxHits && scanLen >= 176) {
+                if (scanKeys && writable && aesHits.count < maxHits && scanLen >= 176) {
                     for (size_t i = 0; i + 176 <= scanLen && aesHits.count < maxHits; i += 4) {
                         uint8_t k32[32];
                         if (i + 240 <= scanLen &&
@@ -392,42 +418,45 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
                     }
                 }
 
-                // 2) Crypto constants (AES S-box / SHA-256 K; only examine overlap region if it crosses boundary)
-                if (constHits.count < maxHits && scanLen >= 16) {
+                if (scanLuts && constHits.count < maxHits && scanLen >= 16) {
                     size_t constStart = tailLen >= 16 ? (tailLen - 12) : 0;
                     for (size_t i = constStart; i + 16 <= scanLen && constHits.count < maxHits; i += 4) {
-                        if (memcmp(scanBase + i, kAesSboxHead, 16) == 0) {
+                        NSString *kind = nil;
+                        if (memcmp(scanBase + i, kAesSboxHead, 16) == 0) kind = @"AES_SBOX";
+                        else if (memcmp(scanBase + i, kAesInvSboxHead, 16) == 0) kind = @"AES_INV_SBOX";
+                        else if (memcmp(scanBase + i, kAesTe0Head, 16) == 0) kind = @"AES_TE0";
+                        else if (memcmp(scanBase + i, kSha256KLE, 16) == 0) kind = @"SHA256_K_LE";
+                        else if (memcmp(scanBase + i, kSm4SboxHead, 16) == 0) kind = @"SM4_SBOX";
+                        else if (memcmp(scanBase + i, kChaChaSigma, 16) == 0) kind = @"CHACHA20_SIGMA";
+                        if (kind) {
                             [constHits addObject:@{
-                                @"kind": @"AES_SBOX",
+                                @"kind": kind,
                                 @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(scanAddr + i)],
-                            }];
-                        } else if (memcmp(scanBase + i, kSha256KLE, 16) == 0) {
-                            [constHits addObject:@{
-                                @"kind": @"SHA256_K_LE",
-                                @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(scanAddr + i)],
+                                @"writable": @(writable),
                             }];
                         }
                     }
                 }
 
-                // 3) 4KB sliding high-entropy white-box LUT detector (16 KiB - 512 KiB)
-                for (size_t blk = 0; blk + 4096 <= got; blk += 4096) {
-                    double ent = idh_oop_entropy(chunk + blk, 4096);
-                    if (ent >= 7.55) {
-                        if (highSpan == 0) highStart = cur + off + blk;
-                        highSpan += 4096;
-                        highEntSum += ent;
-                        highBlocks++;
-                    } else {
-                        if (highSpan >= 16384 && highSpan <= 524288 && wbHits.count < maxHits) {
-                            [wbHits addObject:@{
-                                @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)highStart],
-                                @"sizeBytes": @(highSpan),
-                                @"avgEntropy": @(round((highEntSum / (double)highBlocks) * 1000.0) / 1000.0),
-                                @"writable": @(writable),
-                            }];
+                if (scanLuts) {
+                    for (size_t blk = 0; blk + 4096 <= got; blk += 4096) {
+                        double ent = idh_oop_entropy(chunk + blk, 4096);
+                        if (ent >= 7.55) {
+                            if (highSpan == 0) highStart = cur + off + blk;
+                            highSpan += 4096;
+                            highEntSum += ent;
+                            highBlocks++;
+                        } else {
+                            if (highSpan >= 16384 && highSpan <= 524288 && wbHits.count < maxHits) {
+                                [wbHits addObject:@{
+                                    @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)highStart],
+                                    @"sizeBytes": @(highSpan),
+                                    @"avgEntropy": @(round((highEntSum / (double)highBlocks) * 1000.0) / 1000.0),
+                                    @"writable": @(writable),
+                                }];
+                            }
+                            highSpan = 0; highEntSum = 0.0; highBlocks = 0;
                         }
-                        highSpan = 0; highEntSum = 0.0; highBlocks = 0;
                     }
                 }
 
@@ -438,7 +467,7 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
                     tailLen = 0;
                 }
             }
-            if (highSpan >= 16384 && highSpan <= 524288 && wbHits.count < maxHits) {
+            if (scanLuts && highSpan >= 16384 && highSpan <= 524288 && wbHits.count < maxHits) {
                 [wbHits addObject:@{
                     @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)highStart],
                     @"sizeBytes": @(highSpan),
@@ -455,11 +484,185 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
     return @{
         @"ok": @YES,
         @"pid": @(pid),
+        @"scanMode": scanMode,
         @"regionsScanned": @(regionsScanned),
         @"bytesScanned": @(bytesScanned),
         @"aesSchedules": aesHits,
         @"cryptoConstants": constHits,
         @"whiteboxLutCandidates": wbHits,
+        @"agentContacted": @NO,
+        @"mode": @"oop_mach",
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Mode-0 TASK_DYLD_INFO image helper + oop_list_images + oop_vm_regions (IDH-12)
+// ---------------------------------------------------------------------------
+static NSArray<NSDictionary *> *idh_oop_collect_images(mach_port_t task, NSUInteger cap) {
+    NSMutableArray<NSDictionary *> *images = [NSMutableArray array];
+    struct task_dyld_info dyldInfo;
+    memset(&dyldInfo, 0, sizeof(dyldInfo));
+    mach_msg_type_number_t dcnt = TASK_DYLD_INFO_COUNT;
+    if (task_info(task, TASK_DYLD_INFO, (task_info_t)&dyldInfo, &dcnt) != KERN_SUCCESS || !dyldInfo.all_image_info_addr) {
+        return images;
+    }
+    struct dyld_all_image_infos infos;
+    memset(&infos, 0, sizeof(infos));
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(task, dyldInfo.all_image_info_addr, sizeof(infos),
+                               (mach_vm_address_t)(uintptr_t)&infos, &got) != KERN_SUCCESS || got < 32) {
+        return images;
+    }
+    uint32_t count = infos.infoArrayCount;
+    if (count > 2048) count = 2048;
+    if (count == 0 || !infos.infoArray) return images;
+    size_t arrBytes = (size_t)count * sizeof(struct dyld_image_info);
+    struct dyld_image_info *arr = (struct dyld_image_info *)malloc(arrBytes);
+    if (!arr) return images;
+    mach_vm_size_t arrGot = 0;
+    if (mach_vm_read_overwrite(task, (mach_vm_address_t)(uintptr_t)infos.infoArray, arrBytes,
+                               (mach_vm_address_t)(uintptr_t)arr, &arrGot) == KERN_SUCCESS) {
+        uint32_t gotCnt = (uint32_t)(arrGot / sizeof(struct dyld_image_info));
+        for (uint32_t i = 0; i < gotCnt && images.count < cap; i++) {
+            uint64_t loadAddr = idh_oop_strip_pac((uint64_t)(uintptr_t)arr[i].imageLoadAddress);
+            uint64_t pathPtr = idh_oop_strip_pac((uint64_t)(uintptr_t)arr[i].imageFilePath);
+            char pathBuf[512] = {0};
+            if (pathPtr) {
+                mach_vm_size_t pGot = 0;
+                if (mach_vm_read_overwrite(task, pathPtr, sizeof(pathBuf) - 1,
+                                           (mach_vm_address_t)(uintptr_t)pathBuf, &pGot) == KERN_SUCCESS && pGot > 0) {
+                    pathBuf[pGot] = '\0';
+                }
+            }
+            NSString *pathStr = [NSString stringWithUTF8String:pathBuf] ?: @"";
+            NSString *name = pathStr.lastPathComponent ?: @"";
+            [images addObject:@{
+                @"index": @(i),
+                @"main": @(i == 0),
+                @"name": name,
+                @"path": pathStr,
+                @"loadAddress": [NSString stringWithFormat:@"0x%llx", (unsigned long long)loadAddr],
+                @"_loadU64": @(loadAddr),
+            }];
+        }
+    }
+    free(arr);
+    return images;
+}
+
+static void idh_oop_annotate_pc(uint64_t pc, NSArray<NSDictionary *> *sortedImgs, NSMutableDictionary *entry) {
+    NSDictionary *best = nil;
+    uint64_t bestBase = 0;
+    for (NSDictionary *img in sortedImgs) {
+        uint64_t base = [img[@"_loadU64"] unsignedLongLongValue];
+        if (base <= pc && base >= bestBase && (pc - base) < (256ULL * 1024ULL * 1024ULL)) {
+            bestBase = base;
+            best = img;
+        }
+    }
+    if (best) {
+        entry[@"image"] = best[@"name"] ?: @"";
+        entry[@"rva"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)(pc - bestBase)];
+    }
+}
+
+NSDictionary *IDHOopListImages(NSDictionary *arguments) {
+    uint64_t pidVal = 0, limit = 200;
+    if (!idh_oop_parse_u64(arguments[@"pid"], &pidVal) || pidVal < 2 || pidVal > INT32_MAX)
+        return idh_oop_err(@"invalid_arguments", @"valid pid >= 2 required");
+    if (arguments[@"limit"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"limit"], &limit) || limit < 1 || limit > 512))
+        return idh_oop_err(@"invalid_arguments", @"limit must be in 1..512");
+    NSString *query = [arguments[@"query"] isKindOfClass:NSString.class] ? [arguments[@"query"] lowercaseString] : nil;
+
+    pid_t pid = (pid_t)pidVal;
+    mach_port_t task = MACH_PORT_NULL;
+    NSDictionary *err = nil;
+    if (idh_oop_acquire_task(pid, &task, &err) != KERN_SUCCESS) return err;
+    NSArray<NSDictionary *> *all = idh_oop_collect_images(task, 2048);
+    mach_port_deallocate(mach_task_self(), task);
+
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *img in all) {
+        if (query.length) {
+            NSString *n = [img[@"name"] lowercaseString] ?: @"";
+            NSString *p = [img[@"path"] lowercaseString] ?: @"";
+            if (![n containsString:query] && ![p containsString:query]) continue;
+        }
+        if (out.count >= limit) break;
+        [out addObject:@{
+            @"index": img[@"index"],
+            @"main": img[@"main"],
+            @"name": img[@"name"],
+            @"path": img[@"path"],
+            @"loadAddress": img[@"loadAddress"],
+        }];
+    }
+    return @{
+        @"ok": @YES,
+        @"pid": @(pid),
+        @"total": @(all.count),
+        @"count": @(out.count),
+        @"images": out,
+        @"agentContacted": @NO,
+        @"mode": @"oop_mach",
+    };
+}
+
+NSDictionary *IDHOopVmRegions(NSDictionary *arguments) {
+    uint64_t pidVal = 0, minSize = 0, limit = 256;
+    if (!idh_oop_parse_u64(arguments[@"pid"], &pidVal) || pidVal < 2 || pidVal > INT32_MAX)
+        return idh_oop_err(@"invalid_arguments", @"valid pid >= 2 required");
+    if (arguments[@"min_size"] != nil && !idh_oop_parse_u64(arguments[@"min_size"], &minSize))
+        return idh_oop_err(@"invalid_arguments", @"invalid min_size");
+    if (arguments[@"limit"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"limit"], &limit) || limit < 1 || limit > 512))
+        return idh_oop_err(@"invalid_arguments", @"limit must be in 1..512");
+
+    pid_t pid = (pid_t)pidVal;
+    mach_port_t task = MACH_PORT_NULL;
+    NSDictionary *err = nil;
+    if (idh_oop_acquire_task(pid, &task, &err) != KERN_SUCCESS) return err;
+
+    NSMutableArray *regions = [NSMutableArray array];
+    mach_vm_address_t cur = 0;
+    mach_vm_size_t regSize = 0;
+    natural_t depth = 0;
+    uint64_t totalRegions = 0;
+    while (totalRegions < 8192) {
+        struct vm_region_submap_info_64 info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(task, &cur, &regSize, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        mach_vm_address_t nextAddr = cur + regSize;
+        if (nextAddr <= cur) break;
+        totalRegions++;
+        if (regSize >= minSize && regions.count < limit) {
+            char perms[4] = {
+                (info.protection & VM_PROT_READ) ? 'r' : '-',
+                (info.protection & VM_PROT_WRITE) ? 'w' : '-',
+                (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                '\0'
+            };
+            [regions addObject:@{
+                @"start": [NSString stringWithFormat:@"0x%llx", (unsigned long long)cur],
+                @"end": [NSString stringWithFormat:@"0x%llx", (unsigned long long)nextAddr],
+                @"size": @(regSize),
+                @"perms": @(perms),
+                @"userTag": @(info.user_tag),
+            }];
+        }
+        cur = nextAddr;
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return @{
+        @"ok": @YES,
+        @"pid": @(pid),
+        @"total": @(totalRegions),
+        @"count": @(regions.count),
+        @"regions": regions,
         @"agentContacted": @NO,
         @"mode": @"oop_mach",
     };
@@ -528,6 +731,7 @@ NSDictionary *IDHOopSampleThreads(NSDictionary *arguments) {
         if (s + 1 < sampleCount) usleep((useconds_t)(intervalMs * 1000ULL));
     }
 
+    NSArray<NSDictionary *> *oopImages = idh_oop_collect_images(task, 1024);
     mach_port_deallocate(mach_task_self(), task);
     NSArray<NSString *> *sortedPcs = [pcHist keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
         return [b compare:a];
@@ -535,14 +739,24 @@ NSDictionary *IDHOopSampleThreads(NSDictionary *arguments) {
     NSMutableArray *hotPcs = [NSMutableArray array];
     for (NSUInteger i = 0; i < sortedPcs.count && i < 32; i++) {
         NSString *k = sortedPcs[i];
-        [hotPcs addObject:@{@"pc": k, @"hits": pcHist[k]}];
+        uint64_t pcVal = strtoull(k.UTF8String, NULL, 16);
+        NSMutableDictionary *entry = [@{@"pc": k, @"hits": pcHist[k]} mutableCopy];
+        idh_oop_annotate_pc(pcVal, oopImages, entry);
+        [hotPcs addObject:entry];
+    }
+    NSMutableArray *annotatedThreads = [NSMutableArray arrayWithCapacity:lastThreads.count];
+    for (NSDictionary *th in lastThreads) {
+        NSMutableDictionary *m = [th mutableCopy];
+        uint64_t pcVal = strtoull([th[@"pc"] UTF8String], NULL, 16);
+        idh_oop_annotate_pc(pcVal, oopImages, m);
+        [annotatedThreads addObject:m];
     }
     return @{
         @"ok": @YES,
         @"pid": @(pid),
         @"samplesTaken": @(sampleCount),
         @"hotPcs": hotPcs,
-        @"threads": lastThreads,
+        @"threads": annotatedThreads,
         @"agentContacted": @NO,
         @"mode": @"oop_mach",
     };
@@ -582,6 +796,11 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
     if (arguments[@"duration_ms"] != nil &&
         (!idh_oop_parse_u64(arguments[@"duration_ms"], &durationMs) || durationMs < 50 || durationMs > 10000))
         return idh_oop_err(@"invalid_arguments", @"duration_ms must be in 50..10000");
+    BOOL fullRegs = [arguments[@"full_regs"] isKindOfClass:NSNumber.class] && [arguments[@"full_regs"] boolValue];
+    uint64_t memSize = 0;
+    if (arguments[@"mem_size"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"mem_size"], &memSize) || memSize > 256))
+        return idh_oop_err(@"invalid_arguments", @"mem_size must be in 0..256");
 
     pid_t pid = (pid_t)pidVal;
     uint64_t cleanAddr = idh_oop_strip_pac(rawAddr);
@@ -625,21 +844,21 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
     }
 
     // Configure ARM64 hardware breakpoint (BVR0/BCR0) or watchpoint (WVR0/WCR0) on all target threads
-    arm_debug_state64_t armedDbg;
+    arm_debug_state64_t armedDbg, stepDbg, clearDbg;
     memset(&armedDbg, 0, sizeof(armedDbg));
-    if ([mode isEqualToString:@"x"]) {
+    memset(&stepDbg, 0, sizeof(stepDbg));
+    memset(&clearDbg, 0, sizeof(clearDbg));
+    stepDbg.__mdscr_el1 = 1ULL; // MDSCR_EL1.SS = 1 for single-step re-arm (IDH-04)
+    BOOL isExecWatch = [mode isEqualToString:@"x"];
+    if (isExecWatch) {
         armedDbg.__bvr[0] = cleanAddr & ~3ULL;
-        // BAS=0xf (bits 8:5), PMC=2 (EL0 user, bits 2:1), E=1 (bit 0) -> 0x1E5
         armedDbg.__bcr[0] = (0xFULL << 5) | (0x2ULL << 1) | 0x1ULL;
     } else {
         uint64_t lsc = [mode isEqualToString:@"r"] ? 1ULL : ([mode isEqualToString:@"w"] ? 2ULL : 3ULL);
         uint64_t bas = ((1ULL << width) - 1ULL) << (cleanAddr & 7ULL);
         armedDbg.__wvr[0] = cleanAddr & ~7ULL;
-        // BAS (bits 12:5), LSC (bits 4:3), PAC=2 (EL0 user, bits 2:1), E=1 (bit 0)
         armedDbg.__wcr[0] = ((bas & 0xFFULL) << 5) | (lsc << 3) | (0x2ULL << 1) | 0x1ULL;
     }
-    arm_debug_state64_t clearDbg;
-    memset(&clearDbg, 0, sizeof(clearDbg));
 
     thread_act_array_t initThreads = NULL;
     mach_msg_type_number_t initCount = 0;
@@ -653,9 +872,10 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         vm_deallocate(mach_task_self(), (vm_address_t)initThreads, initCount * sizeof(thread_t));
     }
 
-    // Receive Mach EXC_BREAKPOINT messages within bounded durationMs
     NSMutableArray *hits = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *steppingThreads = [NSMutableSet set];
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + ((double)durationMs / 1000.0);
+    NSUInteger forwardedOther = 0;
 
     typedef struct {
         mach_msg_header_t head;
@@ -688,31 +908,74 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         if (mr != KERN_SUCCESS) break;
 
         thread_t hitThread = req.thread.name;
+        kern_return_t replyCode = KERN_SUCCESS;
         if (hitThread != MACH_PORT_NULL) {
-            arm_thread_state64_t st;
-            memset(&st, 0, sizeof(st));
-            mach_msg_type_number_t stCnt = ARM_THREAD_STATE64_COUNT;
-            if (thread_get_state(hitThread, ARM_THREAD_STATE64, (thread_state_t)&st, &stCnt) == KERN_SUCCESS) {
-                uint64_t pc = idh_oop_strip_pac((uint64_t)arm_thread_state64_get_pc(st));
-                uint64_t lr = idh_oop_strip_pac((uint64_t)arm_thread_state64_get_lr(st));
-                uint64_t sp = (uint64_t)arm_thread_state64_get_sp(st);
-                [hits addObject:@{
-                    @"pc": [NSString stringWithFormat:@"0x%llx", (unsigned long long)pc],
-                    @"lr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)lr],
-                    @"sp": [NSString stringWithFormat:@"0x%llx", (unsigned long long)sp],
-                    @"x0": [NSString stringWithFormat:@"0x%llx", (unsigned long long)st.__x[0]],
-                    @"x1": [NSString stringWithFormat:@"0x%llx", (unsigned long long)st.__x[1]],
-                    @"x2": [NSString stringWithFormat:@"0x%llx", (unsigned long long)st.__x[2]],
-                    @"x3": [NSString stringWithFormat:@"0x%llx", (unsigned long long)st.__x[3]],
-                    @"excCode0": @(req.code[0]),
-                    @"excCode1": [NSString stringWithFormat:@"0x%llx", (unsigned long long)req.code[1]],
-                }];
+            NSNumber *thKey = @(hitThread);
+            if ([steppingThreads containsObject:thKey]) {
+                [steppingThreads removeObject:thKey];
+                (void)thread_set_state(hitThread, ARM_DEBUG_STATE64,
+                                       (thread_state_t)(hits.count < maxHits ? &armedDbg : &clearDbg),
+                                       ARM_DEBUG_STATE64_COUNT);
+            } else {
+                arm_thread_state64_t st;
+                memset(&st, 0, sizeof(st));
+                mach_msg_type_number_t stCnt = ARM_THREAD_STATE64_COUNT;
+                BOOL gotState = (thread_get_state(hitThread, ARM_THREAD_STATE64, (thread_state_t)&st, &stCnt) == KERN_SUCCESS);
+                uint64_t pc = gotState ? idh_oop_strip_pac((uint64_t)arm_thread_state64_get_pc(st)) : 0;
+                uint64_t faultAddr = idh_oop_strip_pac((uint64_t)req.code[1]);
+                BOOL isOurHit = NO;
+                if (isExecWatch) {
+                    isOurHit = (pc == (cleanAddr & ~3ULL)) || (faultAddr == (cleanAddr & ~3ULL));
+                } else {
+                    uint64_t lo = cleanAddr & ~7ULL;
+                    isOurHit = (faultAddr >= lo && faultAddr < lo + 8ULL) || (req.code[0] == EXC_ARM_DA_DEBUG);
+                }
+                if (!isOurHit) {
+                    forwardedOther++;
+                    replyCode = KERN_FAILURE;
+                } else {
+                    if (gotState) {
+                        uint64_t lr = idh_oop_strip_pac((uint64_t)arm_thread_state64_get_lr(st));
+                        uint64_t sp = (uint64_t)arm_thread_state64_get_sp(st);
+                        uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st);
+                        NSMutableDictionary *rec = [@{
+                            @"threadPort": thKey,
+                            @"pc": [NSString stringWithFormat:@"0x%llx", (unsigned long long)pc],
+                            @"lr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)lr],
+                            @"sp": [NSString stringWithFormat:@"0x%llx", (unsigned long long)sp],
+                            @"fp": [NSString stringWithFormat:@"0x%llx", (unsigned long long)fp],
+                            @"cpsr": [NSString stringWithFormat:@"0x%x", (unsigned)st.__cpsr],
+                            @"excCode0": @(req.code[0]),
+                            @"excCode1": [NSString stringWithFormat:@"0x%llx", (unsigned long long)req.code[1]],
+                        } mutableCopy];
+                        int maxReg = fullRegs ? 29 : 9;
+                        for (int ri = 0; ri < maxReg; ri++) {
+                            rec[[NSString stringWithFormat:@"x%d", ri]] =
+                                [NSString stringWithFormat:@"0x%llx", (unsigned long long)st.__x[ri]];
+                        }
+                        if (memSize > 0) {
+                            uint8_t mbuf[256];
+                            mach_vm_size_t mgot = 0;
+                            if (mach_vm_read_overwrite(task, cleanAddr, memSize,
+                                                       (mach_vm_address_t)(uintptr_t)mbuf, &mgot) == KERN_SUCCESS && mgot > 0) {
+                                rec[@"memHex"] = idh_oop_hex(mbuf, (size_t)mgot);
+                            }
+                        }
+                        [hits addObject:rec];
+                    }
+                    if (hits.count < maxHits) {
+                        if (thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&stepDbg, ARM_DEBUG_STATE64_COUNT) == KERN_SUCCESS) {
+                            [steppingThreads addObject:thKey];
+                        } else {
+                            (void)thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&clearDbg, ARM_DEBUG_STATE64_COUNT);
+                        }
+                    } else {
+                        (void)thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&clearDbg, ARM_DEBUG_STATE64_COUNT);
+                    }
+                }
             }
-            // Disarm debug state on this hit thread so execution resumes cleanly without trapping again on same insn
-            (void)thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&clearDbg, ARM_DEBUG_STATE64_COUNT);
         }
 
-        // Reply KERN_SUCCESS so kernel resumes the faulting thread cleanly
         idh_exc_rep_t rep;
         memset(&rep, 0, sizeof(rep));
         rep.head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(req.head.msgh_bits), 0);
@@ -721,14 +984,14 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         rep.head.msgh_local_port = MACH_PORT_NULL;
         rep.head.msgh_id = req.head.msgh_id + 100;
         rep.ndr = NDR_record;
-        rep.retCode = KERN_SUCCESS;
+        rep.retCode = replyCode;
         (void)mach_msg(&rep.head, MACH_SEND_MSG | MACH_SEND_TIMEOUT, rep.head.msgh_size, 0, MACH_PORT_NULL, 50, MACH_PORT_NULL);
 
         if (req.thread.name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), req.thread.name);
         if (req.task_port.name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), req.task_port.name);
     }
 
-    // Unconditional cleanup: clear ARM_DEBUG_STATE64 on all live threads and restore old exception ports
+    // 1) Clear ARM_DEBUG_STATE64 on all live threads and restore old exception ports FIRST.
     thread_act_array_t endThreads = NULL;
     mach_msg_type_number_t endCount = 0;
     if (task_threads(task, &endThreads, &endCount) == KERN_SUCCESS && endThreads) {
@@ -748,6 +1011,30 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
             if (oldPorts[i] != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), oldPorts[i]);
         }
     }
+    // 2) Non-blocking drain of all queued exception messages BEFORE releasing excPort (prevents EXC_CRASH).
+    for (int drain = 0; drain < 256; drain++) {
+        idh_exc_req_t dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        kern_return_t dmr = mach_msg(
+            &dreq.head, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+            (mach_msg_size_t)sizeof(dreq), excPort, 0, MACH_PORT_NULL);
+        if (dmr != KERN_SUCCESS) break;
+        if (dreq.thread.name != MACH_PORT_NULL) {
+            (void)thread_set_state(dreq.thread.name, ARM_DEBUG_STATE64, (thread_state_t)&clearDbg, ARM_DEBUG_STATE64_COUNT);
+        }
+        idh_exc_rep_t drep;
+        memset(&drep, 0, sizeof(drep));
+        drep.head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(dreq.head.msgh_bits), 0);
+        drep.head.msgh_size = (mach_msg_size_t)sizeof(drep);
+        drep.head.msgh_remote_port = dreq.head.msgh_remote_port;
+        drep.head.msgh_local_port = MACH_PORT_NULL;
+        drep.head.msgh_id = dreq.head.msgh_id + 100;
+        drep.ndr = NDR_record;
+        drep.retCode = KERN_SUCCESS;
+        (void)mach_msg(&drep.head, MACH_SEND_MSG | MACH_SEND_TIMEOUT, drep.head.msgh_size, 0, MACH_PORT_NULL, 50, MACH_PORT_NULL);
+        if (dreq.thread.name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), dreq.thread.name);
+        if (dreq.task_port.name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), dreq.task_port.name);
+    }
     idh_oop_release_exc_port(excPort, YES);
     mach_port_deallocate(mach_task_self(), task);
 
@@ -759,6 +1046,7 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         @"width": @(width),
         @"armedThreads": @(armedThreadCount),
         @"hitCount": @(hits.count),
+        @"forwardedOther": @(forwardedOther),
         @"hits": hits,
         @"agentContacted": @NO,
         @"backend": @"oop_mach_hw_debug",

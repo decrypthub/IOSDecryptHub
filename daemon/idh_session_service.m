@@ -384,6 +384,11 @@ static NSDictionary *normalizeDeviceArguments(NSDictionary *arguments, NSDiction
         @[@"bundleId", @"bundle_id"],
         @[@"processGeneration", @"process_generation"],
         @[@"processGenerations", @"process_generations"],
+        @[@"address", @"addr"],
+        @[@"image", @"module"],
+        @[@"limit", @"max_results"],
+        @[@"size", @"length"],
+        @[@"classMethod", @"class_method"],
     ];
     for (NSArray<NSString *> *pair in pairs) {
         NSString *camel = pair[0], *snake = pair[1];
@@ -1005,6 +1010,8 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
     if ([tool isEqualToString:@"oop_scan_crypto"]) return IDHOopScanCrypto(arguments);
     if ([tool isEqualToString:@"oop_sample_threads"]) return IDHOopSampleThreads(arguments);
     if ([tool isEqualToString:@"oop_hw_watch"]) return IDHOopHwWatch(arguments);
+    if ([tool isEqualToString:@"oop_list_images"]) return IDHOopListImages(arguments);
+    if ([tool isEqualToString:@"oop_vm_regions"]) return IDHOopVmRegions(arguments);
     return failure(@"unknown_tool");
 }
 @end

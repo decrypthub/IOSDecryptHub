@@ -72,6 +72,7 @@ static BOOL image_in_main_bundle(const char *imageName) {
 static const char *(*orig_dyld_get_image_name)(uint32_t);
 static const char *hooked_dyld_get_image_name(uint32_t index) {
     const char *real = orig_dyld_get_image_name(index);
+    if (dh_in_hook) return real; // IDH-15: prevent internal dyld image checks from spoofing decrypt_helper.dylib
     if (real && !image_in_main_bundle(real) && dh_spoof_should_hide_image(real)) {
         dyld_log_hidden_once(real);
         return kBenignImageName;

@@ -16,9 +16,13 @@
 
 #import <Foundation/Foundation.h>
 #import <sys/sysctl.h>
+#import <sys/syscall.h>
 #import <sys/utsname.h>
 #import <sys/stat.h>
 #import <sys/types.h>
+#import <dirent.h>
+#import <mach/mach.h>
+#import <stdarg.h>
 #import <unistd.h>
 #import <string.h>
 #import <errno.h>
@@ -45,7 +49,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static void env_log(NSString *api, NSString *op, NSString *detail) {
     dh_cap_operation leaf = DH_OP_ENV_PATH;
-    if ([@[@"ptrace",@"csops",@"sysctl"] containsObject:api]) leaf=DH_OP_ENV_PROCESS;
+    if ([@[@"ptrace",@"csops",@"sysctl",@"syscall",@"task_get_exception_ports"] containsObject:api]) leaf=DH_OP_ENV_PROCESS;
     else if ([@[@"sysctlbyname",@"uname"] containsObject:api]) leaf=DH_OP_ENV_SYSTEM;
     else if ([api isEqual:@"getenv"]) leaf=DH_OP_ENV_VARIABLE;
     if (!dh_capture_operation_enabled(leaf)) return;
@@ -218,19 +222,124 @@ static int hooked_fstatat(int dirfd, const char *path, struct stat *buf, int fla
     return orig_fstatat(dirfd, path, buf, flag);
 }
 
+// ================= 越狱绕过: opendir =================
+static DIR *(*orig_opendir)(const char *);
+static DIR *hooked_opendir(const char *path) {
+    if (!dh_in_hook && dh_spoof_jb_should_hide_path(path)) {
+        env_log(@"opendir", @"已隐藏", [NSString stringWithUTF8String:path] ?: @"?");
+        errno = ENOENT; return NULL;
+    }
+    return orig_opendir(path);
+}
+
+// ================= 反调试: syscall (SYS_ptrace / SYS_sysctl) =================
+static int (*orig_syscall)(int, ...);
+static int hooked_syscall(int number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    if (!dh_in_hook && number == SYS_ptrace) {
+        int req = va_arg(ap, int);
+        pid_t pid = va_arg(ap, pid_t);
+        caddr_t addr = va_arg(ap, caddr_t);
+        int data = va_arg(ap, int);
+        va_end(ap);
+        if (req == PT_DENY_ATTACH && dh_spoof_anti_debug_on()) {
+            env_log(@"syscall", @"已空转", @"syscall(SYS_ptrace, PT_DENY_ATTACH) 被拦截");
+            return 0;
+        }
+        if (dh_capture_sub_enabled(DH_CAP_ENV_PROBE))
+            env_log(@"syscall", [NSString stringWithFormat:@"SYS_ptrace req=%d", req], nil);
+        return orig_syscall(number, req, pid, addr, data);
+    }
+    if (!dh_in_hook && number == SYS_sysctl) {
+        int *name = va_arg(ap, int *);
+        u_int namelen = va_arg(ap, u_int);
+        void *oldp = va_arg(ap, void *);
+        size_t *oldlenp = va_arg(ap, size_t *);
+        void *newp = va_arg(ap, void *);
+        size_t newlen = va_arg(ap, size_t);
+        va_end(ap);
+        int r = orig_syscall(number, name, namelen, oldp, oldlenp, newp, newlen);
+        if (r == 0 && name && namelen >= 4 &&
+            name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID &&
+            oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
+            struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+            if (dh_spoof_anti_debug_on() && (kp->kp_proc.p_flag & P_TRACED)) {
+                kp->kp_proc.p_flag &= ~P_TRACED;
+                env_log(@"syscall", @"已清 P_TRACED", @"syscall(SYS_sysctl, KERN_PROC) 反调试绕过");
+            }
+        }
+        return r;
+    }
+    uintptr_t a1 = va_arg(ap, uintptr_t);
+    uintptr_t a2 = va_arg(ap, uintptr_t);
+    uintptr_t a3 = va_arg(ap, uintptr_t);
+    uintptr_t a4 = va_arg(ap, uintptr_t);
+    uintptr_t a5 = va_arg(ap, uintptr_t);
+    uintptr_t a6 = va_arg(ap, uintptr_t);
+    va_end(ap);
+    return orig_syscall(number, a1, a2, a3, a4, a5, a6);
+}
+
+// ================= 反调试: task_get_exception_ports =================
+static kern_return_t (*orig_task_get_exception_ports)(
+    task_inspect_t, exception_mask_t, exception_mask_array_t,
+    mach_msg_type_number_t *, exception_handler_array_t,
+    exception_behavior_array_t, exception_flavor_array_t);
+static kern_return_t hooked_task_get_exception_ports(
+    task_inspect_t task, exception_mask_t exception_mask,
+    exception_mask_array_t masks, mach_msg_type_number_t *masksCnt,
+    exception_handler_array_t old_handlers,
+    exception_behavior_array_t old_behaviors,
+    exception_flavor_array_t old_flavors) {
+    kern_return_t kr = orig_task_get_exception_ports(
+        task, exception_mask, masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+    if (kr == KERN_SUCCESS && !dh_in_hook && task == mach_task_self() &&
+        masks && masksCnt && *masksCnt > 0 && dh_spoof_anti_debug_on()) {
+        mach_msg_type_number_t outCnt = 0;
+        BOOL masked = NO;
+        for (mach_msg_type_number_t i = 0; i < *masksCnt; i++) {
+            exception_mask_t m = masks[i];
+            if ((m & EXC_MASK_BREAKPOINT) != 0 &&
+                old_handlers && MACH_PORT_VALID(old_handlers[i])) {
+                m &= ~EXC_MASK_BREAKPOINT;
+                masked = YES;
+            }
+            if (m == 0) continue;
+            if (outCnt != i) {
+                masks[outCnt] = m;
+                if (old_handlers) old_handlers[outCnt] = old_handlers[i];
+                if (old_behaviors) old_behaviors[outCnt] = old_behaviors[i];
+                if (old_flavors) old_flavors[outCnt] = old_flavors[i];
+            } else {
+                masks[outCnt] = m;
+            }
+            outCnt++;
+        }
+        *masksCnt = outCnt;
+        if (masked) {
+            env_log(@"task_get_exception_ports", @"已隐藏 EXC_BREAKPOINT", @"反调试异常端口隐藏");
+        }
+    }
+    return kr;
+}
+
 void dh_install_env_hooks(void) {
     struct rebinding r[] = {
-        {"ptrace",        hooked_ptrace,        (void **)&orig_ptrace},
-        {"csops",         hooked_csops,         (void **)&orig_csops},
-        {"sysctl",        hooked_sysctl,        (void **)&orig_sysctl},
-        {"sysctlbyname",  hooked_sysctlbyname,  (void **)&orig_sysctlbyname},
-        {"uname",         hooked_uname,         (void **)&orig_uname},
-        {"getenv",        hooked_getenv,        (void **)&orig_getenv},
-        {"stat",          hooked_stat,          (void **)&orig_stat},
-        {"lstat",         hooked_lstat,         (void **)&orig_lstat},
-        {"access",        hooked_access,        (void **)&orig_access},
-        {"faccessat",     hooked_faccessat,     (void **)&orig_faccessat},
-        {"fstatat",       hooked_fstatat,       (void **)&orig_fstatat},
+        {"ptrace",                   hooked_ptrace,                   (void **)&orig_ptrace},
+        {"csops",                    hooked_csops,                    (void **)&orig_csops},
+        {"sysctl",                   hooked_sysctl,                   (void **)&orig_sysctl},
+        {"sysctlbyname",             hooked_sysctlbyname,             (void **)&orig_sysctlbyname},
+        {"uname",                    hooked_uname,                    (void **)&orig_uname},
+        {"getenv",                   hooked_getenv,                   (void **)&orig_getenv},
+        {"stat",                     hooked_stat,                     (void **)&orig_stat},
+        {"lstat",                    hooked_lstat,                    (void **)&orig_lstat},
+        {"access",                   hooked_access,                   (void **)&orig_access},
+        {"faccessat",                hooked_faccessat,                (void **)&orig_faccessat},
+        {"fstatat",                  hooked_fstatat,                  (void **)&orig_fstatat},
+        {"opendir",                  hooked_opendir,                  (void **)&orig_opendir},
+        {"syscall",                  hooked_syscall,                  (void **)&orig_syscall},
+        {"task_get_exception_ports", hooked_task_get_exception_ports, (void **)&orig_task_get_exception_ports},
     };
     DHRebindCaptureSymbols(r, sizeof(r)/sizeof(r[0]));
     dh_dlsym_register_rebindings(r, sizeof(r)/sizeof(r[0]));

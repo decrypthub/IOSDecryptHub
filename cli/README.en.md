@@ -8,13 +8,13 @@ AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway f
 
 IDH is built as a forensic and reverse-engineering powerhouse designed specifically for AI agents. Starting from the 2.0 architecture, the desktop component removes the human-operated web panel and converges on MCP + CLI for desktop automation and AI clients (distinct from the runtime Agent injected into an iOS app).
 
-## Release 2.3.1
+## Release 2.4.0
 
-CLI **2.3.1** matches jailbreak packages **[v2.1.1](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.1.1)** (and protocol-compatible `2.x.y`, iOS 15+, preferring product contract 4 with graceful fallback to 2.0.4's contract 3; IPC 3, device API 1, settings schema 2). Includes **21 stable MCP tools** (12 core + 9 shared PC-side `vmp_*` static/disassembly/Unicorn emulation/Oracle tools with iOS Mach-O `LC_DYLD_CHAINED_FIXUPS`, Darwin `svc #0x80`, Darwin stack varargs, and ARMv8.1 LSE atomic support), HTTP/1.1 Keep-Alive `IDHSession` SDK (with Mode-0 `oop_*` wrappers), and strong-typed `objc_call` guards. Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported.
+CLI **2.4.0** matches jailbreak packages **[v2.2.0](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.2.0)** (and protocol-compatible `2.x.y`, iOS 15+, preferring product contract 4 with graceful fallback to 2.0.4's contract 3; IPC 3, device API 1, settings schema 2). Includes **24 stable MCP tools** (15 core/pull/trace/skill + 9 shared PC-side `vmp_*` static/disassembly/Unicorn emulation/Oracle tools powered by `decrypthub-vmp-core>=0.2.0`), HTTP/1.1 Keep-Alive `IDHSession` SDK (with 6 Mode-0 `oop_*` wrappers including `oop_list_images`/`oop_vm_regions`), and strong-typed `objc_call` guards. Protocol-compatible `2.x.y` device releases remain interoperable without forcing lockstep upgrades; old v1 protocol/schema fallback is intentionally unsupported.
 
 - **5-minute quickstart**: see [QUICKSTART.en.md](QUICKSTART.en.md) (`idh doctor`, Claude Code / Codex MCP setup, and real AI Agent prompt examples)
 - **7 built-in AI reverse-engineering & forensic skills**: inspect via `idh skills` or MCP `idh_list_skills` / `idh_get_skill` (auto-refreshed every 6h)
-- **Downloads & updates**: CLI via [PyPI (`ios-decrypt-hub` 2.3.1)](https://pypi.org/project/ios-decrypt-hub/2.3.1/); device packages via [ios.decrypthub.com](https://ios.decrypthub.com/) (Sileo / Zebra) or [GitHub Releases](https://github.com/decrypthub/IOSDecryptHub/releases)
+- **Downloads & updates**: CLI via [PyPI (`ios-decrypt-hub` 2.4.0)](https://pypi.org/project/ios-decrypt-hub/2.4.0/); device packages via [ios.decrypthub.com](https://ios.decrypthub.com/) (Sileo / Zebra) or [GitHub Releases](https://github.com/decrypthub/IOSDecryptHub/releases)
 
 The device owns configuration, injection scope, process identities and raw records. Manager uses the same service locally without a PC.
 

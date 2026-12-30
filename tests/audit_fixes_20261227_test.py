@@ -42,7 +42,7 @@ class TestIdhNativeAuditFixes20261227(unittest.TestCase):
 
         qbdi = (ROOT / "src/trace/qbdi_trace.m").read_text(encoding="utf-8")
         self.assertIn("@(ctx.skipped + ctx.count)", qbdi)
-        self.assertIn("460u : 112u", qbdi)
+        self.assertIn("820u : 112u", qbdi)
 
     def test_behavior_hooks_and_daemon_and_http_fixes(self):
         hf = (ROOT / "src/hooks/behavior/hook_file.m").read_text(encoding="utf-8")

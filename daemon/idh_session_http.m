@@ -8,13 +8,15 @@
 #include <limits.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 
+static void sendHTTPKeepAlive(int fd, int code, NSString *description, NSDictionary *value, BOOL keepAlive);
 static void sendHTTP(int fd, int code, NSString *description, NSDictionary *value);
-static void sendData(int fd, NSString *type, NSData *body);
+static void sendData(int fd, NSString *type, NSData *body, BOOL keepAlive);
 
 static void sendResult(int fd, NSDictionary *value) {
     BOOL ok = [value[@"ok"] boolValue];
@@ -214,130 +216,169 @@ static void serveToolProxy(int fd, NSString *method, NSString *target, NSString 
     close(upstream);
 }
 
-static void serveAppIcon(int fd, NSString *bundle, dispatch_queue_t stateQueue) {
+static void serveAppIcon(int fd, NSString *bundle, dispatch_queue_t stateQueue, BOOL keepAlive) {
     // Binary App icons are still consumed by the current computer panel.
     __block NSData *png;
     dispatch_sync(stateQueue, ^{ png = idh_app_icon(bundle); });
-    if (png.length) sendData(fd, @"image/png", png);
-    else sendHTTP(fd, 404, @"Not Found", nil);
+    if (png.length) sendData(fd, @"image/png", png, keepAlive);
+    else sendHTTPKeepAlive(fd, 404, @"Not Found", nil, keepAlive);
 }
 
-static void sendData(int fd, NSString *type, NSData *body) {
+static void sendData(int fd, NSString *type, NSData *body, BOOL keepAlive) {
+    NSString *connHdr = keepAlive ? @"Connection: keep-alive\r\nKeep-Alive: timeout=15, max=64\r\n" : @"Connection: close\r\n";
     NSString *header = [NSString stringWithFormat:
         @"HTTP/1.1 200 OK\r\nContent-Length: %lu\r\nContent-Type: %@\r\n"
-         "Cache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
-        (unsigned long)body.length, type];
+         "Cache-Control: private, max-age=300\r\n%@\r\n",
+        (unsigned long)body.length, type, connHdr];
+    NSData *data = [header dataUsingEncoding:NSUTF8StringEncoding];
+    if (IDHSessionWriteBytes(fd, data.bytes, data.length) && body.length)
+        IDHSessionWriteBytes(fd, body.bytes, body.length);
+}
+
+static void sendHTTPKeepAlive(int fd, int code, NSString *description, NSDictionary *value, BOOL keepAlive) {
+    NSData *body = value ? [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL] : nil;
+    NSString *challenge = code == 401 ? @"WWW-Authenticate: Bearer\r\n" : @"";
+    NSString *connHdr = keepAlive ? @"Connection: keep-alive\r\nKeep-Alive: timeout=15, max=64\r\n" : @"Connection: close\r\n";
+    NSString *header = [NSString stringWithFormat:
+        @"HTTP/1.1 %d %@\r\nContent-Length: %lu\r\nContent-Type: application/json\r\n"
+         "Cache-Control: no-store\r\n%@%@\r\n",
+        code, description, (unsigned long)body.length, connHdr, challenge];
     NSData *data = [header dataUsingEncoding:NSUTF8StringEncoding];
     if (IDHSessionWriteBytes(fd, data.bytes, data.length) && body.length)
         IDHSessionWriteBytes(fd, body.bytes, body.length);
 }
 
 static void sendHTTP(int fd, int code, NSString *description, NSDictionary *value) {
-    NSData *body = value ? [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL] : nil;
-    NSString *challenge = code == 401 ? @"WWW-Authenticate: Bearer\r\n" : @"";
-    NSString *header = [NSString stringWithFormat:
-        @"HTTP/1.1 %d %@\r\nContent-Length: %lu\r\nContent-Type: application/json\r\n"
-         "Cache-Control: no-store\r\nConnection: close\r\n%@\r\n",
-        code, description, (unsigned long)body.length, challenge];
-    NSData *data = [header dataUsingEncoding:NSUTF8StringEncoding];
-    if (IDHSessionWriteBytes(fd, data.bytes, data.length) && body.length)
-        IDHSessionWriteBytes(fd, body.bytes, body.length);
+    sendHTTPKeepAlive(fd, code, description, value, NO);
 }
 
 void IDHSessionHandleHTTP(int fd, IDHSessionService *service, dispatch_queue_t stateQueue) {
+    // IDH-05: bounded HTTP/1.1 Keep-Alive loop (up to 64 requests / 15s idle timeout per connection).
     NSMutableData *incoming = [NSMutableData new];
     NSData *separator = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
-    NSRange end = NSMakeRange(NSNotFound, 0);
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
-    while (end.location == NSNotFound && incoming.length < 8192 &&
-           NSProcessInfo.processInfo.systemUptime < deadline) {
-        char bytes[2048];
-        ssize_t count = recv(fd, bytes, sizeof(bytes), 0);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return;
-        [incoming appendBytes:bytes length:(size_t)count];
-        end = [incoming rangeOfData:separator options:0 range:NSMakeRange(0, incoming.length)];
-    }
-    if (end.location == NSNotFound || end.location > 8192) {
-        sendHTTP(fd, 400, @"Bad Request", nil);
-        return;
-    }
-    NSString *header = [[NSString alloc] initWithData:[incoming subdataWithRange:NSMakeRange(0, end.location)]
-                                             encoding:NSUTF8StringEncoding];
-    NSArray<NSString *> *lines = [header componentsSeparatedByString:@"\r\n"];
-    NSArray *requestLine = [lines.firstObject componentsSeparatedByString:@" "];
-    if (requestLine.count != 3) {
-        sendHTTP(fd, 400, @"Bad Request", nil);
-        return;
-    }
-    NSString *method = requestLine[0];
-    NSString *target = requestLine[1];
-    NSString *path = targetPath(target);
-    if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/health"]) {
-        __block NSDictionary *health;
-        dispatch_sync(stateQueue, ^{ health = [service health]; });
-        sendHTTP(fd, 200, @"OK", health);
-        return;
-    }
-    BOOL toolsRoute = parseToolsRoute(path, nil, nil);
-    BOOL deviceRoute = [path isEqualToString:@"/api/device"];
-    NSString *iconBundle = nil;
-    BOOL iconRoute = parseAppIconRoute(path, &iconBundle);
-    if (!toolsRoute && !deviceRoute && !iconRoute) {
-        sendHTTP(fd, 404, @"Not Found", nil);
-        return;
-    }
-    if ((deviceRoute && ![method isEqualToString:@"POST"]) ||
-        (iconRoute && ![method isEqualToString:@"GET"])) {
-        sendHTTP(fd, 405, @"Method Not Allowed", nil);
-        return;
-    }
-    NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary new];
-    for (NSUInteger index = 1; index < lines.count; index++) {
-        NSString *line = lines[index];
-        NSRange split = [line rangeOfString:@":"];
-        if (split.location == NSNotFound) {
+    for (int reqIndex = 0; reqIndex < 64; reqIndex++) {
+        NSRange end = [incoming rangeOfData:separator options:0 range:NSMakeRange(0, incoming.length)];
+        NSTimeInterval idleTimeout = (reqIndex == 0) ? 2.0 : 15.0;
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + idleTimeout;
+        while (end.location == NSNotFound && incoming.length < 8192) {
+            NSTimeInterval rem = deadline - NSProcessInfo.processInfo.systemUptime;
+            if (rem <= 0) break;
+            struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+            int pr = poll(&pfd, 1, (int)MIN(rem * 1000.0, 1000.0));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) {
+                if (pr < 0) return;
+                continue;
+            }
+            char bytes[2048];
+            ssize_t count = recv(fd, bytes, sizeof(bytes), 0);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return;
+            [incoming appendBytes:bytes length:(size_t)count];
+            end = [incoming rangeOfData:separator options:0 range:NSMakeRange(0, incoming.length)];
+        }
+        if (end.location == NSNotFound) {
+            if (incoming.length > 0) sendHTTP(fd, 400, @"Bad Request", nil);
+            return;
+        }
+        if (end.location > 8192) {
             sendHTTP(fd, 400, @"Bad Request", nil);
             return;
         }
-        NSString *key = [line substringToIndex:split.location].lowercaseString;
-        if (headers[key]) {
+        NSString *header = [[NSString alloc] initWithData:[incoming subdataWithRange:NSMakeRange(0, end.location)]
+                                                 encoding:NSUTF8StringEncoding];
+        NSArray<NSString *> *lines = [header componentsSeparatedByString:@"\r\n"];
+        NSArray *requestLine = [lines.firstObject componentsSeparatedByString:@" "];
+        if (requestLine.count != 3) {
             sendHTTP(fd, 400, @"Bad Request", nil);
             return;
         }
-        headers[key] = [[line substringFromIndex:NSMaxRange(split)]
-                       stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSString *method = requestLine[0];
+        NSString *target = requestLine[1];
+        NSString *httpVer = requestLine[2];
+        NSString *path = targetPath(target);
+        NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary new];
+        BOOL badHeaders = NO;
+        for (NSUInteger index = 1; index < lines.count; index++) {
+            NSString *line = lines[index];
+            NSRange split = [line rangeOfString:@":"];
+            if (split.location == NSNotFound) { badHeaders = YES; break; }
+            NSString *key = [line substringToIndex:split.location].lowercaseString;
+            if (headers[key]) { badHeaders = YES; break; }
+            headers[key] = [[line substringFromIndex:NSMaxRange(split)]
+                           stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        }
+        if (badHeaders) {
+            sendHTTP(fd, 400, @"Bad Request", nil);
+            return;
+        }
+        NSString *connVal = headers[@"connection"].lowercaseString ?: @"";
+        BOOL clientWantsClose = [connVal containsString:@"close"] ||
+            (![httpVer isEqualToString:@"HTTP/1.1"] && ![connVal containsString:@"keep-alive"]);
+        BOOL keepAlive = (!clientWantsClose && reqIndex < 63);
+        NSUInteger bodyStart = NSMaxRange(end);
+
+        if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/health"]) {
+            [incoming replaceBytesInRange:NSMakeRange(0, bodyStart) withBytes:NULL length:0];
+            __block NSDictionary *health;
+            dispatch_sync(stateQueue, ^{ health = [service health]; });
+            sendHTTPKeepAlive(fd, 200, @"OK", health, keepAlive);
+            if (!keepAlive) return;
+            continue;
+        }
+        BOOL toolsRoute = parseToolsRoute(path, nil, nil);
+        BOOL deviceRoute = [path isEqualToString:@"/api/device"];
+        NSString *iconBundle = nil;
+        BOOL iconRoute = parseAppIconRoute(path, &iconBundle);
+        if (!toolsRoute && !deviceRoute && !iconRoute) {
+            sendHTTP(fd, 404, @"Not Found", nil);
+            return;
+        }
+        if ((deviceRoute && ![method isEqualToString:@"POST"]) ||
+            (iconRoute && ![method isEqualToString:@"GET"])) {
+            sendHTTP(fd, 405, @"Method Not Allowed", nil);
+            return;
+        }
+        if (headers[@"origin"]) {
+            sendHTTP(fd, 401, @"Unauthorized", nil);
+            return;
+        }
+        if (toolsRoute) {
+            serveToolProxy(fd, method, target, path, headers, incoming, bodyStart, service, stateQueue);
+            return;
+        }
+        if (iconRoute) {
+            [incoming replaceBytesInRange:NSMakeRange(0, bodyStart) withBytes:NULL length:0];
+            serveAppIcon(fd, iconBundle, stateQueue, keepAlive);
+            if (!keepAlive) return;
+            continue;
+        }
+        NSScanner *scanner = [NSScanner scannerWithString:headers[@"content-length"] ?: @""];
+        unsigned long long length = 0;
+        if (headers[@"transfer-encoding"] || ![scanner scanUnsignedLongLong:&length] || !scanner.isAtEnd ||
+            !length || length > IDH_SESSION_MAX_HTTP_REQUEST_BYTES) {
+            sendHTTP(fd, 400, @"Bad Request", nil);
+            return;
+        }
+        NSUInteger avail = incoming.length > bodyStart ? (incoming.length - bodyStart) : 0;
+        NSUInteger buffered = MIN((NSUInteger)length, avail);
+        NSMutableData *body = [NSMutableData dataWithLength:(NSUInteger)length];
+        if (buffered > 0) [incoming getBytes:body.mutableBytes range:NSMakeRange(bodyStart, buffered)];
+        [incoming replaceBytesInRange:NSMakeRange(0, bodyStart + buffered) withBytes:NULL length:0];
+        if (buffered < (NSUInteger)length &&
+            !IDHSessionReadBytes(fd, (char *)body.mutableBytes + buffered, (size_t)length - buffered)) {
+            return;
+        }
+        id request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+        NSDictionary *validated = IDHValidateDeviceRequest(request);
+        if (![validated[@"ok"] boolValue]) {
+            id requestId = [request isKindOfClass:NSDictionary.class] ? request[@"requestId"] : nil;
+            sendHTTPKeepAlive(fd, 400, @"Bad Request", IDHDeviceResponse(requestId, validated), keepAlive);
+            if (!keepAlive) return;
+            continue;
+        }
+        // Shared domain service path. Forwarded target work waits outside stateQueue.
+        sendHTTPKeepAlive(fd, 200, @"OK", [service deviceRequest:request queue:stateQueue], keepAlive);
+        if (!keepAlive) return;
     }
-    if (headers[@"origin"]) {
-        sendHTTP(fd, 401, @"Unauthorized", nil);
-        return;
-    }
-    if (toolsRoute) {
-        serveToolProxy(fd, method, target, path, headers, incoming, NSMaxRange(end), service, stateQueue);
-        return;
-    }
-    if (iconRoute) {
-        serveAppIcon(fd, iconBundle, stateQueue);
-        return;
-    }
-    NSScanner *scanner = [NSScanner scannerWithString:headers[@"content-length"] ?: @""];
-    unsigned long long length = 0;
-    if (headers[@"transfer-encoding"] || ![scanner scanUnsignedLongLong:&length] || !scanner.isAtEnd ||
-        !length || length > IDH_SESSION_MAX_HTTP_REQUEST_BYTES) {
-        sendHTTP(fd, 400, @"Bad Request", nil);
-        return;
-    }
-    NSUInteger offset = NSMaxRange(end);
-    NSUInteger buffered = MIN((NSUInteger)length, incoming.length - offset);
-    NSMutableData *body = [NSMutableData dataWithLength:(NSUInteger)length];
-    [incoming getBytes:body.mutableBytes range:NSMakeRange(offset, buffered)];
-    if (!IDHSessionReadBytes(fd, (char *)body.mutableBytes + buffered, (size_t)length - buffered)) return;
-    id request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-    NSDictionary *validated=IDHValidateDeviceRequest(request);
-    if(![validated[@"ok"] boolValue]) {
-        id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;
-        sendHTTP(fd,400,@"Bad Request",IDHDeviceResponse(requestId,validated));return;
-    }
-    // Shared domain service path. Forwarded target work waits outside stateQueue.
-    sendHTTP(fd,200,@"OK",[service deviceRequest:request queue:stateQueue]);
 }

@@ -683,14 +683,17 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"symbol": @{@"type": @"string", @"description": @"Exported symbol to call/trace, e.g. \"getpid\""},
                     @"addr":   @{@"type": @"string", @"description": @"Absolute code address (hex string or number); alternative to symbol"},
                     @"args":   @{@"type": @"array", @"items": @{@"type": @"number"}, @"description": @"Up to 8 integer/pointer arguments (x0-x7). Numbers or hex strings are accepted."},
-                    @"max_insns": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Recording budget 1..65536; default 256"},
+                    @"max_insns": @{@"type": @"number", @"minimum": @1, @"maximum": @524288, @"description": @"Recording budget 1..65536 (full) or 1..524288 (compact/edges); default 256"},
                     @"max_ms":    @{@"type": @"number", @"minimum": @50, @"maximum": @30000, @"description": @"Wall-clock budget 50..30000 ms; default 3000. The first trace in a process pays QBDI JIT warmup (observed >800 ms on a real app), so a small budget can end with stop_reason=time-limit on the first call."},
+                    @"trace_mode": @{@"type": @"string", @"enum": @[@"full", @"compact", @"edges"], @"description": @"Instruction recording mode: 'full' (disassembly), 'compact' (PC only, 8x capacity), 'edges' (branches/calls/returns only). Default 'full'."},
+                    @"extra_modules": @{@"type": @"array", @"maxItems": @16, @"items": @{@"type": @"string"}, @"description": @"Optional companion framework/dylib names to instrument alongside the target module."},
+                    @"extra_ranges": @{@"type": @"array", @"maxItems": @16, @"description": @"Optional explicit [{start, end}] executable code ranges (e.g. unpacked/anonymous code pages) to instrument.", @"items": @{@"type": @"object", @"required": @[@"start", @"end"], @"properties": @{@"start": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}, @"end": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}}}},
                     @"sret_size": @{@"type": @"integer", @"minimum": @0, @"maximum": @65536, @"description": @"Optional ARM64 indirect-return buffer size (bytes) allocated and passed in x8 (sret) for functions returning std::string or large structs; returned as sretHex."},
                     @"skip_insns": @{@"type": @"integer", @"minimum": @0, @"maximum": @5000000, @"description": @"Optional number of leading matching instructions to execute without recording before capturing up to max_insns."},
                     @"start_pc": @{@"type": @"string", @"description": @"Optional hex/numeric PC address; do not record instructions until execution reaches start_pc."},
                     @"only_at_pcs": @{@"type": @"array", @"maxItems": @16, @"description": @"Optional VMP checkpoint PC filter (up to 16 hex/numeric addresses); only instructions whose PC equals one of these addresses are recorded (e.g. VMP dispatcher br x8 / handler entries).", @"items": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}},
                     @"pc_ranges": @{@"type": @"array", @"maxItems": @16, @"description": @"Optional PC address filter ranges [{start, end}]; only instructions inside at least one [start, end) range are recorded.", @"items": @{@"type": @"object", @"required": @[@"start", @"end"], @"properties": @{@"start": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}, @"end": @{@"oneOf": @[@{@"type": @"string"}, @{@"type": @"number"}]}}}},
-                    @"record_regs": @{@"type": @"boolean", @"description": @"Include x0..x15 and sp snapshots on each recorded instruction (default false)."},
+                    @"record_regs": @{@"type": @"boolean", @"description": @"Include x0..x30, sp, and nzcv snapshots on each recorded instruction (default false)."},
                     @"allow_vmp_hazard": @{@"type": @"boolean", @"description": @"Override pre-flight guard refusing QBDI on x30-relative inline jump-table VMP dispatchers (default false)."},
                     @"record_mem": @{@"type": @"boolean", @"description": @"Record per-instruction memory reads/writes [{op,addr,size,val}] via QBDI POSTINST for VMP memory-aware taint slicing and lookup-table analysis (default false)."},
                 },
@@ -740,6 +743,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             properties[@"exclude_main_thread"] = @{@"type": @"boolean", @"description": @"Skip hits on the main thread (pthread_main_np()==1) at hit-time BEFORE libunwind or max_hits accounting (ideal for isolating worker/network thread pools)."};
             properties[@"thread_name"] = @{@"type": @"string", @"maxLength": @63, @"description": @"Hit-time case-insensitive substring filter matched against pthread name OR active GCD dispatch queue label BEFORE libunwind."};
             properties[@"exclude_thread_name"] = @{@"type": @"string", @"maxLength": @63, @"description": @"Hit-time case-insensitive substring exclusion filter matched against pthread name OR active GCD dispatch queue label BEFORE libunwind."};
+            properties[@"capture_full_regs"] = @{@"type": @"boolean", @"description": @"Export full x0..x28, fp, lr, sp, nzcv, fpcr, fpsr in rawRegisters (default false; useful for Swift x20/x21 and VMP x19..x28)."};
+            properties[@"capture_simd"] = @{@"type": @"boolean", @"description": @"Export q0..q31 SIMD vector registers in eventPayload.simd (default false; useful for NEON/AES/SHA crypto hooks)."};
+            properties[@"allow_mutation"] = @{@"type": @"boolean", @"description": @"Explicit opt-in required to activate declarative override_return or override_args (default false)."};
+            properties[@"override_return"] = @{@"oneOf": @[@{@"type": @"integer"}, @{@"type": @"boolean"}, @{@"type": @"string"}], @"description": @"Declarative return value override (x0) when allow_mutation=true (requires post ABI declaration; useful for bypassing anti-tamper or SSL pinning)."};
+            properties[@"override_args"] = @{@"type": @"object", @"description": @"Declarative entry argument register overrides mapping x0..x7 to integer/hex values when allow_mutation=true."};
         }
         if ([name hasPrefix:@"hook_"] && ![name isEqualToString:@"hook_method"]) {
             properties[@"abi"] = @{@"type": @"object", @"description": @"Required for C post capture: fixed GPR declaration, no variadic/float/aggregate/exception unwinding",
@@ -798,8 +806,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         @{@"name":@"trace_live_arm",@"description":@"Arm one actual next invocation of an enabled Inline hook. Captures GPR (and optional SIMD) + flags and executes the original once under QBDI on its original thread and App stack; no replay or pointer substitution. Requires known normal return; exceptions/longjmp are unsupported. Record budgets stop recording only; they never abort the App call. At most eight retained sessions until restart.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"slot",@"normal_return"],@"properties":@{
             @"process_generation":@{@"type":@"string"},@"slot":@{@"type":@"integer",@"minimum":@0,@"maximum":@255},
-            @"normal_return":@{@"type":@"boolean"},@"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},
+            @"normal_return":@{@"type":@"boolean"},@"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@524288},
             @"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},@"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@5000000},
+            @"trace_mode":@{@"type":@"string",@"enum":@[@"full",@"compact",@"edges"],@"description":@"Recording mode: 'full' (448B/insn w/ disasm, max 65536), 'compact' (32B/insn no disasm, max 524288), 'edges' (branches/calls/returns only, max 524288). Default 'full'."},
+            @"extra_modules":@{@"type":@"array",@"maxItems":@16,@"items":@{@"type":@"string"},@"description":@"Optional companion framework/dylib names to instrument alongside the target module."},
+            @"extra_ranges":@{@"type":@"array",@"maxItems":@16,@"description":@"Optional [{start,end}] executable code ranges (e.g. unpacked/anonymous code) to instrument.",@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
             @"start_pc":@{@"type":@"string",@"description":@"Optional hex/numeric PC; do not record until PC hits start_pc"},
             @"only_at_pcs":@{@"type":@"array",@"maxItems":@16,@"description":@"Optional VMP checkpoint PC filter (up to 16 hex/numeric addresses); record only when PC matches one of these checkpoints (e.g. VMP dispatcher br x8)",@"items":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}},
             @"pc_ranges":@{@"type":@"array",@"maxItems":@16,@"description":@"Optional [{start,end}] ranges; record only instructions inside these ranges",@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
@@ -855,7 +866,10 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         @{@"name":@"trace_control_arm",@"description":@"Arm the next actual call of a prepared native-control root; never replay or replace arguments. Uses the original thread/stack, standard native C/C++/ObjC boundaries and exact PC/SP continuation ownership. Recording limits never abort the original call. Read with trace_live_read; cancel a pending capture with trace_live_cancel. The original normal-return arm mode remains separate.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"process_generation",@"slot"],@"properties":@{
             @"process_generation":@{@"type":@"string"},@"slot":@{@"type":@"integer",@"minimum":@0,@"maximum":@255},
-            @"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},@"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},
+            @"max_insns":@{@"type":@"integer",@"minimum":@1,@"maximum":@524288},@"max_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@30000},
+            @"trace_mode":@{@"type":@"string",@"enum":@[@"full",@"compact",@"edges"]},
+            @"extra_modules":@{@"type":@"array",@"maxItems":@16,@"items":@{@"type":@"string"}},
+            @"extra_ranges":@{@"type":@"array",@"maxItems":@16,@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
             @"skip_insns":@{@"type":@"integer",@"minimum":@0,@"maximum":@5000000},
             @"start_pc":@{@"type":@"string"},
             @"only_at_pcs":@{@"type":@"array",@"maxItems":@16,@"items":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}},

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <sys/param.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -188,9 +189,35 @@ static void idh_close_inherited_fds(void) {
     for (int fd = 3; fd < maxfd; fd++) close(fd);
 }
 
-static BOOL idh_spawn_mobile(NSString *execPath, NSString *execName) {
+// IDH-07: resolve real sandbox data container for a bundle ID so spawned apps have writable HOME/TMPDIR.
+static NSString *idh_data_container_for_bundle(NSString *bundleID) {
+    if (!bundleID.length) return nil;
+    NSString *base = @"/var/mobile/Containers/Data/Application";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *uuid in [fm contentsOfDirectoryAtPath:base error:nil]) {
+        NSString *dir = [base stringByAppendingPathComponent:uuid];
+        NSString *metaPath = [dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        if ([meta[@"MCMMetadataIdentifier"] isEqualToString:bundleID]) {
+            return dir;
+        }
+    }
+    return nil;
+}
+
+static BOOL idh_spawn_mobile(NSString *execPath, NSString *execName, NSString *bundleID) {
     char path[PATH_MAX];
     if (![execPath getFileSystemRepresentation:path maxLength:sizeof(path)]) return NO;
+    NSString *homeDir = idh_data_container_for_bundle(bundleID) ?: @"/var/mobile";
+    NSString *tmpDir = [homeDir stringByAppendingPathComponent:@"tmp"];
+    if (![homeDir isEqualToString:@"/var/mobile"]) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+        chown(tmpDir.fileSystemRepresentation, 501, 501);
+        chmod(tmpDir.fileSystemRepresentation, 0755);
+    }
+    char homeEnv[PATH_MAX + 8], tmpEnv[PATH_MAX + 16];
+    snprintf(homeEnv, sizeof(homeEnv), "HOME=%s", homeDir.fileSystemRepresentation);
+    snprintf(tmpEnv, sizeof(tmpEnv), "TMPDIR=%s", tmpDir.fileSystemRepresentation);
     // Darwin getgrouplist uses signed int[], while setgroups accepts gid_t[].
     // Do not alias those pointers (different signedness in the iPhoneOS SDK).
     int discoveredGroups[32] = {501};
@@ -211,7 +238,7 @@ static BOOL idh_spawn_mobile(NSString *execPath, NSString *execName) {
         if (app == 0) {
             char *argv[] = {path, NULL};
             char *env[] = {
-                "HOME=/var/mobile", "TMPDIR=/var/mobile/tmp", "USER=mobile",
+                homeEnv, tmpEnv, "USER=mobile",
                 "LOGNAME=mobile", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL,
             };
             execve(path, argv, env);
@@ -346,7 +373,7 @@ NSDictionary *idh_app_control(NSString *bundleID, BOOL relaunch, NSArray<NSNumbe
     if(relaunch){
         relaunched=idh_uiopen(bundleID,execName);
         if(!relaunched && [meta[@"kind"] isEqual:@"jb"])
-            relaunched=idh_spawn_mobile([appPath stringByAppendingPathComponent:execName],execName);
+            relaunched=idh_spawn_mobile([appPath stringByAppendingPathComponent:execName],execName,bundleID);
         if(!relaunched)return @{@"ok":@NO,@"error":@"relaunch_failed",@"bundleId":bundleID,@"stopped":@YES,@"killedPids":killed};
         size_t postLen=0;
         if(sysctl(mib,4,NULL,&postLen,NULL,0)==0 && postLen){

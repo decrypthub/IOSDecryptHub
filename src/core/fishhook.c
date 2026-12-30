@@ -34,15 +34,20 @@
 
 #include <stdio.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <libkern/OSByteOrder.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mach/vm_region.h>
 #include <mach-o/dyld.h>
+#include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach-o/fixup-chains.h>
@@ -281,49 +286,128 @@ static bool safe_write_pointer(void **slot, void *new_value, size_t slot_size) {
   return true;
 }
 
-// 遍历一个 segment 的 chained fixups 链，执行 rebinding
+static bool pread_exact(int fd, void *buf, size_t size, uint64_t offset) {
+  uint8_t *dst = (uint8_t *)buf;
+  size_t done = 0;
+  while (done < size) {
+    ssize_t n = pread(fd, dst + done, size - done, (off_t)(offset + done));
+    if (n <= 0) return false;
+    done += (size_t)n;
+  }
+  return true;
+}
+
+static bool locate_disk_macho_slice(int fd, uint64_t file_size,
+                                    const struct mach_header *header,
+                                    uint64_t *slice_off_out,
+                                    uint64_t *slice_size_out) {
+  if (file_size < sizeof(mach_header_t)) return false;
+  uint32_t magic = 0;
+  if (!pread_exact(fd, &magic, sizeof(magic), 0)) return false;
+  if (magic == MH_MAGIC_64 || magic == MH_CIGAM_64 ||
+      magic == MH_MAGIC || magic == MH_CIGAM) {
+    *slice_off_out = 0;
+    *slice_size_out = file_size;
+    return true;
+  }
+  cpu_type_t want_cpu = header->cputype;
+  cpu_subtype_t want_sub = header->cpusubtype & ~CPU_SUBTYPE_MASK;
+  if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+    struct fat_header fh;
+    if (!pread_exact(fd, &fh, sizeof(fh), 0)) return false;
+    uint32_t narch = OSSwapBigToHostInt32(fh.nfat_arch);
+    if (narch == 0 || narch > 64) return false;
+    uint64_t fallback_off = 0, fallback_sz = 0;
+    bool have_fallback = false;
+    for (uint32_t i = 0; i < narch; i++) {
+      struct fat_arch fa;
+      uint64_t pos = sizeof(struct fat_header) + (uint64_t)i * sizeof(struct fat_arch);
+      if (pos + sizeof(fa) > file_size || !pread_exact(fd, &fa, sizeof(fa), pos)) return false;
+      cpu_type_t cpu = (cpu_type_t)OSSwapBigToHostInt32((uint32_t)fa.cputype);
+      cpu_subtype_t sub = (cpu_subtype_t)(OSSwapBigToHostInt32((uint32_t)fa.cpusubtype) & ~CPU_SUBTYPE_MASK);
+      uint64_t off = OSSwapBigToHostInt32(fa.offset);
+      uint64_t sz = OSSwapBigToHostInt32(fa.size);
+      if (cpu != want_cpu || off + sz > file_size) continue;
+      if (!have_fallback) { fallback_off = off; fallback_sz = sz; have_fallback = true; }
+      if (sub == want_sub) { *slice_off_out = off; *slice_size_out = sz; return true; }
+    }
+    if (have_fallback) { *slice_off_out = fallback_off; *slice_size_out = fallback_sz; return true; }
+    return false;
+  }
+  if (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+    struct fat_header fh;
+    if (!pread_exact(fd, &fh, sizeof(fh), 0)) return false;
+    uint32_t narch = OSSwapBigToHostInt32(fh.nfat_arch);
+    if (narch == 0 || narch > 64) return false;
+    uint64_t fallback_off = 0, fallback_sz = 0;
+    bool have_fallback = false;
+    for (uint32_t i = 0; i < narch; i++) {
+      struct fat_arch_64 fa;
+      uint64_t pos = sizeof(struct fat_header) + (uint64_t)i * sizeof(struct fat_arch_64);
+      if (pos + sizeof(fa) > file_size || !pread_exact(fd, &fa, sizeof(fa), pos)) return false;
+      cpu_type_t cpu = (cpu_type_t)OSSwapBigToHostInt32((uint32_t)fa.cputype);
+      cpu_subtype_t sub = (cpu_subtype_t)(OSSwapBigToHostInt32((uint32_t)fa.cpusubtype) & ~CPU_SUBTYPE_MASK);
+      uint64_t off = OSSwapBigToHostInt64(fa.offset);
+      uint64_t sz = OSSwapBigToHostInt64(fa.size);
+      if (cpu != want_cpu || off + sz > file_size) continue;
+      if (!have_fallback) { fallback_off = off; fallback_sz = sz; have_fallback = true; }
+      if (sub == want_sub) { *slice_off_out = off; *slice_size_out = sz; return true; }
+    }
+    if (have_fallback) { *slice_off_out = fallback_off; *slice_size_out = fallback_sz; return true; }
+    return false;
+  }
+  return false;
+}
+
+// 遍历一个 segment 的磁盘原始 chained fixups 链，避免读取已被 dyld 覆写的运行期 VM 指针
+// （在 ARM64e 上运行期 PAC 签名位会误触 is_bind 导致随机覆写无关指针）。
 static void rebind_chained_segment(
     struct rebindings_entry *rebindings,
     const struct dyld_chained_fixups_header *hdr,
     const struct dyld_chained_starts_in_segment *seg_starts,
+    int disk_fd,
+    uint64_t seg_disk_off,
+    uint64_t seg_disk_size,
     uintptr_t segment_vm_addr,
     size_t segment_vm_size) {
 
   uint16_t pointer_format = seg_starts->pointer_format;
+  uint16_t page_size = seg_starts->page_size;
+  if (page_size == 0 || seg_disk_size < sizeof(uint64_t)) return;
+
   uintptr_t segment_vm_end = 0;
   if (segment_vm_size < sizeof(uint64_t) ||
       __builtin_add_overflow(segment_vm_addr, segment_vm_size, &segment_vm_end)) {
     return;
   }
 
+  // ARM64E (fmt 1) uses 8-byte next stride; ARM64E_USERLAND (fmt 9) & USERLAND24 (fmt 12) use 4-byte stride.
+  uint16_t arm64e_stride = (pointer_format == DYLD_CHAINED_PTR_ARM64E) ? 8 : 4;
+  size_t max_steps_per_page = (size_t)page_size / 4 + 1;
+
   for (uint16_t page_idx = 0; page_idx < seg_starts->page_count; page_idx++) {
     uint16_t page_start_offset = seg_starts->page_start[page_idx];
     if (page_start_offset == DYLD_CHAINED_PTR_START_NONE) {
       continue;
     }
-    // 暂不处理 MULTI (极少见于用户态 dylib)
     if (page_start_offset & DYLD_CHAINED_PTR_START_MULTI) {
       continue;
     }
 
-    // 链起始地址
-    uintptr_t chain_addr = segment_vm_addr
-                         + (uintptr_t)page_idx * seg_starts->page_size
-                         + page_start_offset;
-    if (chain_addr < segment_vm_addr ||
-        chain_addr > segment_vm_end - sizeof(uint64_t)) {
+    uint64_t chain_off = (uint64_t)page_idx * (uint64_t)page_size + (uint64_t)page_start_offset;
+    if (chain_off > seg_disk_size - sizeof(uint64_t)) {
       continue;
     }
 
-    // 沿链遍历
     bool chain_end = false;
-    while (!chain_end) {
+    size_t steps = 0;
+    while (!chain_end && steps < max_steps_per_page) {
+      steps++;
       uint64_t raw = 0;
-      if (!safe_read_memory((const void *)chain_addr, &raw, sizeof(raw))) {
+      if (!pread_exact(disk_fd, &raw, sizeof(raw), seg_disk_off + chain_off)) {
         return;
       }
 
-      // 根据 pointer_format 解析 bind/rebase 和 next
       uint32_t ordinal = 0;
       bool is_bind = false;
       uint16_t next_stride = 0;
@@ -335,7 +419,6 @@ static void rebind_chained_segment(
       switch (pointer_format) {
         case DYLD_CHAINED_PTR_64:
         case DYLD_CHAINED_PTR_64_OFFSET: {
-          // 通用 64 位: bit63 = bind
           struct dyld_chained_ptr_64_bind bind_info;
           memcpy(&bind_info, &raw, sizeof(bind_info));
           is_bind = (raw >> 63) & 1;
@@ -348,7 +431,6 @@ static void rebind_chained_segment(
         case DYLD_CHAINED_PTR_ARM64E:
         case DYLD_CHAINED_PTR_ARM64E_USERLAND:
         case DYLD_CHAINED_PTR_ARM64E_USERLAND24: {
-          // arm64e: bit63 = auth, bit62 = bind
           is_auth = (raw >> 63) & 1;
           is_bind = (raw >> 62) & 1;
           if (is_bind) {
@@ -357,7 +439,7 @@ static void rebind_chained_segment(
                 struct dyld_chained_ptr_arm64e_auth_bind24 ab24;
                 memcpy(&ab24, &raw, sizeof(ab24));
                 ordinal = ab24.ordinal;
-                next_stride = ab24.next * 8;
+                next_stride = ab24.next * arm64e_stride;
                 diversity = ab24.diversity;
                 key = ab24.key;
                 address_diversity = ab24.addrDiv;
@@ -365,7 +447,7 @@ static void rebind_chained_segment(
                 struct dyld_chained_ptr_arm64e_auth_bind ab;
                 memcpy(&ab, &raw, sizeof(ab));
                 ordinal = ab.ordinal;
-                next_stride = ab.next * 8;
+                next_stride = ab.next * arm64e_stride;
                 diversity = ab.diversity;
                 key = ab.key;
                 address_diversity = ab.addrDiv;
@@ -375,77 +457,76 @@ static void rebind_chained_segment(
                 struct dyld_chained_ptr_arm64e_bind24 b24;
                 memcpy(&b24, &raw, sizeof(b24));
                 ordinal = b24.ordinal;
-                next_stride = b24.next * 8;
+                next_stride = b24.next * arm64e_stride;
               } else {
                 struct dyld_chained_ptr_arm64e_bind b;
                 memcpy(&b, &raw, sizeof(b));
                 ordinal = b.ordinal;
-                next_stride = b.next * 8;
+                next_stride = b.next * arm64e_stride;
               }
             }
           } else {
-            // rebase — 提取 next
             if (is_auth) {
               struct dyld_chained_ptr_arm64e_auth_rebase ar;
               memcpy(&ar, &raw, sizeof(ar));
-              next_stride = ar.next * 8;
+              next_stride = ar.next * arm64e_stride;
             } else {
               struct dyld_chained_ptr_arm64e_rebase r;
               memcpy(&r, &raw, sizeof(r));
-              next_stride = r.next * 8;
+              next_stride = r.next * arm64e_stride;
             }
           }
           break;
         }
         default:
-          // 未知格式，跳过整个 segment
           return;
       }
 
-      // 处理 bind 条目
-      if (is_bind) {
+      if (is_bind && chain_off <= (uint64_t)(segment_vm_size - sizeof(uint64_t))) {
         const char *sym_name = chained_import_symbol_name(hdr, ordinal);
         struct rebinding *rb = find_rebinding_for_symbol(rebindings, sym_name);
         if (rb) {
-          void **slot = (void **)chain_addr;
-          void *old_value = *slot;
-
-          // 保存原始指针
-          if (rb->replaced != NULL && DH_PAC_STRIP(old_value) != DH_PAC_STRIP(rb->replacement)) {
-            *(rb->replaced) = dh_pac_original(old_value, is_auth, key);
-          }
-
-          // 根据认证状态签名替换指针
-          void *new_value = dh_pac_slot_value(rb->replacement, slot, is_auth,
-                                              address_diversity, diversity, key);
-
-          if (!safe_write_pointer(slot, new_value, sizeof(void *))) {
-            dh_health_hook_fail(DH_DIAG_GENERAL, rb->name);
+          uintptr_t slot_addr = segment_vm_addr + (uintptr_t)chain_off;
+          if (slot_addr >= segment_vm_addr && slot_addr <= segment_vm_end - sizeof(void *)) {
+            void **slot = (void **)slot_addr;
+            void *old_value = NULL;
+            if (safe_read_memory((const void *)slot, &old_value, sizeof(old_value))) {
+              if (rb->replaced != NULL && DH_PAC_STRIP(old_value) != DH_PAC_STRIP(rb->replacement)) {
+                *(rb->replaced) = dh_pac_original(old_value, is_auth, key);
+              }
+              void *new_value = dh_pac_slot_value(rb->replacement, slot, is_auth,
+                                                  address_diversity, diversity, key);
+              if (!safe_write_pointer(slot, new_value, sizeof(void *))) {
+                dh_health_hook_fail(DH_DIAG_GENERAL, rb->name);
+              }
+            }
           }
         }
       }
 
-      // 移动到链中下一个条目
       if (next_stride == 0) {
         chain_end = true;
       } else {
-        uintptr_t next_addr = 0;
-        if (__builtin_add_overflow(chain_addr, (uintptr_t)next_stride, &next_addr) ||
-            next_addr < segment_vm_addr ||
-            next_addr > segment_vm_end - sizeof(uint64_t)) {
+        uint64_t next_off = chain_off + (uint64_t)next_stride;
+        if (next_off <= chain_off || next_off > seg_disk_size - sizeof(uint64_t)) {
           return;
         }
-        chain_addr = next_addr;
+        chain_off = next_off;
       }
     }
   }
 }
 
-// 处理一个 image 的 LC_DYLD_CHAINED_FIXUPS
+// 处理一个 image 的 LC_DYLD_CHAINED_FIXUPS（严格从磁盘原文件读取未覆写的链字）
 static bool rebind_symbols_with_chained_fixups(
     struct rebindings_entry *rebindings,
     const struct mach_header *header,
-    intptr_t slide) {
+    intptr_t slide,
+    const char *image_path) {
+
+  if (!image_path || !image_path[0]) {
+    return false;
+  }
 
   // 查找 LC_DYLD_CHAINED_FIXUPS
   const struct linkedit_data_command *chained_cmd = NULL;
@@ -469,21 +550,38 @@ static bool rebind_symbols_with_chained_fixups(
     return false;  // 没有 chained fixups，回退到经典路径
   }
 
-  // 计算 LINKEDIT 基地址
+  // 必须可读磁盘原文件才能安全解析未覆写的 chained fixups；否则安全回退 LC_DYSYMTAB
+  int disk_fd = open(image_path, O_RDONLY);
+  if (disk_fd < 0) {
+    return false;
+  }
+  struct stat st;
+  if (fstat(disk_fd, &st) != 0 || st.st_size <= 0) {
+    close(disk_fd);
+    return false;
+  }
+  uint64_t file_size = (uint64_t)st.st_size;
+  uint64_t slice_off = 0, slice_size = 0;
+  if (!locate_disk_macho_slice(disk_fd, file_size, header, &slice_off, &slice_size)) {
+    close(disk_fd);
+    return false;
+  }
+
+  // 计算 LINKEDIT 基地址并校验 fixups 头
   uintptr_t linkedit_base = (uintptr_t)slide + linkedit_seg->vmaddr - linkedit_seg->fileoff;
   const struct dyld_chained_fixups_header *hdr =
       (const struct dyld_chained_fixups_header *)(linkedit_base + chained_cmd->dataoff);
-
-  if (hdr->fixups_version != 0) {
+  struct dyld_chained_fixups_header hdr_copy;
+  if (!safe_read_memory(hdr, &hdr_copy, sizeof(hdr_copy)) || hdr_copy.fixups_version != 0) {
+    close(disk_fd);
     return false;
   }
 
   const struct dyld_chained_starts_in_image *starts =
       (const struct dyld_chained_starts_in_image *)
-      ((const uint8_t *)hdr + hdr->starts_offset);
+      ((const uint8_t *)hdr + hdr_copy.starts_offset);
 
-  // 构建 segment index → vm_addr 映射
-  // chained fixups 的 seg_info_offset 按 segment 索引排列
+  // 构建 segment index → segment 映射
   const segment_command_t *segments[64];
   uint32_t seg_count = 0;
   cur = (uintptr_t)header + sizeof(mach_header_t);
@@ -499,7 +597,7 @@ static bool rebind_symbols_with_chained_fixups(
   for (uint32_t seg_idx = 0; seg_idx < starts->seg_count && seg_idx < seg_count; seg_idx++) {
     uint32_t seg_info_off = starts->seg_info_offset[seg_idx];
     if (seg_info_off == 0) {
-      continue;  // 该 segment 没有 fixups
+      continue;
     }
 
     const struct dyld_chained_starts_in_segment *seg_starts =
@@ -507,12 +605,17 @@ static bool rebind_symbols_with_chained_fixups(
         ((const uint8_t *)starts + seg_info_off);
 
     const segment_command_t *segment = segments[seg_idx];
+    if (segment->fileoff + segment->filesize > slice_size) {
+      continue;
+    }
     uintptr_t segment_vm_addr = (uintptr_t)slide + segment->vmaddr;
 
     rebind_chained_segment(rebindings, hdr, seg_starts,
+                           disk_fd, slice_off + segment->fileoff, (uint64_t)segment->filesize,
                            segment_vm_addr, (size_t)segment->vmsize);
   }
 
+  close(disk_fd);
   return true;
 }
 
@@ -530,8 +633,8 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
     return;
   }
 
-  // 优先尝试 chained fixups (iOS 15+ / arm64e 新格式)
-  if (rebind_symbols_with_chained_fixups(rebindings, header, slide)) {
+  // 优先尝试 chained fixups (iOS 15+ / arm64e 新格式, 从磁盘原文件解析避免运行期 PAC 误判)
+  if (rebind_symbols_with_chained_fixups(rebindings, header, slide, info.dli_fname)) {
     // chained fixups 成功处理了该 image。
     // 注意: 即使有 chained fixups，某些 section 可能仍用间接符号表（混合情况极少，
     // 但为安全起见仍扫描传统 section）。

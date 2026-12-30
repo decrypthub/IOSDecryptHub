@@ -52,7 +52,7 @@ static int fixture_kill(pid_t pid,int signal){
 static int fixture_sleep(__unused useconds_t usec){return 0;}
 static pid_t fixture_pid(void){return 77;}
 static BOOL idh_uiopen(__unused NSString *bundle,__unused NSString *name){launches++;return launchOK;}
-static BOOL idh_spawn_mobile(__unused NSString *path,__unused NSString *name){return NO;}
+static BOOL idh_spawn_mobile(__unused NSString *path,__unused NSString *name,__unused NSString *bundleId){return NO;}
 #define sysctl fixture_sysctl
 #define kill fixture_kill
 #define usleep fixture_sleep

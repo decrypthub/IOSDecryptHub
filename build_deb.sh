@@ -433,7 +433,7 @@ if [ "\$1" = "remove" ] || [ "\$1" = "deconfigure" ]; then
         _B="\${_BASE%/}"
         rm -f "\${_B}/private/var/run/idhjd-v1.sock" 2>/dev/null || true
     done
-    rm -f "${PREFIX}/usr/lib/IOSDecryptHub/ipc-bootstrap.conf" "${PREFIX}/usr/lib/IOSDecryptHub"/ipc-bootstrap.conf.tmp.* 2>/dev/null || true
+    rm -f "${PREFIX}/usr/lib/IOSDecryptHub/ipc-bootstrap.conf" "${PREFIX}/usr/lib/IOSDecryptHub"/ipc-bootstrap.conf.tmp.* "${PREFIX}/var/db/idhjd-v1/ipc-bootstrap.conf" "${PREFIX}/var/db/idhjd-v1"/ipc-bootstrap.conf.tmp.* 2>/dev/null || true
 fi
 exit 0
 PRERM
@@ -462,7 +462,7 @@ if [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then
         rm -f "\${_B}/var/log/com.iosdecrypthub.updated.lock" 2>/dev/null || true
     done
     rm -f "${PREFIX}/var/log/com.iosdecrypthub.updated.lock" 2>/dev/null || true
-    rm -f "${PREFIX}/usr/lib/IOSDecryptHub/ipc-bootstrap.conf" "${PREFIX}/usr/lib/IOSDecryptHub"/ipc-bootstrap.conf.tmp.* 2>/dev/null || true
+    rm -f "${PREFIX}/usr/lib/IOSDecryptHub/ipc-bootstrap.conf" "${PREFIX}/usr/lib/IOSDecryptHub"/ipc-bootstrap.conf.tmp.* "${PREFIX}/var/db/idhjd-v1/ipc-bootstrap.conf" "${PREFIX}/var/db/idhjd-v1"/ipc-bootstrap.conf.tmp.* 2>/dev/null || true
     if command -v uicache >/dev/null 2>&1; then
         uicache -u "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || uicache -a 2>/dev/null || true
     fi

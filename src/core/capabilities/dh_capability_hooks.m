@@ -22,10 +22,7 @@
 #include <mach-o/loader.h>
 #include <uuid/uuid.h>
 
-// ===== 动态 hook (一期: record-only, 观测) =====
-// 解析可选的 capture_memory 配置: 命中瞬间把「指针参数指向的内存」拷进事件 input。
-// ptr_arg/len_arg 是寄存器位置(x0..x8; method hook 里 x0=self, x1=_cmd, x2..=参数)。
-// 未提供该字段时 *ptr_arg_out = -1(不开启); 校验失败时返回 NO 并给出错误文本。
+// ===== 动态 hook =====
 static BOOL dh_parse_capture_memory(NSDictionary *args, int *ptr_arg_out, int *len_arg_out,
                                     int *max_bytes_out, NSString **error) {
     *ptr_arg_out = -1; *len_arg_out = -1; *max_bytes_out = 0;
@@ -161,6 +158,7 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
         if (!ret) { *error = @"ABI return supports void or GPR scalar/pointer types"; return NO; }
         o->abi_declared = 1; o->argument_count = (unsigned)arguments.count; o->return_type = ret.UTF8String[0];
     }
+    if (!dh_thunk_parse_extended_options(args, o, error)) return NO;
     char reason[256] = {0};
     if (dh_thunk_validate_options(o, reason, sizeof(reason))) { *error = @(reason); return NO; }
     return YES;
@@ -276,15 +274,11 @@ static NSDictionary *dh_try_hot_update_capture_max_bytes(NSDictionary *args) {
     if (dh_thunk_hot_update(slot, &upd, errbuf, sizeof(errbuf)) != 0) return tool_err(errbuf[0] ? @(errbuf) : @"failed to hot-update hook slot");
     return tool_ok(@{@"slot": @(slot), @"updated": @YES, @"updated_fields": fields, @"note": @"hook observation options updated atomically in-place without modifying the patch or ABI"});
 }
-
-static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner,
-                                     const char *name, uint64_t address, NSString *label) {
+static NSDictionary *dh_install_hook(NSDictionary *args, dh_hook_kind kind, const char *owner, const char *name, uint64_t address, NSString *label) {
     return dh_install_hook_ex(args, kind, owner, name, address, label, NO, nil, nil);
 }
-
 static NSDictionary *tool_hook_import(NSDictionary *args) {
-    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args);
-    if (hot) return hot;
+    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args); if (hot) return hot;
     NSString *name = args[@"symbol"], *label = args[@"label"];
     if (![name isKindOfClass:NSString.class] || !name.length) return tool_err(@"symbol required");
     if (label && ![label isKindOfClass:NSString.class]) return tool_err(@"label must be a string");
@@ -643,8 +637,11 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     unsigned maxInsns = args[@"max_insns"] ? [args[@"max_insns"] unsignedIntValue] : 4096;
     unsigned maxMs = args[@"max_ms"] ? [args[@"max_ms"] unsignedIntValue] : 5000;
     uint64_t skipInsns = args[@"skip_insns"] ? [args[@"skip_insns"] unsignedLongLongValue] : 0;
+    NSString *optErr = nil;
+    if (!DHLiveSetPendingOptions(args, &optErr)) return tool_err(optErr ?: @"invalid trace_mode/extra_modules/extra_ranges");
+    unsigned maxAllowed = DHLivePendingIsCompact() ? 524288u : 65536u;
     if (!args[@"slot"] || [args[@"slot"] doubleValue] < 0 || [args[@"slot"] doubleValue] > 255 ||
-        (args[@"max_insns"] && ([args[@"max_insns"] doubleValue] < 1 || [args[@"max_insns"] doubleValue] > 65536)) ||
+        (args[@"max_insns"] && ([args[@"max_insns"] doubleValue] < 1 || [args[@"max_insns"] doubleValue] > (double)maxAllowed)) ||
         (args[@"max_ms"] && ([args[@"max_ms"] doubleValue] < 1 || [args[@"max_ms"] doubleValue] > 30000)) ||
         (args[@"skip_insns"] && ([args[@"skip_insns"] doubleValue] < 0 || [args[@"skip_insns"] doubleValue] > 5000000)))
         return tool_err(isControl ? @"control slot or budget out of range" : @"slot or live budget out of range");
@@ -658,7 +655,7 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     }
     if (args[@"thread_id"] && !dh_parse_thread_id_arg(args[@"thread_id"], &thread))
         return tool_err(@"invalid thread_id");
-    BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (maxInsns <= 16384);
+    BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (!DHLivePendingIsCompact() && maxInsns <= 16384);
     BOOL recordMem = args[@"record_mem"] ? [args[@"record_mem"] boolValue] : NO;
     BOOL captureCS = args[@"capture_callstack"] ? [args[@"capture_callstack"] boolValue] : YES;
     uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0}; unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
@@ -697,9 +694,12 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
             }
         }
     }
+    NSString *optErr = nil;
+    if (!DHQBDITraceSetPendingOptions(args, &optErr)) return tool_err(optErr ?: @"invalid trace_mode/extra_modules/extra_ranges");
+    int maxInsnsCap = DHQBDITracePendingIsCompact() ? 524288 : 65536;
     int maxInsns = [args[@"max_insns"] isKindOfClass:NSNumber.class] ? [args[@"max_insns"] intValue] : 256;
     int maxMs = [args[@"max_ms"] isKindOfClass:NSNumber.class] ? [args[@"max_ms"] intValue] : 3000;
-    if (maxInsns < 1) maxInsns = 1; else if (maxInsns > 65536) maxInsns = 65536;
+    if (maxInsns < 1) maxInsns = 1; else if (maxInsns > maxInsnsCap) maxInsns = maxInsnsCap;
     if (maxMs < 50) maxMs = 50; else if (maxMs > 30000) maxMs = 30000;
     NSUInteger sretSize = 0;
     if (args[@"sret_size"]) {
@@ -730,22 +730,16 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
     return [res[@"ok"] boolValue] ? tool_ok(res) : tool_err(res[@"error"] ?: @"QBDI trace failed");
 }
 
-// hook_method — 对 ObjC 方法装只读 hook (method_setImplementation swizzle)。同一套 thunk, x0=self x1=_cmd。
 static NSDictionary *tool_hook_method(NSDictionary *args) {
-    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args);
-    if (hot) return hot;
+    NSDictionary *hot = dh_try_hot_update_capture_max_bytes(args); if (hot) return hot;
     NSString *cls = args[@"class"], *selector = args[@"selector"];
     if (![cls isKindOfClass:NSString.class] || !cls.length) return tool_err(@"class required");
     if (![selector isKindOfClass:NSString.class] || !selector.length) return tool_err(@"selector required");
     NSString *label = [args[@"label"] isKindOfClass:NSString.class] ? args[@"label"] : nil;
     return dh_install_hook(args, DH_HOOK_METHOD, cls.UTF8String, selector.UTF8String, 0, label);
 }
-
-// list_hooks — 枚举当前所有动态 hook (含命中次数与启用状态)。
 static NSDictionary *tool_list_hooks(NSDictionary *args) {
-    (void)args;
-    dh_hook_info info[DH_THUNK_COUNT];
-    int n = dh_thunk_list(info, DH_THUNK_COUNT);
+    (void)args; dh_hook_info info[DH_THUNK_COUNT]; int n = dh_thunk_list(info, DH_THUNK_COUNT);
     NSMutableArray *arr = [NSMutableArray array];
     for (int i = 0; i < n; i++) {
         NSMutableDictionary *h = [@{
@@ -781,8 +775,6 @@ static NSDictionary *tool_list_hooks(NSDictionary *args) {
     return tool_ok(@{@"processGeneration": DHProcessGeneration(), @"count": @((NSInteger)arr.count), @"capacity": @(DH_THUNK_COUNT), @"hooks": arr});
 }
 
-// unhook — 卸载一个 hook。默认软停(停止记录, thunk 仍透明转发); hard=true 硬卸载:
-// inline 恢复目标入口原始字节、method 恢复原 IMP, 槽位标记 retired 不再复用。
 static NSDictionary *tool_unhook(NSDictionary *args) {
     NSNumber *slot = args[@"slot"];
     if (![slot isKindOfClass:NSNumber.class]) return tool_err(@"slot (number) required");
@@ -791,14 +783,11 @@ static NSDictionary *tool_unhook(NSDictionary *args) {
     id hardValue = args[@"hard"];
     if (hardValue && (![hardValue isKindOfClass:NSNumber.class] || ([hardValue doubleValue] != 0 && [hardValue doubleValue] != 1)))
         return tool_err(@"hard must be a boolean");
-    BOOL hard = [args[@"hard"] boolValue];
-    char errbuf[256] = {0};
+    BOOL hard = [args[@"hard"] boolValue]; char errbuf[256] = {0};
     int r = dh_thunk_uninstall(slot.intValue, hard ? 1 : 0, errbuf, sizeof(errbuf));
     if (r == -1) return tool_err([NSString stringWithFormat:@"slot %@ is not an active hook", slot]);
-    if (r == -5) return tool_err([NSString stringWithFormat:@"slot %@: %s", slot,
-                                  errbuf[0] ? errbuf : "hard unhook unsupported"]);
-    if (r != 0) return tool_err([NSString stringWithFormat:@"slot %@ 卸载失败: %s", slot,
-                                 errbuf[0] ? errbuf : "unknown"]);
+    if (r == -5) return tool_err([NSString stringWithFormat:@"slot %@: %s", slot, errbuf[0] ? errbuf : "hard unhook unsupported"]);
+    if (r != 0) return tool_err([NSString stringWithFormat:@"slot %@ 卸载失败: %s", slot, errbuf[0] ? errbuf : "unknown"]);
     dh_hook_info info[DH_THUNK_COUNT];
     int n = dh_thunk_list(info, DH_THUNK_COUNT);
     const char *kind = "unknown";
@@ -865,7 +854,7 @@ NSDictionary *DHCapabilityHooksExecute(NSString *name, NSDictionary *args) {
                       : ([args[@"traceId"] isKindOfClass:NSString.class] ? args[@"traceId"] : nil);
         if (!tid.length) return tool_err(@"trace_id must be a string");
         for (NSString *key in @[@"offset",@"limit"])
-            if (args[key] && (![args[key] isKindOfClass:NSNumber.class] || !isfinite([args[key] doubleValue]) || [args[key] doubleValue]!=floor([args[key] doubleValue]) || CFGetTypeID((__bridge CFTypeRef)args[key])==CFBooleanGetTypeID() || [args[key] doubleValue]<0 || [args[key] doubleValue]>65536)) return tool_err(@"invalid page bounds");
+            if (args[key] && (![args[key] isKindOfClass:NSNumber.class] || !isfinite([args[key] doubleValue]) || [args[key] doubleValue]!=floor([args[key] doubleValue]) || CFGetTypeID((__bridge CFTypeRef)args[key])==CFBooleanGetTypeID() || [args[key] doubleValue]<0 || [args[key] doubleValue]>524288)) return tool_err(@"invalid page bounds");
         if (args[@"limit"] && ([args[@"limit"] integerValue]<1 || [args[@"limit"] integerValue]>1024)) return tool_err(@"limit must be 1..1024");
         NSDictionary *r=[name isEqualToString:@"trace_live_cancel"]?DHLiveCancel(tid):DHLiveRead(tid,[args[@"offset"] unsignedIntValue],args[@"limit"]?[args[@"limit"] unsignedIntValue]:64);
         return [r[@"ok"] boolValue]?tool_ok(r):tool_err(r[@"error"]);

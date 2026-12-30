@@ -39,7 +39,7 @@ class _StubApp(ApplicationService):
 
     def invoke(self, operation, arguments=None, *, allow_mutation=False, resolve_unique_process=False):
         if operation == "read_memory":
-            va = int(arguments["addr"], 0)
+            va = int(arguments["address"], 0)
             sz = int(arguments["size"])
             page = va & ~0xFFF
             blob = self.pages.get(page)

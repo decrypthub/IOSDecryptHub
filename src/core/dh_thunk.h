@@ -44,8 +44,13 @@ int dh_thunk_install_native_boundary(uint64_t address,unsigned boundaryKind,
 int dh_thunk_control_enabled(unsigned slot);
 typedef struct {uint64_t start,end;} dh_thunk_code_range;
 unsigned dh_thunk_opaque_inline_ranges(dh_thunk_code_range *out,unsigned capacity);
+// Restore active inline-hook patched entry bytes overlapping [runtimeAddr, runtimeAddr+len)
+// back to original saved bytes in `buf` so dumped Mach-O files are clean (IDH-13).
+unsigned dh_thunk_restore_patched_bytes_in_buffer(uint64_t runtimeAddr, uint8_t *buf, size_t len);
 
-#define DH_THUNK_COUNT 256   // thunk 槽位总数 (单调分配; 软停不回收, 硬停后退休)
+#define DH_THUNK_COUNT 256           // 用户 Hook 槽位总数 (0..255; 单调分配)
+#define DH_THUNK_CONTROL_COUNT 512   // 独立原生控制检查点槽池 (256..767; 不耗尽用户 Hook 槽, IDH-14)
+#define DH_THUNK_TOTAL_COUNT (DH_THUNK_COUNT + DH_THUNK_CONTROL_COUNT)
 
 // 槽位类型 —— 决定处理器如何解读寄存器快照。
 typedef enum {
@@ -79,6 +84,15 @@ typedef struct dh_hook_options {
     unsigned int argument_count;
     char argument_types[32]; // ObjC 标量编码；^=指针，不接受浮点/聚合/变参 post。
     char return_type;
+    // IDH-09: export full GPR (x0..x28, fp, lr, sp, nzcv) and/or SIMD (q0..q31) from already-saved frame.
+    int capture_full_regs;
+    int capture_simd;
+    // IDH-14: allow_mutation-gated declarative override_return (x0) / override_args (x0..x7).
+    int allow_mutation;
+    int has_override_return;
+    uint64_t override_return_val;
+    uint8_t override_arg_mask;
+    uint64_t override_args[8];
 } dh_hook_options;
 uint64_t dh_thunk_original_imp_for_method(Method m);
 void dh_thunk_options_default(dh_hook_options *options);
@@ -88,9 +102,11 @@ int dh_thunk_install_configured(dh_hook_kind kind, const char *owner, const char
     uint64_t address, int classMethod, const char *label, const dh_hook_options *options,
     char *err, size_t errsz);
 #ifdef __OBJC__
-@class NSDictionary;
+@class NSDictionary, NSString;
 NSDictionary *dh_thunk_metadata(int slot);
 NSDictionary *dh_thunk_adapter_metadata(int adapter);
+// Parse extended hook options (capture_full_regs, capture_simd, allow_mutation, override_return, override_args).
+BOOL dh_thunk_parse_extended_options(NSDictionary *args, dh_hook_options *o, NSString **error);
 #endif
 
 // 一个已装 hook 的运行时快照 (给 list_hooks 用)。

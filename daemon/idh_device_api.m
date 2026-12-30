@@ -58,19 +58,21 @@ static NSArray *device_definitions(void) {
               @"addr":@{@"type":@"string",@"pattern":@"^0x[0-9a-fA-F]{1,16}$"},
               @"size":@{@"type":@"integer",@"minimum":@1,@"maximum":@262144},
           }}},
-        @{@"name":@"oop_scan_crypto",@"description":@"Mode-0 out-of-process Mach VM scan for live AES-128/256 key schedules, crypto constants, and 16KB-512KB high-entropy white-box LUTs without injection.",
+        @{@"name":@"oop_scan_crypto",@"description":@"Mode-0 out-of-process Mach VM scan for live AES-128/256 key schedules, crypto constants (AES S-box/InvSbox/Te0, SHA-256, SM4, ChaCha20), and 16KB-512KB high-entropy white-box LUTs without injection.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
               @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
-              @"max_regions":@{@"type":@"integer",@"minimum":@1,@"maximum":@1024},
+              @"max_regions":@{@"type":@"integer",@"minimum":@1,@"maximum":@2048},
               @"max_hits":@{@"type":@"integer",@"minimum":@1,@"maximum":@128},
+              @"scan_mode":@{@"type":@"string",@"enum":@[@"all",@"keys",@"luts"]},
+              @"max_bytes_mb":@{@"type":@"integer",@"minimum":@1,@"maximum":@256},
           }}},
-        @{@"name":@"oop_sample_threads",@"description":@"Mode-0 out-of-process ARM64 thread_get_state PC/LR/SP hotspot sampler to locate VMP dispatchers with zero __TEXT modification.",
+        @{@"name":@"oop_sample_threads",@"description":@"Mode-0 out-of-process ARM64 thread_get_state PC/LR/SP hotspot sampler (annotated with image+rva via TASK_DYLD_INFO) to locate VMP dispatchers with zero __TEXT modification.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
               @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
               @"samples":@{@"type":@"integer",@"minimum":@1,@"maximum":@100},
               @"interval_ms":@{@"type":@"integer",@"minimum":@1,@"maximum":@100},
           }}},
-        @{@"name":@"oop_hw_watch",@"description":@"Mode-0 out-of-process ARM64 hardware execution/data breakpoint via idhjd Mach exception port and ARM_DEBUG_STATE64 (zero __TEXT patch, zero x30 corruption).",
+        @{@"name":@"oop_hw_watch",@"description":@"Mode-0 out-of-process ARM64 hardware execution/data breakpoint via idhjd Mach exception port and ARM_DEBUG_STATE64 with per-thread single-step re-arm (zero __TEXT patch, zero x30 corruption).",
           @"inputSchema":@{@"type":@"object",@"required":@[@"pid",@"addr"],@"additionalProperties":@NO,@"properties":@{
               @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
               @"addr":@{@"type":@"string",@"pattern":@"^0x[0-9a-fA-F]{1,16}$"},
@@ -78,6 +80,20 @@ static NSArray *device_definitions(void) {
               @"width":@{@"type":@"integer",@"minimum":@1,@"maximum":@8},
               @"max_hits":@{@"type":@"integer",@"minimum":@1,@"maximum":@128},
               @"duration_ms":@{@"type":@"integer",@"minimum":@50,@"maximum":@10000},
+              @"full_regs":@{@"type":@"boolean"},
+              @"mem_size":@{@"type":@"integer",@"minimum":@0,@"maximum":@256},
+          }}},
+        @{@"name":@"oop_list_images",@"description":@"Mode-0 out-of-process Mach-O loaded image list via TASK_DYLD_INFO (resolve ASLR base/path without dylib injection).",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"query":@{@"type":@"string"},
+              @"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@512},
+          }}},
+        @{@"name":@"oop_vm_regions",@"description":@"Mode-0 out-of-process Mach VM region table via mach_vm_region_recurse without dylib injection.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"min_size":@{@"type":@"integer",@"minimum":@0,@"maximum":@1073741824},
+              @"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@512},
           }}},
     ];
 }
@@ -86,7 +102,7 @@ NSArray<NSDictionary *> *IDHDeviceOperations(void) {
     static NSArray *operations;static dispatch_once_t once;
     dispatch_once(&once, ^{
     NSMutableArray *out = [NSMutableArray new];
-    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings",@"oop_memory_read",@"oop_scan_crypto",@"oop_sample_threads",@"oop_hw_watch"]];
+    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings",@"oop_memory_read",@"oop_scan_crypto",@"oop_sample_threads",@"oop_hw_watch",@"oop_list_images",@"oop_vm_regions"]];
     for(NSDictionary *d in device_definitions())
         [out addObject:@{@"name":d[@"name"],@"description":d[@"description"],@"inputSchema":IDHCapabilityStrictSchema(d[@"inputSchema"]),
             @"readOnly":[reads containsObject:d[@"name"]]?@YES:@NO,@"requiresProcess":@NO,@"origin":@"device"}];

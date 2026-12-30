@@ -118,6 +118,34 @@ def decode_result(value: Any, request_id: str) -> dict[str, Any]:
     }.get(error["code"], 502))
 
 
+_SLOW_OP_TIMEOUTS: dict[str, float] = {
+    "find_xrefs": 40.0,
+    "find_string_refs": 40.0,
+    "find_selector_refs": 40.0,
+    "find_function_refs": 40.0,
+    "search_memory": 40.0,
+    "start_dump": 40.0,
+    "oop_scan_crypto": 40.0,
+    "objc_call": 30.0,
+}
+
+
+def _dynamic_rpc_timeout(operation: str, arguments: dict[str, Any] | None, base_timeout: float) -> float:
+    """Align client HTTP read timeout with idhjd per-operation forward budgets (IDH-05)."""
+    args = arguments if isinstance(arguments, dict) else {}
+    if operation in {"trace_function", "trace_control_arm", "trace_live_arm"}:
+        max_ms = args.get("max_ms")
+        budget = (float(max_ms) / 1000.0 + 15.0) if isinstance(max_ms, (int, float)) else 40.0
+        return max(base_timeout, min(55.0, max(20.0, budget)))
+    if operation == "oop_hw_watch":
+        dur_ms = args.get("duration_ms")
+        budget = (float(dur_ms) / 1000.0 + 10.0) if isinstance(dur_ms, (int, float)) else 20.0
+        return max(base_timeout, min(40.0, budget))
+    if operation in _SLOW_OP_TIMEOUTS:
+        return max(base_timeout, _SLOW_OP_TIMEOUTS[operation])
+    return base_timeout
+
+
 class DeviceClient:
     """A bounded HTTP/1.1 Keep-Alive client; an optional requester permits deterministic host tests."""
 
@@ -136,11 +164,13 @@ class DeviceClient:
         self._lock = threading.Lock()
         self._conn_lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
+        self._conn_contract_verified = False
         self.connection_reuse_count = 0
         self.last_health: dict[str, Any] | None = None
 
     def close(self) -> None:
         with self._conn_lock:
+            self._conn_contract_verified = False
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -177,6 +207,7 @@ class DeviceClient:
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
         self._conn = conn
+        self._conn_contract_verified = False
         return conn, False
 
     def _http_pool_request(self, path: str, *, body: bytes | None, timeout: float, is_rpc: bool) -> tuple[int, object]:
@@ -210,6 +241,7 @@ class DeviceClient:
                         except Exception:
                             pass
                         self._conn = None
+                        self._conn_contract_verified = False
                     if len(payload) > MAX_RESPONSE_BYTES:
                         raise DeviceError("device_response_too_large", details={"limitBytes": MAX_RESPONSE_BYTES})
                     return status, read_json_bytes(payload) if payload else None
@@ -241,13 +273,14 @@ class DeviceClient:
                     raise DeviceError("device_unavailable", str(error)) from error
         raise DeviceError("device_unavailable", "Exhausted HTTP connection attempts")
 
-    def _request_json(self, path: str, *, body: bytes | None = None) -> tuple[int, object]:
+    def _request_json(self, path: str, *, body: bytes | None = None,
+                      timeout_override: float | None = None) -> tuple[int, object]:
         if path not in {"/health", DEVICE_PATH}:
             raise DeviceError("invalid_device_path")
         if self._requester is not None:
             return self._requester(self.endpoint, path, body=body)
         is_rpc = path.partition("?")[0] == DEVICE_PATH
-        timeout = self.rpc_timeout if is_rpc else self.timeout
+        timeout = timeout_override if timeout_override is not None else (self.rpc_timeout if is_rpc else self.timeout)
         # Honor test monkeypatches of _DIRECT_OPEN while using persistent Keep-Alive pooling in production.
         if _DIRECT_OPEN is _DEFAULT_DIRECT_OPEN:
             return self._http_pool_request(path, body=body, timeout=timeout, is_rpc=is_rpc)
@@ -288,6 +321,8 @@ class DeviceClient:
         if not isinstance(value.get("apps"), list):
             raise DeviceError("invalid_device_health")
         self.last_health = value
+        if self._conn is not None and self._conn.sock is not None:
+            self._conn_contract_verified = True
         return value
 
     def call(self, operation: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -297,8 +332,14 @@ class DeviceClient:
             arguments = {}
         if not isinstance(arguments, dict):
             raise DeviceError("invalid_arguments", status=400)
-        # Recheck a persistent connection too: an address can be reused by another daemon.
-        if self._verify_contract:
+        # Verify contract once per live Keep-Alive connection; always recheck on reconnect or mock requester.
+        if self._verify_contract and (
+            self._requester is not None
+            or not self._keep_alive
+            or self._conn is None
+            or self._conn.sock is None
+            or not self._conn_contract_verified
+        ):
             self.health()
         with self._lock:
             self._sequence += 1
@@ -313,7 +354,8 @@ class DeviceClient:
         if len(body) > MAX_REQUEST_BYTES:
             raise DeviceError("device_request_too_large", details={"limitBytes": MAX_REQUEST_BYTES,
                               "actualBytes": len(body)}, status=413)
-        status, value = self._request_json(DEVICE_PATH, body=body)
+        rpc_timeout = _dynamic_rpc_timeout(operation, arguments, self.rpc_timeout)
+        status, value = self._request_json(DEVICE_PATH, body=body, timeout_override=rpc_timeout)
         # The current error envelope is never converted from a previous MCP/JSON-RPC shape.
         if status != 200:
             if isinstance(value, dict) and value.get("protocol") == PROTOCOL:
@@ -437,3 +479,15 @@ class IDHSession:
             "pid": int(pid), "addr": addr_hex, "mode": mode,
             "width": int(width), "max_hits": int(max_hits), "duration_ms": int(duration_ms),
         })
+
+    def oop_list_images(self, pid: int, *, query: str | None = None, limit: int = 200) -> dict[str, Any]:
+        args: dict[str, Any] = {"pid": int(pid), "limit": int(limit)}
+        if query:
+            args["query"] = str(query)
+        return self.client.call("oop_list_images", args)
+
+    def oop_vm_regions(self, pid: int, *, min_size: int = 0, limit: int = 256) -> dict[str, Any]:
+        args: dict[str, Any] = {"pid": int(pid), "limit": int(limit)}
+        if min_size > 0:
+            args["min_size"] = int(min_size)
+        return self.client.call("oop_vm_regions", args)

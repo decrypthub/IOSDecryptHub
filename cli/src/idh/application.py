@@ -209,8 +209,14 @@ def _guard_objc_call_args(args: dict[str, Any]) -> None:
 
 
 class ApplicationService:
+    _CATALOGUE_TTL_SECONDS = 30.0
+
     def __init__(self, client: DeviceClient):
         self.client = client
+        self._catalogue_cache: dict[tuple[str, str | None, str | None, int | None], tuple[float, dict[str, Any]]] = {}
+
+    def invalidate_catalogue_cache(self) -> None:
+        self._catalogue_cache.clear()
 
     def targets(self) -> list[ProcessTarget]:
         health = self.client.health()
@@ -274,14 +280,28 @@ class ApplicationService:
                 "processes": [{**p.arguments(), "pid": p.pid} for p in items]})
         return items[0]
 
-    def catalogue(self, target: ProcessTarget | None = None) -> dict[str, Any]:
+    def catalogue(self, target: ProcessTarget | None = None, *, use_cache: bool = True) -> dict[str, Any]:
+        ep = getattr(self.client, "endpoint", None)
+        cache_key = (
+            getattr(ep, "base_url", "") or "",
+            target.bundle_id if target is not None else None,
+            target.generation if target is not None else None,
+            target.pid if target is not None else None,
+        )
+        now = time.monotonic()
+        if use_cache:
+            cached = self._catalogue_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < self._CATALOGUE_TTL_SECONDS:
+                return copy.deepcopy(cached[1])
         arguments = target.arguments() if target is not None else {}
         result = validate_catalogue(self.client.call("capabilities.list", arguments))
         if target is not None:
             source = result["source"]
             if (source.get("bundleId") != target.bundle_id or source.get("processGeneration") != target.generation
                     or source.get("pid") != target.pid):
+                self._catalogue_cache.pop(cache_key, None)
                 raise DeviceError("process_changed")
+        self._catalogue_cache[cache_key] = (now, copy.deepcopy(result))
         return result
 
     def discover(self, *, bundle_id: str | None = None,
@@ -395,7 +415,12 @@ class ApplicationService:
                 "operation": operation})
         if operation == "objc_call":
             _guard_objc_call_args(args)
-        return self.client.call(operation, args)
+        try:
+            return self.client.call(operation, args)
+        except DeviceError as error:
+            if error.code in {"stale_generation", "process_changed", "not_online", "pid_reused", "unknown_operation", "unknown_tool"}:
+                self.invalidate_catalogue_cache()
+            raise
 
     def process_snapshot(self, bundle_id: str, section: str, *, generation: str | None = None,
                          board: str = "all", changes: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -719,8 +744,9 @@ class ApplicationService:
     def pull_image(self, output: str | Path, *, image: str | None = None,
                    bundle_id: str | None = None, generation: str | None = None,
                    force: bool = False, chunk_size: int = 262144,
-                   offset: int = 0, size: int | None = None) -> dict[str, Any]:
-        """Stream a loaded Mach-O image's executable __TEXT region (or slice from `offset`) from process memory to host."""
+                   offset: int = 0, size: int | None = None,
+                   full_macho: bool = False) -> dict[str, Any]:
+        """Stream a loaded Mach-O image's __TEXT region or full LC_SEGMENT_64 reconstruction to host."""
         if type(offset) is not int or offset < 0:
             raise DeviceError("invalid_arguments", "offset must be a non-negative integer")
         target = self.select_process(bundle_id, generation)
@@ -748,6 +774,8 @@ class ApplicationService:
                     raise DeviceError("ambiguous_image", f"Multiple images matched '{image}': {names}")
         if not isinstance(chosen, dict):
             raise DeviceError("image_not_found", f"Image '{image or 'main'}' not found")
+        if full_macho:
+            return self._pull_full_macho(target, chosen, output, force=force, chunk_size=chunk_size)
         start_addr = chosen.get("text_start") or chosen.get("load_address")
         if not isinstance(start_addr, str) or not start_addr:
             raise DeviceError("invalid_image_bounds", "Selected image has no readable start address")
@@ -786,6 +814,151 @@ class ApplicationService:
             "textEnd": chosen.get("text_end"),
             "offset": offset,
             "encrypted": chosen.get("encrypted"),
+            "fullMacho": False,
+        }
+
+    def _pull_full_macho(self, target: ProcessTarget, chosen: dict[str, Any], output: str | Path, *,
+                         force: bool = False, chunk_size: int = 262144) -> dict[str, Any]:
+        """Reconstruct a complete thin Mach-O 64 image across all readable LC_SEGMENT_64 segments (IDH-13)."""
+        load_str = chosen.get("load_address") or chosen.get("text_start")
+        if not isinstance(load_str, str) or not load_str:
+            raise DeviceError("invalid_image_bounds", "Selected image has no load_address")
+        load_addr = int(load_str, 0)
+        slide_val = chosen.get("slide")
+        slide = int(slide_val, 0) if isinstance(slide_val, str) else (int(slide_val) if isinstance(slide_val, int) else 0)
+        destination = self._validate_output_path(output)
+        if destination.exists() and not force:
+            raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
+        hdr_bytes, _ = self._read_memory_bytes(target, load_addr, 4096)
+        if len(hdr_bytes) < 32:
+            raise DeviceError("invalid_image_bounds", "Failed to read Mach-O header")
+        magic, _cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack("<IIIIIIII", hdr_bytes[:32])
+        if magic != 0xFEEDFACF:
+            raise DeviceError("invalid_image_bounds", f"Expected MH_MAGIC_64 (0xfeedfacf), got {hex(magic)}")
+        total_hdr = 32 + sizeofcmds
+        if total_hdr > len(hdr_bytes):
+            hdr_bytes, _ = self._read_memory_bytes(target, load_addr, min(total_hdr, 262144))
+        segments: list[dict[str, Any]] = []
+        cryptid_off: int | None = None
+        pos = 32
+        max_file_end = 0
+        for _ in range(ncmds):
+            if pos + 8 > len(hdr_bytes):
+                break
+            cmd, cmdsize = struct.unpack("<II", hdr_bytes[pos:pos + 8])
+            if cmdsize < 8 or pos + cmdsize > len(hdr_bytes):
+                break
+            if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+                segname = hdr_bytes[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
+                vmaddr, vmsize, fileoff, filesize = struct.unpack("<QQQQ", hdr_bytes[pos + 24:pos + 56])
+                if segname != "__PAGEZERO" and filesize > 0:
+                    live_va = (vmaddr + slide) if slide else (load_addr if segname == "__TEXT" else vmaddr)
+                    segments.append({
+                        "name": segname,
+                        "vmaddr": live_va,
+                        "fileoff": fileoff,
+                        "filesize": filesize,
+                    })
+                    if fileoff + filesize > max_file_end:
+                        max_file_end = fileoff + filesize
+            elif cmd == 0x2C and cmdsize >= 24:  # LC_ENCRYPTION_INFO_64
+                cryptid_off = pos + 16
+            pos += cmdsize
+        if not segments or max_file_end <= 0 or max_file_end > _MAX_DUMP_MEMORY_BYTES:
+            raise DeviceError("invalid_image_bounds", f"Unusable Mach-O segment layout (size={max_file_end})")
+        # Recalculate slide from __TEXT vmaddr if slide wasn't provided
+        if not slide:
+            text_seg = next((s for s in segments if s["name"] == "__TEXT"), None)
+            if text_seg is not None:
+                # Re-parse raw vmaddr for __TEXT
+                pos = 32
+                for _ in range(ncmds):
+                    if pos + 8 > len(hdr_bytes):
+                        break
+                    cmd, cmdsize = struct.unpack("<II", hdr_bytes[pos:pos + 8])
+                    if cmd == 0x19 and cmdsize >= 72:
+                        sn = hdr_bytes[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
+                        if sn == "__TEXT":
+                            raw_vm = struct.unpack("<Q", hdr_bytes[pos + 24:pos + 32])[0]
+                            slide = load_addr - raw_vm
+                            break
+                    pos += max(cmdsize, 8)
+                for s in segments:
+                    if s["name"] != "__TEXT":
+                        s["vmaddr"] += slide
+        temporary: Path | None = None
+        written_segments: list[dict[str, Any]] = []
+        skipped_segments: list[dict[str, Any]] = []
+        total_written = 0
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w+b", dir=destination.parent, prefix="." + destination.name + ".",
+                                             suffix=".tmp", delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.truncate(max_file_end)
+                for seg in segments:
+                    seg_va = seg["vmaddr"]
+                    seg_foff = seg["fileoff"]
+                    seg_rem = seg["filesize"]
+                    seg_got = 0
+                    handle.seek(seg_foff)
+                    seg_err: str | None = None
+                    while seg_rem > 0:
+                        want = min(seg_rem, chunk_size)
+                        try:
+                            raw, _ = self._read_memory_bytes(target, seg_va + seg_got, want)
+                        except DeviceError as exc:
+                            seg_err = exc.message
+                            break
+                        if not raw:
+                            break
+                        handle.write(raw)
+                        seg_got += len(raw)
+                        seg_rem -= len(raw)
+                    total_written += seg_got
+                    if seg_got > 0:
+                        written_segments.append({"name": seg["name"], "fileoff": hex(seg_foff), "bytes": seg_got, "expected": seg["filesize"]})
+                    if seg_err:
+                        skipped_segments.append({"name": seg["name"], "error": seg_err, "readBytes": seg_got})
+                # Zero out cryptid in reconstructed binary since __TEXT was read live (decrypted)
+                if cryptid_off is not None and cryptid_off + 4 <= max_file_end:
+                    handle.seek(cryptid_off)
+                    handle.write(b"\x00\x00\x00\x00")
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.seek(0)
+                digest = hashlib.sha256()
+                while True:
+                    blk = handle.read(262144)
+                    if not blk:
+                        break
+                    digest.update(blk)
+            self._publish_temp_file(temporary, destination, force=force)
+            temporary = None
+        except OSError as error:
+            raise DeviceError("file_write_failed", str(error)) from error
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {
+            "ok": True,
+            "path": str(destination),
+            "image": chosen.get("name"),
+            "imagePath": chosen.get("path"),
+            "uuid": chosen.get("uuid"),
+            "loadAddress": hex(load_addr),
+            "slide": hex(slide),
+            "bytes": max_file_end,
+            "readBytes": total_written,
+            "sha256": digest.hexdigest(),
+            "segments": written_segments,
+            "skippedSegments": skipped_segments,
+            "fullMacho": True,
+            "bundleId": target.bundle_id,
+            "processGeneration": target.generation,
         }
 
     def _read_memory_bytes(self, target: ProcessTarget, address: int, size: int) -> tuple[bytes, dict[str, Any]]:
@@ -1013,8 +1186,9 @@ class ApplicationService:
             raw_ptr = struct.unpack("<Q", ptr_bytes[:8])[0]
             pac_stripped = False
             resolved_ptr = raw_ptr
-            if strip_pac and raw_ptr != 0 and (raw_ptr >> 48) != 0 and (raw_ptr >> 48) != 0xFFFF:
-                candidate = raw_ptr & 0x0000FFFFFFFFFFFF
+            if strip_pac and raw_ptr != 0 and (raw_ptr >> 39) != 0 and (raw_ptr >> 39) != 0x1FFFFFF:
+                # iOS ARM64e uses T0SZ=25 (39-bit user VA [38:0], PAC in [63:39]) (IDH-03).
+                candidate = raw_ptr & 0x0000007FFFFFFFFF
                 if candidate != 0:
                     resolved_ptr = candidate
                     pac_stripped = True

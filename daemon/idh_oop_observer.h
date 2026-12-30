@@ -9,3 +9,5 @@ NSDictionary *IDHOopMemoryRead(NSDictionary *arguments);
 NSDictionary *IDHOopScanCrypto(NSDictionary *arguments);
 NSDictionary *IDHOopSampleThreads(NSDictionary *arguments);
 NSDictionary *IDHOopHwWatch(NSDictionary *arguments);
+NSDictionary *IDHOopListImages(NSDictionary *arguments);
+NSDictionary *IDHOopVmRegions(NSDictionary *arguments);

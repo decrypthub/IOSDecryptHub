@@ -55,13 +55,11 @@ Always respond in Chinese-simplified.
 - 提交格式 `type: 中文描述`。不提交构建产物、生成头、签名工具、私钥、凭据或捕获数据。
 - 远程 Mac 连接参数只在本机 memory，不写仓库。
 
-## 当前基线（2026-12-29）
+## 当前基线（2026-12-30）
 
-- **原生越狱主线：`v2.1.1`**（`Makefile` `VERSION := 2.1.1`，最低系统 `iOS 15.0`，**99 项设备总能力**：82 项进程内 + 17 项设备级含 4 项 Mode-0 零注入 Mach 观测 `oop_memory_read`/`oop_scan_crypto`/`oop_sample_threads`/`oop_hw_watch`，Rootless `arm64` + RootHide `arm64/arm64e`）：
-  - `v2.1.1` 合并 palera1n Rootless 两级沙箱兼容 IPC（#29：per-boot Mach Sandbox Extension + 内核四元组认证回环兜底）、`qbdi_live` 延迟释放防 UAF、`analysis.m` 负偏移序言与 PAC 间接分支识别、`dh_thunk` 暂停/过滤早退 flow 守卫、`idhjd` 16-worker 防饿死与 `idh_oop_observer` 跨 64KB 块加密扫描重叠缓冲；
-  - 含导入桩/mid-function 16B/ASLR 漂移硬检、`x30` 内联跳表分发器危险预检、`fast_read` 通道、VMP 安全栈回溯（`arm64_step_frame_safe`）、命中期无锁 seqlock 线程/GCD 队列池过滤（含 ARM64 acquire fence）、全仓清零 `objc_copyClassList()`、QBDI 增强与 WebKit XPC/AppEx Loader 隔离。
-  - 新签出源码构建原生包前按 README 准备 Dobby / QBDI 依赖（QBDI 静态构建 `Config.h` 位于 `include-static/QBDI`）。
-- **仓内电脑端 CLI：`cli/` `2.3.1`（`ios-decrypt-hub 2.3.1`）**：2026-12-21 并入本仓，提供 **21 项 CLI MCP 工具**（12 项 `idh_*` + 9 项来自独立共享包 `decrypthub-vmp-core` 的 PC 侧 `vmp_*` 静态分析/Unicorn 混合仿真/Register+Stack-VM 符号提升工具，完整支持 iOS Mach-O `LC_DYLD_CHAINED_FIXUPS`、Darwin `svc #0x80`、Darwin 栈变参 ABI 与 ARMv8.1 LSE 原子指令）、7 套内置 AI 逆向 Skill、`idh doctor`、`idh pull-image` 与标准 stdio MCP 网关。
+- **原生越狱主线：`v2.2.0`**（`Makefile` `VERSION := 2.2.0`，最低系统 `iOS 15.0`，**101 项设备总能力**：82 项进程内 + 19 项设备级含 6 项 Mode-0 零注入 Mach 观测 `oop_memory_read`/`oop_scan_crypto`/`oop_sample_threads`/`oop_hw_watch`/`oop_list_images`/`oop_vm_regions`，Rootless `arm64` + RootHide `arm64/arm64e`）：
+  - `v2.2.0` 完整落盘 17 项深度 OLLVM/VMP 逆向能力审计修复（`IDH-01`..`IDH-17`）：`fishhook.c` 磁盘原始 `LC_DYLD_CHAINED_FIXUPS` 解析（修复 ARM64e 误判覆写与 4B/8B stride）、ARM64e `T0SZ=25` 39-bit PAC 剥离、`IDHOopHwWatch` 单步重装/队列排空/全寄存器+内存预览、HTTP/1.1 Keep-Alive、容器 `NSHomeDirectory()/tmp` 砸壳与干净还原 Dobby 跳板、QBDI 回调即时卸载/`compact`/`edges` 512K 轨迹/`extra_modules`/`extra_ranges`/`x16..x30+nzcv`/`MAX_MEM=8`、`dh_thunk` C 字符串描述/`arg_contains` 后置过滤/`capture_full_regs`/`capture_simd`/512 独立控制检查点槽池/声明式 `override_return`+`override_args`、`analysis.m` `__cfstring` 交叉引用+尾调用 `B`/PAC 分支/`.word` 跳转表恢复、`hook_dyld` `dh_in_hook` 防自钩与 `hook_env` `syscall`/`task_get_exception_ports`/`opendir` 反调试、RootHide 可写 `ipc-bootstrap.conf` + MRU PID 快路径及 Schema 驱动同义词归一。
+- **仓内电脑端 CLI：`cli/` `2.4.0`（`ios-decrypt-hub 2.4.0`）**：升级至 `decrypthub-vmp-core>=0.2.0`，暴露 **24 项 CLI MCP 工具**（含 `idh_pull_file`/`idh_pull_image`/`idh_dump_memory` 与修复后的注入/Mode-0 双路 `vmp_*` 实机桥接），修复 MCP 紧凑 JSON + 48 KiB 预算落盘守卫、30s 能力表缓存、动态 RPC 超时对齐、全段 `pull_image(full_macho=True)` 与 `idh_batch_operations` 错误 Schema 提示。
 - 详细迭代与验证边界以 `docs/PROGRESS.md` 顶部和 `../docs/active-work.json` 为准。
 
 ## 2026-11-28 LAN 原生收口补充（持久结构约束）

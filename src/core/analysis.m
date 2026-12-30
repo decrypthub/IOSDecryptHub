@@ -21,6 +21,9 @@
 
 #include <os/proc.h>
 #include <TargetConditionals.h>
+#if defined(__arm64e__)
+#include <ptrauth.h>
+#endif
 
 #define ANALYSIS_MAX_READ      (64 * 1024)       // 单次反汇编读取上限
 #define ANALYSIS_MAX_MEM_READ  (256 * 1024)      // read_memory 单次读内存上限
@@ -218,6 +221,34 @@ static void copy_disassembled_insn(csh handle, cs_arch arch,
     out->operands_truncated = source_count > ANALYSIS_MAX_OPERANDS ? 1 : 0;
 }
 
+// Forward declaration for function-bounds lookup in analysis_disassemble_func.
+static int lookup_func_end_bound(uint64_t address, uint64_t *end_out);
+
+static void emit_raw_arm64_word(uint64_t addr, const uint8_t *p, AnalysisInsn *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t word = 0;
+    memcpy(&word, p, sizeof(word));
+    out->address = addr;
+    out->size = 4;
+    memcpy(out->bytes, p, 4);
+    copy_text(out->mnemonic, sizeof(out->mnemonic), ".word");
+    snprintf(out->op_str, sizeof(out->op_str), "0x%08x", word);
+}
+
+static int is_trailing_arm64_padding(const uint8_t *p, size_t rem) {
+    if (rem == 0) return 1;
+    if ((rem & 3U) != 0) return 0;
+    while (rem >= 4) {
+        uint32_t w = 0;
+        memcpy(&w, p, 4);
+        // nop (0xd503201f), udf #0 (0x00000000), brk #1 (0xd4200020)
+        if (w != 0xd503201fU && w != 0x00000000U && w != 0xd4200020U) return 0;
+        p += 4;
+        rem -= 4;
+    }
+    return 1;
+}
+
 int analysis_disassemble(const uint8_t *code, size_t size, uint64_t address,
                          const char *arch, AnalysisInsn *out, int max_count) {
     if (!code || size == 0 || !out || max_count <= 0) return -1;
@@ -240,10 +271,18 @@ int analysis_disassemble(const uint8_t *code, size_t size, uint64_t address,
     size_t remaining = size;
     uint64_t cur = address;
 
-    while (count < max_count && remaining > 0 &&
-           cs_disasm_iter(handle, &p, &remaining, &cur, insn)) {
-        copy_disassembled_insn(handle, cs_a, insn, &out[count]);
-        count++;
+    while (count < max_count && remaining > 0) {
+        if (cs_disasm_iter(handle, &p, &remaining, &cur, insn)) {
+            copy_disassembled_insn(handle, cs_a, insn, &out[count]);
+            count++;
+        } else if (cs_a == CS_ARCH_ARM64 && remaining >= 4) {
+            // Inline jump-table or literal pool word: emit .word and advance 4 bytes instead of truncating.
+            emit_raw_arm64_word(cur, p, &out[count]);
+            p += 4; remaining -= 4; cur += 4;
+            count++;
+        } else {
+            break;
+        }
     }
 
     cs_free(insn, 1);
@@ -293,6 +332,17 @@ int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *ar
     if (!out || max_count <= 0) return -1;
     if (max_bytes == 0 || max_bytes > ANALYSIS_MAX_READ) max_bytes = ANALYSIS_MAX_READ;
 
+    // 结合 LC_FUNCTION_STARTS / __unwind_info 函数边界，防止 OLLVM 多出口函数在首个早 ret 截断
+    uint64_t func_end_bound = 0;
+    int have_func_bound = 0;
+    if (lookup_func_end_bound(address, &func_end_bound) && func_end_bound > address) {
+        uint64_t span = func_end_bound - address;
+        if (span <= ANALYSIS_MAX_READ) {
+            have_func_bound = 1;
+            if (span < max_bytes) max_bytes = (size_t)span;
+        }
+    }
+
     uint8_t *buf = malloc(max_bytes);
     if (!buf) return -1;
     vm_size_t outsize = 0;
@@ -317,13 +367,21 @@ int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *ar
     const uint8_t *p = buf;
     size_t remaining = (size_t)outsize;
     uint64_t cur = address;
-    while (count < max_count && remaining > 0 &&
-           cs_disasm_iter(handle, &p, &remaining, &cur, insn)) {
-        copy_disassembled_insn(handle, cs_a, insn, &out[count]);
-        count++;
-        // 函数边界启发式: 遇到 ret/retaa/retab 收尾; 开头 8 条内遇到 br/braa 视为桩/跳板立即停。
-        if (is_ret_mnemonic(insn->mnemonic)) break;
-        if (count <= 8 && is_indirect_branch_mnemonic(insn->mnemonic)) break;
+    while (count < max_count && remaining > 0) {
+        if (cs_disasm_iter(handle, &p, &remaining, &cur, insn)) {
+            copy_disassembled_insn(handle, cs_a, insn, &out[count]);
+            count++;
+            if (is_ret_mnemonic(insn->mnemonic)) {
+                if (!have_func_bound || is_trailing_arm64_padding(p, remaining)) break;
+            }
+            if (!have_func_bound && count <= 8 && is_indirect_branch_mnemonic(insn->mnemonic)) break;
+        } else if (cs_a == CS_ARCH_ARM64 && remaining >= 4) {
+            emit_raw_arm64_word(cur, p, &out[count]);
+            p += 4; remaining -= 4; cur += 4;
+            count++;
+        } else {
+            break;
+        }
     }
 
     cs_free(insn, 1);
@@ -1171,8 +1229,17 @@ static const struct mach_header_64 *image_containing_address(uint64_t addr,
 
 static inline int in_range(uint64_t a, uint64_t lo, uint64_t hi) { return lo && a >= lo && a < hi; }
 
-// tier-1 PAC 处理: arm64 上是空操作; arm64e 上抹掉高位鉴权位到 48-bit VA。
-static inline uint64_t strip_pac(uint64_t p) { return p & 0x0000FFFFFFFFFFFFULL; }
+// ARM64e PAC 剥离 (IDH-03): arm64e 原生走 ptrauth_strip (按硬件 T0SZ=25 精准剥离 [63:39]);
+// iOS arm64 兼容切片按 39-bit 用户态 VA (T0SZ=25) 剥离高 PAC 位; macOS 保持 48-bit。
+static inline uint64_t strip_pac(uint64_t p) {
+#if defined(__arm64e__)
+    return (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)p, ptrauth_key_asia);
+#elif !TARGET_OS_OSX
+    return p & 0x0000007FFFFFFFFFULL;
+#else
+    return p & 0x0000FFFFFFFFFFFFULL;
+#endif
+}
 
 // 安全读 8 字节指针。成功返回 1。
 static int read_ptr(uint64_t addr, uint64_t *out) {
@@ -1413,6 +1480,31 @@ static int resolve_func_bounds(FuncStartsCache *c, uint64_t addr,
 static int resolve_func(FuncStartsCache *c, uint64_t addr,
                         uint64_t *start_rt, uint64_t *start_vm, uint64_t *off) {
     return resolve_func_bounds(c, addr, start_rt, NULL, start_vm, off);
+}
+
+static int lookup_func_end_bound(uint64_t address, uint64_t *end_out) {
+    if (end_out) *end_out = 0;
+    uint64_t norm = address;
+    intptr_t slide = 0;
+    uint64_t text_lo = 0, text_hi = 0;
+    const struct mach_header_64 *mh = image_containing_address(
+        norm, &slide, NULL, 0, &text_lo, &text_hi,
+        NULL, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL);
+    if (!mh) {
+        uint64_t stripped = strip_pac(norm);
+        if (stripped != norm) {
+            norm = stripped;
+            mh = image_containing_address(
+                norm, &slide, NULL, 0, &text_lo, &text_hi,
+                NULL, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL);
+        }
+    }
+    if (!mh) return 0;
+    FuncStartsCache *fc = func_starts_for(mh, slide, text_hi);
+    uint64_t fstart = 0, fend = 0, fvm = 0, foff = 0;
+    if (!resolve_func_bounds(fc, norm, &fstart, &fend, &fvm, &foff) || fend <= norm) return 0;
+    if (end_out) *end_out = fend;
+    return 1;
 }
 
 static int resolve_stub_target_symbol(uint64_t stub_addr, uint64_t *target_out,
@@ -1772,12 +1864,15 @@ int analysis_find_xrefs(const char *image_query,
     uint64_t cur = scan.scan_start;
     uint64_t scanned = 0;
     int found = 0;
+    uint64_t reg_page[31]; uint8_t reg_valid[31];
+    memset(reg_valid, 0, sizeof(reg_valid));
     uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
     while (remaining >= 4) {
         if (!cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
             code += 4; remaining -= 4; cur += 4;
             scan.skipped_words++;
+            memset(reg_valid, 0, sizeof(reg_valid));
             if ((scan.skipped_words & 4095U) == 0 &&
                 (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
                 scan.time_budget_reached = 1; scan.has_more = 1; scan.scan_end = cur;
@@ -1795,66 +1890,110 @@ int analysis_find_xrefs(const char *image_query,
             scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
             break;
         }
-        if (insn->id != ARM64_INS_BL) continue;
-
         cs_arm64 *a = &insn->detail->arm64;
-        if (a->op_count < 1 || a->operands[0].type != ARM64_OP_IMM) continue;
-        uint64_t tgt = (uint64_t)a->operands[0].imm;
 
-        // 分类 + 解析真实目标。
-        const char *kind = "call_direct";
-        uint64_t resolved = tgt;
-        char rname[256] = {0}; uint64_t roff = 0;
+        if (insn->id == ARM64_INS_ADRP && a->op_count >= 2 &&
+            a->operands[0].type == ARM64_OP_REG && a->operands[1].type == ARM64_OP_IMM) {
+            int di = (a->operands[0].reg >= ARM64_REG_X0 && a->operands[0].reg <= ARM64_REG_X28)
+                   ? (int)(a->operands[0].reg - ARM64_REG_X0)
+                   : (a->operands[0].reg == ARM64_REG_FP ? 29 : (a->operands[0].reg == ARM64_REG_LR ? 30 : -1));
+            if (di >= 0) { reg_page[di] = (uint64_t)a->operands[1].imm; reg_valid[di] = 1; }
+            continue;
+        }
 
-        if (in_range(tgt, st_lo, st_hi) || in_range(tgt, au_lo, au_hi)) {
-            kind = "call_import_stub";
-            uint64_t slot = 0, raw = 0;
-            if (decode_stub_slot(hs, sinsn, tgt, &slot) && read_ptr(slot, &raw)) {
-                uint64_t stripped = strip_pac(raw);
-                // 先按原值 dladdr, 不中再按 strip 后的值(arm64e auth 指针)。
-                if (name_at(raw, rname, sizeof(rname), &roff)) resolved = raw;
-                else if (name_at(stripped, rname, sizeof(rname), &roff)) resolved = stripped;
-                else resolved = stripped;   // lazy 未绑定/无符号: 记裸值, 保留调用点
+        int is_tail = 0, is_addr_ref = 0;
+        uint64_t tgt = 0;
+        int have_tgt = 0;
+        if (insn->id == ARM64_INS_BL && a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM) {
+            tgt = (uint64_t)a->operands[0].imm;
+            have_tgt = 1;
+        } else if (insn->id == ARM64_INS_B && a->cc == ARM64_CC_INVALID &&
+                   a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM) {
+            tgt = (uint64_t)a->operands[0].imm;
+            is_tail = 1;
+            have_tgt = 1;
+        } else if (insn->id == ARM64_INS_ADR && a->op_count >= 2 &&
+                   a->operands[1].type == ARM64_OP_IMM) {
+            tgt = (uint64_t)a->operands[1].imm;
+            is_addr_ref = 1;
+            have_tgt = 1;
+        } else if (insn->id == ARM64_INS_ADD && a->op_count >= 3 &&
+                   a->operands[1].type == ARM64_OP_REG && a->operands[2].type == ARM64_OP_IMM) {
+            arm64_reg br = a->operands[1].reg;
+            int bi = (br >= ARM64_REG_X0 && br <= ARM64_REG_X28)
+                   ? (int)(br - ARM64_REG_X0)
+                   : (br == ARM64_REG_FP ? 29 : (br == ARM64_REG_LR ? 30 : -1));
+            if (bi >= 0 && reg_valid[bi]) {
+                tgt = reg_page[bi] + (uint64_t)a->operands[2].imm;
+                is_addr_ref = 1;
+                have_tgt = 1;
             }
-            // slot 解不出: resolved 仍 == tgt(stub 地址), rname 空
-        } else if (in_range(tgt, oc_lo, oc_hi)) {
-            kind = "call_objc_stub";
-            resolved = tgt;
-            name_at(tgt, rname, sizeof(rname), &roff);   // 拿不到就空串, 符号领域回退 objc_stub@
-        } else {
-            name_at(tgt, rname, sizeof(rname), &roff);
         }
 
-        // 命中判定: 地址相等(裸目标或解析后目标) 或 符号名相等; objc_stub 额外允许
-        // "sym$..." 前缀(现代 objc_msgSend$selector 降级 stub)。
-        int addr_match = (query_addr && (resolved == query_addr || tgt == query_addr));
-        int name_match = 0;
-        if (sym_deunder[0] && rname[0]) {
-            if (strcmp(rname, sym_deunder) == 0) name_match = 1;
-            else if (strcmp(kind, "call_objc_stub") == 0) {
-                size_t L = strlen(sym_deunder);
-                if (strncmp(rname, sym_deunder, L) == 0 && rname[L] == '$') name_match = 1;
+        if (have_tgt) {
+            // 分类 + 解析真实目标。
+            const char *kind = is_addr_ref ? "addr_ref" : (is_tail ? "tail_call" : "call_direct");
+            uint64_t resolved = tgt;
+            char rname[256] = {0}; uint64_t roff = 0;
+
+            if (in_range(tgt, st_lo, st_hi) || in_range(tgt, au_lo, au_hi)) {
+                kind = is_addr_ref ? "addr_ref" : (is_tail ? "tail_import_stub" : "call_import_stub");
+                uint64_t slot = 0, raw = 0;
+                if (decode_stub_slot(hs, sinsn, tgt, &slot) && read_ptr(slot, &raw)) {
+                    uint64_t stripped = strip_pac(raw);
+                    if (name_at(raw, rname, sizeof(rname), &roff)) resolved = raw;
+                    else if (name_at(stripped, rname, sizeof(rname), &roff)) resolved = stripped;
+                    else resolved = stripped;
+                }
+            } else if (in_range(tgt, oc_lo, oc_hi)) {
+                kind = is_addr_ref ? "addr_ref" : (is_tail ? "tail_objc_stub" : "call_objc_stub");
+                resolved = tgt;
+                name_at(tgt, rname, sizeof(rname), &roff);
+            } else {
+                name_at(tgt, rname, sizeof(rname), &roff);
+            }
+
+            // 命中判定: 地址相等(裸目标或解析后目标) 或 符号名相等;
+            // 对于 addr_ref，按名匹配时只认精确起点 (roff == 0) 防止误报函数内部偏移。
+            int addr_match = (query_addr && (resolved == query_addr || tgt == query_addr));
+            int name_match = 0;
+            if (sym_deunder[0] && rname[0] && (!is_addr_ref || roff == 0)) {
+                if (strcmp(rname, sym_deunder) == 0) name_match = 1;
+                else if (strcmp(kind, "call_objc_stub") == 0 || strcmp(kind, "tail_objc_stub") == 0) {
+                    size_t L = strlen(sym_deunder);
+                    if (strncmp(rname, sym_deunder, L) == 0 && rname[L] == '$') name_match = 1;
+                }
+            }
+            if (addr_match || name_match) {
+                if (found >= max_results) {
+                    scan.result_limit_reached = 1;
+                    scan.has_more = 1;
+                    scan.scan_end = insn->address;
+                    scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+                    break;
+                }
+                AnalysisXref *r = &out[found++];
+                r->call_site = insn->address;
+                r->target = tgt;
+                r->resolved_target = resolved;
+                strncpy(r->kind, kind, sizeof(r->kind) - 1); r->kind[sizeof(r->kind) - 1] = '\0';
+                strncpy(r->resolved_name, rname, sizeof(r->resolved_name) - 1);
+                r->resolved_name[sizeof(r->resolved_name) - 1] = '\0';
+                attribute_call_site(fc, slide, r);
+                snprintf(r->insn_text, sizeof(r->insn_text), "%s %s", insn->mnemonic, insn->op_str);
             }
         }
-        if (!addr_match && !name_match) continue;
 
-        if (found >= max_results) {
-            scan.result_limit_reached = 1;
-            scan.has_more = 1;
-            scan.scan_end = insn->address;
-            scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
-            break;
+        // 失效被写寄存器（先用后失效）
+        for (uint8_t i = 0; i < a->op_count; i++) {
+            if (a->operands[i].type == ARM64_OP_REG && (a->operands[i].access & CS_AC_WRITE)) {
+                arm64_reg wr = a->operands[i].reg;
+                int wi = (wr >= ARM64_REG_X0 && wr <= ARM64_REG_X28)
+                       ? (int)(wr - ARM64_REG_X0)
+                       : (wr == ARM64_REG_FP ? 29 : (wr == ARM64_REG_LR ? 30 : -1));
+                if (wi >= 0) reg_valid[wi] = 0;
+            }
         }
-        AnalysisXref *r = &out[found++];
-        r->call_site = insn->address;
-        r->target = tgt;
-        r->resolved_target = resolved;
-        strncpy(r->kind, kind, sizeof(r->kind) - 1); r->kind[sizeof(r->kind) - 1] = '\0';
-        strncpy(r->resolved_name, rname, sizeof(r->resolved_name) - 1);
-        r->resolved_name[sizeof(r->resolved_name) - 1] = '\0';
-        // from_func: dladdr 符号优先, 否则 LC_FUNCTION_STARTS 归属到 sub_<runtime>, 都无则留空。
-        attribute_call_site(fc, slide, r);
-        snprintf(r->insn_text, sizeof(r->insn_text), "%s %s", insn->mnemonic, insn->op_str);
     }
 
     cs_free(insn, 1);
@@ -1936,6 +2075,66 @@ static int string_sec_global(uint64_t addr, char *out_label, size_t len, uint64_
     return 0;
 }
 
+// 安全读一个 64 位 CFConstantString (__cfstring, 32B: +0x00 isa, +0x08 flags, +0x10 data, +0x18 len)。
+// 支持 ASCII/UTF-8 以及 UTF-16LE (flags & 0x10) 常量 @"..." 字符串 (IDH-10)。
+static int read_cfstring(uint64_t cf_addr, char *buf, size_t buflen, uint64_t *out_data_addr) {
+    if (out_data_addr) *out_data_addr = 0;
+    if (!buf || buflen < 2) return 0;
+    buf[0] = '\0';
+    uint64_t words[4] = {0, 0, 0, 0};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)cf_addr, sizeof(words),
+                          (vm_address_t)words, &got) != KERN_SUCCESS || got != sizeof(words)) {
+        return 0;
+    }
+    uint64_t flags = words[1];
+    uint64_t data_ptr = strip_pac(words[2]);
+    uint64_t clen = words[3];
+    if (!data_ptr || clen == 0 || clen > 1048576ULL) return 0;
+    if (out_data_addr) *out_data_addr = data_ptr;
+
+    if (flags & 0x10ULL) {
+        // UTF-16LE (kCFStringFlagIsUnicode)
+        uint16_t u16[96];
+        size_t nchars = (clen < 96ULL) ? (size_t)clen : 96U;
+        vm_size_t ugot = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)data_ptr,
+                              (vm_size_t)(nchars * sizeof(uint16_t)),
+                              (vm_address_t)u16, &ugot) != KERN_SUCCESS || ugot < 2) {
+            return 0;
+        }
+        size_t avail = (size_t)(ugot / 2);
+        size_t out_pos = 0;
+        for (size_t i = 0; i < avail && out_pos + 4 < buflen; i++) {
+            uint16_t ch = u16[i];
+            if (ch == 0) break;
+            if (ch < 0x80) {
+                buf[out_pos++] = (char)ch;
+            } else if (ch < 0x800) {
+                buf[out_pos++] = (char)(0xC0 | (ch >> 6));
+                buf[out_pos++] = (char)(0x80 | (ch & 0x3F));
+            } else {
+                buf[out_pos++] = (char)(0xE0 | (ch >> 12));
+                buf[out_pos++] = (char)(0x80 | ((ch >> 6) & 0x3F));
+                buf[out_pos++] = (char)(0x80 | (ch & 0x3F));
+            }
+        }
+        buf[out_pos] = '\0';
+        return (int)out_pos;
+    }
+
+    size_t want = (clen < buflen - 1) ? (size_t)clen : (buflen - 1);
+    vm_size_t sgot = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)data_ptr, (vm_size_t)want,
+                          (vm_address_t)buf, &sgot) != KERN_SUCCESS || sgot == 0) {
+        return 0;
+    }
+    size_t actual = 0;
+    for (; actual < (size_t)sgot && buf[actual] != '\0'; actual++) {}
+    buf[actual] = '\0';
+    return (int)actual;
+}
+
 int analysis_find_string_refs(const char *image_query,
                               const char *query_str, uint64_t query_addr,
                               uint64_t scan_offset, uint64_t scan_size,
@@ -1975,7 +2174,24 @@ int analysis_find_string_refs(const char *image_query,
             nstr++;
         }
     }
-    if (nstr == 0) { if (out_scan) *out_scan = scan; return 0; }   // 无字符串 section
+
+    // ObjC @"..." 常量字符串节 (__cfstring): Clang 生成 ADRP+ADD 指向 32B CFConstantString (IDH-10)
+    SecRange cfsec[4]; int ncf = 0;
+    static const char *CFS[][2] = {
+        {"__DATA", "__cfstring"}, {"__DATA_CONST", "__cfstring"},
+        {"__AUTH_CONST", "__cfstring"}, {"__AUTH", "__cfstring"},
+    };
+    char cfLabels[4][40] = {{0}};
+    for (int i = 0; i < 4 && ncf < 4; i++) {
+        uint64_t lo, hi;
+        if (xref_sect_range(mh, slide, CFS[i][0], CFS[i][1], &lo, &hi)) {
+            const struct section_64 *s = dh_macho_find_section(mh, CFS[i][0], CFS[i][1]);
+            snprintf(cfLabels[ncf], sizeof(cfLabels[ncf]), "%.16s,%.16s", s->segname, s->sectname);
+            cfsec[ncf].lo = lo; cfsec[ncf].hi = hi; cfsec[ncf].label = cfLabels[ncf];
+            ncf++;
+        }
+    }
+    if (nstr == 0 && ncf == 0) { if (out_scan) *out_scan = scan; return 0; }
 
     // 指针 section(slot 存指向字符串的指针) — 间接引用 ADRP+LDR 用, 白名单防误报
     SecRange ptrsec[16]; int nptr = 0;
@@ -1984,7 +2200,7 @@ int analysis_find_string_refs(const char *image_query,
         {"__DATA", "__objc_classrefs"}, {"__DATA_CONST", "__objc_classrefs"},
         {"__DATA", "__objc_superrefs"}, {"__DATA_CONST", "__objc_superrefs"},
         {"__DATA", "__got"}, {"__DATA_CONST", "__got"}, {"__DATA_CONST", "__auth_got"},
-        {"__DATA", "__la_symbol_ptr"}, {"__DATA", "__cfstring"}, {"__DATA_CONST", "__cfstring"},
+        {"__AUTH_CONST", "__auth_got"}, {"__DATA", "__la_symbol_ptr"},
     };
     for (int i = 0; i < (int)(sizeof(PS)/sizeof(PS[0])) && nptr < 16; i++) {
         uint64_t lo, hi;
@@ -2049,24 +2265,28 @@ int analysis_find_string_refs(const char *image_query,
             continue;   // ADRP 只设缓存, 不作为使用点
         }
 
-        // 恢复候选数据地址: ADD 直接 / LDR 间接
-        int hit = 0, indirect = 0;
-        uint64_t str_addr = 0;
+        // 恢复候选数据地址: ADD/ADR 直接 (__cstring 或 __cfstring) / LDR 间接
+        int hit = 0, indirect = 0, is_cfstring = 0;
+        uint64_t str_addr = 0, cf_addr = 0;
         if (insn->id == ARM64_INS_ADD && a->op_count >= 3 &&
             a->operands[1].type == ARM64_OP_REG && a->operands[2].type == ARM64_OP_IMM) {
             int bi = xreg_idx(a->operands[1].reg);
             if (bi >= 0 && reg_valid[bi]) {
-                str_addr = reg_page[bi] + (uint64_t)a->operands[2].imm;
-                if (classify_sec(str_addr, strsec, nstr)) { hit = 1; indirect = 0; }
+                uint64_t cand = reg_page[bi] + (uint64_t)a->operands[2].imm;
+                if (classify_sec(cand, strsec, nstr)) { str_addr = cand; hit = 1; indirect = 0; }
+                else if (classify_sec(cand, cfsec, ncf)) { cf_addr = cand; hit = 1; indirect = 0; is_cfstring = 1; }
             }
+        } else if (insn->id == ARM64_INS_ADR && a->op_count >= 2 &&
+                   a->operands[1].type == ARM64_OP_IMM) {
+            uint64_t cand = (uint64_t)a->operands[1].imm;
+            if (classify_sec(cand, strsec, nstr)) { str_addr = cand; hit = 1; indirect = 0; }
+            else if (classify_sec(cand, cfsec, ncf)) { cf_addr = cand; hit = 1; indirect = 0; is_cfstring = 1; }
         } else if (insn->id == ARM64_INS_LDR && a->op_count >= 2 &&
                    a->operands[1].type == ARM64_OP_MEM &&
                    a->operands[1].mem.index == ARM64_REG_INVALID) {
             int bi = xreg_idx(a->operands[1].mem.base);
             if (bi >= 0 && reg_valid[bi]) {
                 uint64_t slot = reg_page[bi] + (uint64_t)a->operands[1].mem.disp;
-                // 仅认白名单指针 section(selrefs/got/...); 读出指针即为候选, 目标可能跨镜像
-                // (运行时 selref 已定到别处的 SEL), 故不在此限定目标 section, 交由下面读串+匹配。
                 if (classify_sec(slot, ptrsec, nptr)) {
                     uint64_t raw = 0;
                     if (read_ptr(slot, &raw)) { str_addr = strip_pac(raw); hit = 1; indirect = 1; }
@@ -2076,10 +2296,15 @@ int analysis_find_string_refs(const char *image_query,
 
         if (hit) {
             char sbuf[192];
-            int slen = read_cstring(str_addr, sbuf, sizeof(sbuf));
+            int slen = 0;
+            if (is_cfstring) {
+                slen = read_cfstring(cf_addr, sbuf, sizeof(sbuf), &str_addr);
+            } else {
+                slen = read_cstring(str_addr, sbuf, sizeof(sbuf));
+            }
             int match = 0;
             if (slen > 0) {
-                if (query_addr) match = (str_addr == query_addr);
+                if (query_addr) match = (str_addr == query_addr || (is_cfstring && cf_addr == query_addr));
                 else if (query_str && query_str[0]) match = (strstr(sbuf, query_str) != NULL);
             }
             if (match && insn->address >= scan.scan_start) {
@@ -2092,14 +2317,22 @@ int analysis_find_string_refs(const char *image_query,
                 }
                 AnalysisStringRef *r = &out[found++];
                 r->ref_site = insn->address;
-                r->string_addr = str_addr;
+                r->string_addr = is_cfstring ? (str_addr ? str_addr : cf_addr) : str_addr;
                 r->indirect = indirect;
                 strncpy(r->string, sbuf, sizeof(r->string) - 1); r->string[sizeof(r->string) - 1] = '\0';
-                // section + vmaddr: 直接引用在被扫镜像内; 间接引用目标可能跨镜像, 走全局判定。
                 const char *lbl = NULL; char glbl[32];
-                if (!indirect) { lbl = classify_sec(str_addr, strsec, nstr); r->string_vmaddr = str_addr - (uint64_t)slide; }
-                else if (string_sec_global(str_addr, glbl, sizeof(glbl), &r->string_vmaddr)) lbl = glbl;
-                else { lbl = "(external)"; r->string_vmaddr = 0; }
+                if (is_cfstring) {
+                    lbl = classify_sec(cf_addr, cfsec, ncf);
+                    r->string_vmaddr = r->string_addr - (uint64_t)slide;
+                } else if (!indirect) {
+                    lbl = classify_sec(str_addr, strsec, nstr);
+                    r->string_vmaddr = str_addr - (uint64_t)slide;
+                } else if (string_sec_global(str_addr, glbl, sizeof(glbl), &r->string_vmaddr)) {
+                    lbl = glbl;
+                } else {
+                    lbl = "(external)";
+                    r->string_vmaddr = 0;
+                }
                 strncpy(r->section, lbl ?: "?", sizeof(r->section) - 1); r->section[sizeof(r->section) - 1] = '\0';
                 snprintf(r->insn_text, sizeof(r->insn_text), "%s %s", insn->mnemonic, insn->op_str);
                 attribute_addr(fc, slide, insn->address, r->from_func, sizeof(r->from_func),
@@ -2313,8 +2546,15 @@ int analysis_find_selector_refs(const char *image_query,
         // === 阶段1: 用「当前(旧)状态」识别 objc 调用点并记录 ===
         int x1 = 1;   // ARM64_REG_X1 → 索引 1
         int recorded = 0;
-        // 路径 B: bl 到 __objc_stubs
-        if (insn->id == ARM64_INS_BL && a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM &&
+        int is_uncond_b = (insn->id == ARM64_INS_B && a->cc == ARM64_CC_INVALID);
+        int is_ind_call = (insn->id == ARM64_INS_BLR || insn->id == ARM64_INS_BR ||
+                           insn->id == ARM64_INS_BLRAA || insn->id == ARM64_INS_BLRAAZ ||
+                           insn->id == ARM64_INS_BLRAB || insn->id == ARM64_INS_BLRABZ ||
+                           insn->id == ARM64_INS_BRAA || insn->id == ARM64_INS_BRAAZ ||
+                           insn->id == ARM64_INS_BRAB || insn->id == ARM64_INS_BRABZ);
+        // 路径 B: bl 或尾调用 b 到 __objc_stubs
+        if ((insn->id == ARM64_INS_BL || is_uncond_b) &&
+            a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM &&
             in_range((uint64_t)a->operands[0].imm, oc_lo, oc_hi)) {
             uint64_t stubt = (uint64_t)a->operands[0].imm;
             char sel[256]; uint64_t sslot = 0;
@@ -2343,15 +2583,16 @@ int analysis_find_selector_refs(const char *image_query,
                 recorded = 1;
             }
         }
-        // 路径 A: (bl/blr) 到 objc_msgSend, x1 持 selector
+        // 路径 A: (bl/b/blr/br/blraa*/braa*) 到 objc_msgSend, x1 持 selector
         else if (sel_state[x1].valid) {
             const char *variant = NULL;
-            if (insn->id == ARM64_INS_BL && a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM) {
+            if ((insn->id == ARM64_INS_BL || is_uncond_b) &&
+                a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM) {
                 char nm[256];
                 if (resolve_bl_name(hs, sinsn, (uint64_t)a->operands[0].imm,
                                     st_lo, st_hi, au_lo, au_hi, nm, sizeof(nm)))
                     variant = msgsend_canon(nm);
-            } else if (insn->id == ARM64_INS_BLR && a->op_count >= 1 && a->operands[0].type == ARM64_OP_REG) {
+            } else if (is_ind_call && a->op_count >= 1 && a->operands[0].type == ARM64_OP_REG) {
                 int ri = xreg_idx(a->operands[0].reg);
                 if (ri >= 0 && msg_state[ri]) variant = msg_name[ri];
             }
@@ -2415,7 +2656,9 @@ int analysis_find_selector_refs(const char *image_query,
                 if (wi >= 0) { reg_valid[wi] = 0; sel_state[wi].valid = 0; msg_state[wi] = 0; }
             }
         }
-        if (insn->id == ARM64_INS_BL || insn->id == ARM64_INS_BLR) {
+        if (insn->id == ARM64_INS_BL || insn->id == ARM64_INS_BLR ||
+            insn->id == ARM64_INS_BLRAA || insn->id == ARM64_INS_BLRAAZ ||
+            insn->id == ARM64_INS_BLRAB || insn->id == ARM64_INS_BLRABZ) {
             for (int i = 0; i <= 18; i++) { sel_state[i].valid = 0; msg_state[i] = 0; }
         }
 
@@ -2487,12 +2730,15 @@ int analysis_find_function_refs(const char *image_query,
     uint64_t cur = scan.scan_start;
     uint64_t scanned = 0;
     int found = 0;
+    uint64_t reg_page[31]; uint8_t reg_valid[31];
+    memset(reg_valid, 0, sizeof(reg_valid));
     uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
     while (remaining >= 4) {
         if (!cs_disasm_iter(h, &code, &remaining, &cur, insn)) {
             code += 4; remaining -= 4; cur += 4;
             scan.skipped_words++;
+            memset(reg_valid, 0, sizeof(reg_valid));
             if ((scan.skipped_words & 4095U) == 0 &&
                 (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0_ns) >= ANALYSIS_SCAN_TIME_BUDGET_NS) {
                 scan.time_budget_reached = 1; scan.has_more = 1; scan.scan_end = cur;
@@ -2510,47 +2756,85 @@ int analysis_find_function_refs(const char *image_query,
             scan.next_scan_offset = (cur > text_lo) ? (cur - text_lo) : scan.scan_offset;
             break;
         }
-        if (insn->id != ARM64_INS_BL) continue;
-
         cs_arm64 *a = &insn->detail->arm64;
-        if (a->op_count < 1 || a->operands[0].type != ARM64_OP_IMM) continue;
-        uint64_t tgt = (uint64_t)a->operands[0].imm;
-        if (!in_range(tgt, text_lo, text_hi)) continue;   // 只认落在 __text 的内部调用
 
-        // 归属主调(call_site)与被调(target)。
-        char ff[256]; uint64_t foff = 0, fstart = 0, fvm = 0;
-        char tf[256]; uint64_t toff = 0, tstart = 0, tvm = 0;
-        attribute_addr(fc, slide, insn->address, ff, sizeof(ff), &foff, &fstart, &fvm);
-        attribute_addr(fc, slide, tgt,           tf, sizeof(tf), &toff, &tstart, &tvm);
-
-        int is_caller = (want_callers && tstart == qstart);   // 有人调用了查询函数
-        int is_callee = (want_callees && fstart == qstart);   // 查询函数调用了别人
-        if (!is_caller && !is_callee) continue;
-
-        // both 模式下一条边可能同时满足(查询函数自调用): 各记一条以标清 relation。
-        for (int pass = 0; pass < 2; pass++) {
-            int rel_caller = (pass == 0);
-            if (rel_caller && !is_caller) continue;
-            if (!rel_caller && !is_callee) continue;
-            if (found >= max_results) {
-                scan.result_limit_reached = 1;
-                scan.has_more = 1;
-                scan.scan_end = insn->address;
-                scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
-                break;
-            }
-            AnalysisFuncRef *r = &out[found++];
-            memset(r, 0, sizeof(*r));
-            strncpy(r->relation, rel_caller ? "caller" : "callee", sizeof(r->relation) - 1);
-            r->call_site = insn->address;
-            r->target_addr = tgt;
-            strncpy(r->from_func, ff, sizeof(r->from_func) - 1);
-            r->from_offset = foff; r->from_func_start = fstart; r->from_func_vmaddr = fvm;
-            strncpy(r->to_func, tf, sizeof(r->to_func) - 1);
-            r->to_offset = toff; r->to_func_start = tstart; r->to_func_vmaddr = tvm;
-            snprintf(r->insn_text, sizeof(r->insn_text), "%s %s", insn->mnemonic, insn->op_str);
+        if (insn->id == ARM64_INS_ADRP && a->op_count >= 2 &&
+            a->operands[0].type == ARM64_OP_REG && a->operands[1].type == ARM64_OP_IMM) {
+            int di = xreg_idx(a->operands[0].reg);
+            if (di >= 0) { reg_page[di] = (uint64_t)a->operands[1].imm; reg_valid[di] = 1; }
+            continue;
         }
-        if (scan.result_limit_reached) break;
+
+        uint64_t tgt = 0;
+        int have_tgt = 0, is_tail = 0, is_addr = 0;
+        if (insn->id == ARM64_INS_BL && a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM) {
+            tgt = (uint64_t)a->operands[0].imm;
+            have_tgt = 1;
+        } else if (insn->id == ARM64_INS_B && a->cc == ARM64_CC_INVALID &&
+                   a->op_count >= 1 && a->operands[0].type == ARM64_OP_IMM) {
+            tgt = (uint64_t)a->operands[0].imm;
+            is_tail = 1;
+            have_tgt = 1;
+        } else if (insn->id == ARM64_INS_ADR && a->op_count >= 2 && a->operands[1].type == ARM64_OP_IMM) {
+            tgt = (uint64_t)a->operands[1].imm;
+            is_addr = 1;
+            have_tgt = 1;
+        } else if (insn->id == ARM64_INS_ADD && a->op_count >= 3 &&
+                   a->operands[1].type == ARM64_OP_REG && a->operands[2].type == ARM64_OP_IMM) {
+            int bi = xreg_idx(a->operands[1].reg);
+            if (bi >= 0 && reg_valid[bi]) {
+                tgt = reg_page[bi] + (uint64_t)a->operands[2].imm;
+                is_addr = 1;
+                have_tgt = 1;
+            }
+        }
+
+        if (have_tgt && in_range(tgt, text_lo, text_hi)) {
+            char ff[256]; uint64_t foff = 0, fstart = 0, fvm = 0;
+            char tf[256]; uint64_t toff = 0, tstart = 0, tvm = 0;
+            attribute_addr(fc, slide, insn->address, ff, sizeof(ff), &foff, &fstart, &fvm);
+            attribute_addr(fc, slide, tgt,           tf, sizeof(tf), &toff, &tstart, &tvm);
+
+            // 尾调用 b / 取址 adr+add 只认跨函数跳向目标函数入口 (或自尾递归到 fstart), 过滤函数内局部跳转
+            int valid_edge = 1;
+            if (is_tail && tstart == fstart && tgt != fstart) valid_edge = 0;
+            if ((is_tail || is_addr) && tgt != tstart) valid_edge = 0;
+
+            int is_caller = valid_edge && (want_callers && tstart == qstart);
+            int is_callee = valid_edge && (want_callees && fstart == qstart);
+            if (is_caller || is_callee) {
+              for (int pass = 0; pass < 2; pass++) {
+                int rel_caller = (pass == 0);
+                if (rel_caller && !is_caller) continue;
+                if (!rel_caller && !is_callee) continue;
+                if (found >= max_results) {
+                    scan.result_limit_reached = 1;
+                    scan.has_more = 1;
+                    scan.scan_end = insn->address;
+                    scan.next_scan_offset = (insn->address > text_lo) ? (insn->address - text_lo) : scan.scan_offset;
+                    break;
+                }
+                AnalysisFuncRef *r = &out[found++];
+                memset(r, 0, sizeof(*r));
+                strncpy(r->relation, rel_caller ? "caller" : "callee", sizeof(r->relation) - 1);
+                r->call_site = insn->address;
+                r->target_addr = tgt;
+                strncpy(r->from_func, ff, sizeof(r->from_func) - 1);
+                r->from_offset = foff; r->from_func_start = fstart; r->from_func_vmaddr = fvm;
+                strncpy(r->to_func, tf, sizeof(r->to_func) - 1);
+                r->to_offset = toff; r->to_func_start = tstart; r->to_func_vmaddr = tvm;
+                snprintf(r->insn_text, sizeof(r->insn_text), "%s %s", insn->mnemonic, insn->op_str);
+              }
+              if (scan.result_limit_reached) break;
+            }
+        }
+
+        for (uint8_t i = 0; i < a->op_count; i++) {
+            if (a->operands[i].type == ARM64_OP_REG && (a->operands[i].access & CS_AC_WRITE)) {
+                int wi = xreg_idx(a->operands[i].reg);
+                if (wi >= 0) reg_valid[wi] = 0;
+            }
+        }
     }
 
     cs_free(insn, 1);

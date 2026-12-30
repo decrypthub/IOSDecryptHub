@@ -1,5 +1,6 @@
 // macho_dump.m — 见 macho_dump.h
 #import "macho_dump.h"
+#import "dh_thunk.h"
 
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -45,12 +46,25 @@ NSArray<DHDumpImage *> *dh_dump_list_images(void) {
     NSString *execPath   = [[NSBundle mainBundle] executablePath];
     if (bundlePath.length == 0) return out;
 
+    // 同步识别沙盒容器内动态下发/加载的 dylib (Documents/ 与 Library/, 排除 tmp/ 与自身)
+    NSString *homePath = NSHomeDirectory();
+    NSString *docsDir = nil, *libDir = nil;
+    if (homePath.length > 0 && [homePath rangeOfString:@"/Containers/Data/Application/"].location != NSNotFound) {
+        docsDir = [homePath stringByAppendingPathComponent:@"Documents"];
+        libDir  = [homePath stringByAppendingPathComponent:@"Library"];
+    }
+
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char *cname = _dyld_get_image_name(i);
         if (!cname) continue;
         NSString *path = [NSString stringWithUTF8String:cname];
-        if (!path || ![path hasPrefix:bundlePath]) continue;   // 只看本 App bundle 内的镜像
+        if (!path) continue;
+        BOOL inBundle = [path hasPrefix:bundlePath];
+        BOOL inContainer = !inBundle && ((docsDir && [path hasPrefix:docsDir]) ||
+                                         (libDir && [path hasPrefix:libDir]));
+        if (!inBundle && !inContainer) continue;
+        if ([path.lastPathComponent hasPrefix:@"decrypt_helper"]) continue;
 
         const struct mach_header *mh = _dyld_get_image_header(i);
         if (!mh) continue;
@@ -62,7 +76,9 @@ NSArray<DHDumpImage *> *dh_dump_list_images(void) {
         DHDumpImage *img = [DHDumpImage new];
         img.path      = path;
         img.name      = [path lastPathComponent];
-        img.kind      = (execPath && [path isEqualToString:execPath]) ? @"main" : @"framework";
+        img.kind      = (execPath && [path isEqualToString:execPath])
+                      ? @"main"
+                      : (inContainer ? @"container_dylib" : @"framework");
         img.cryptid   = cid;
         img.cryptsize = csize;
         img.header    = mh;
@@ -168,6 +184,8 @@ NSData *dh_dump_decrypt_image(DHDumpImage *img, NSError **error) {
         // 故已解密数据位于 (uint8_t*)mh + cryptoff。
         const uint8_t *decrypted = (const uint8_t *)mh + cryptoff;
         memcpy(ob + cryptoff, decrypted, cryptsize);
+        // 还原当前激活的 Dobby Inline Hook 补丁字节，避免将跳板固化进脱壳文件
+        dh_thunk_restore_patched_bytes_in_buffer((uint64_t)(uintptr_t)decrypted, ob + cryptoff, cryptsize);
     }
 
     // 6. 把副本里的 cryptid 改成 0
@@ -315,9 +333,20 @@ BOOL dh_dump_decrypt_image_to_file(DHDumpImage *img, const char *outPath, NSErro
     if (ok && doDecrypt) {
         // 段1: 加密段之前 [0, cryptoff)
         ok = stream_copy_n(in, out, cryptoff, &serr);
-        // 段2: 内存中已解密的 cryptsize 字节 (mh + cryptoff)
-        if (ok && fwrite((const uint8_t *)mh + cryptoff, 1, cryptsize, out) != cryptsize) {
-            ok = NO; serr = @"写入解密段失败";
+        // 段2: 内存中已解密的 cryptsize 字节 (mh + cryptoff), 分块拷贝并还原激活的 Inline Hook 跳板
+        if (ok) {
+            uint8_t chunk[64 * 1024];
+            uint64_t off = 0;
+            while (off < cryptsize) {
+                size_t want = (size_t)MIN((uint64_t)sizeof(chunk), (uint64_t)cryptsize - off);
+                const uint8_t *src = (const uint8_t *)mh + cryptoff + off;
+                memcpy(chunk, src, want);
+                dh_thunk_restore_patched_bytes_in_buffer((uint64_t)(uintptr_t)src, chunk, want);
+                if (fwrite(chunk, 1, want, out) != want) {
+                    ok = NO; serr = @"写入解密段失败"; break;
+                }
+                off += want;
+            }
         }
         // 段3: 跳过原文件加密部分, 复制剩余
         if (ok && fseeko(in, (off_t)(sliceOff + cryptoff + cryptsize), SEEK_SET) != 0) {

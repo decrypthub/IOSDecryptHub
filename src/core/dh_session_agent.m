@@ -270,11 +270,36 @@ static NSDictionary *normalizeForwardedArguments(NSString *name, NSDictionary *r
             filled[@"category"] = @(dh_log_category_name(cid));
         }
     }
-    NSDictionary *current = filled ?: args;
-    if (generation.length) {
-        for (NSDictionary *def in [DHCapabilityDispatcher operations]) {
-            if (![def[@"name"] isEqualToString:name]) continue;
-            NSDictionary *props = def[@"inputSchema"][@"properties"];
+    // Schema-driven bidirectional synonym normalization (IDH-17) + process_generation auto-fill.
+    for (NSDictionary *def in [DHCapabilityDispatcher operations]) {
+        if (![def[@"name"] isEqualToString:name]) continue;
+        NSDictionary *props = def[@"inputSchema"][@"properties"];
+        if ([props isKindOfClass:NSDictionary.class]) {
+            static NSArray<NSArray<NSString *> *> *kAliases;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                kAliases = @[
+                    @[@"addr", @"address"], @[@"address", @"addr"],
+                    @[@"image", @"module"], @[@"module", @"image"],
+                    @[@"limit", @"max_results"], @[@"max_results", @"limit"],
+                    @[@"size", @"length"], @[@"length", @"size"],
+                    @[@"classMethod", @"class_method"], @[@"class_method", @"classMethod"],
+                    @[@"traceId", @"trace_id"],
+                ];
+            });
+            for (NSArray<NSString *> *pair in kAliases) {
+                NSString *alias = pair[0], *canon = pair[1];
+                NSDictionary *cur = filled ?: args;
+                if (props[canon] != nil && props[alias] == nil &&
+                    cur[canon] == nil && cur[alias] != nil) {
+                    if (!filled) filled = [cur mutableCopy];
+                    filled[canon] = cur[alias];
+                    [filled removeObjectForKey:alias];
+                }
+            }
+        }
+        if (generation.length) {
+            NSDictionary *current = filled ?: args;
             NSArray *req = def[@"inputSchema"][@"required"];
             BOOL isRequiredPG = ([req isKindOfClass:NSArray.class] && [req containsObject:@"process_generation"]);
             BOOL isAllowedPG = isRequiredPG ||
@@ -287,8 +312,8 @@ static NSDictionary *normalizeForwardedArguments(NSString *name, NSDictionary *r
                 if (!filled) filled = [current mutableCopy];
                 [filled removeObjectForKey:@"process_generation"];
             }
-            break;
         }
+        break;
     }
     return filled ?: args;
 }

@@ -45,9 +45,24 @@
     return base.length ? base : @"app";
 }
 
+// 优先使用 App 沙盒容器内 tmp (NSHomeDirectory()/tmp)，避免无头启动 / RootHide
+// 继承 TMPDIR=/var/mobile/tmp 导致 mkdir EPERM 或产物被 dh_files.m 白名单拒绝。
+- (NSString *)containerTmpDir {
+    NSString *home = NSHomeDirectory();
+    if (home.length > 0) {
+        NSString *dir = [home stringByAppendingPathComponent:@"tmp"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        return dir;
+    }
+    return NSTemporaryDirectory();
+}
+
 // 砸壳临时目录(放解密后的镜像文件, 供 zw_add_file 流式打包, 用完即删)。
 - (NSString *)makeTmpDir:(NSError **)error {
-    NSString *d = [NSTemporaryDirectory() stringByAppendingPathComponent:@".dump_tmp"];
+    NSString *d = [[self containerTmpDir] stringByAppendingPathComponent:@".dump_tmp"];
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm removeItemAtPath:d error:nil];   // 清掉上次残留
     NSError *local = nil;
@@ -150,7 +165,7 @@
         return;
     }
 
-    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+    NSString *outPath = [[self containerTmpDir] stringByAppendingPathComponent:
                          [NSString stringWithFormat:@"%@-decrypted.zip", [self appBaseName]]];
     [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
 
@@ -212,7 +227,7 @@ static BOOL dh_is_signing_residue(NSString *sub) {
         return;
     }
 
-    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+    NSString *outPath = [[self containerTmpDir] stringByAppendingPathComponent:
                          [NSString stringWithFormat:@"%@-decrypted.ipa", [self appBaseName]]];
     [fm removeItemAtPath:outPath error:nil];
 
@@ -351,7 +366,7 @@ static BOOL dh_is_signing_residue(NSString *sub) {
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@".dump_tmp_single"];
+    NSString *dir = [[self containerTmpDir] stringByAppendingPathComponent:@".dump_tmp_single"];
     NSError *dirError = nil;
     if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&dirError]) {
         if (error) *error = dirError;
