@@ -969,13 +969,21 @@ def _run_update(args: argparse.Namespace) -> int:
     info = check_for_update()
     current = info["current"]
     latest = info["latest"]
-    if not latest:
+    core_cur = info.get("core_current")
+    core_latest = info.get("core_latest")
+    cli_avail = bool(info.get("update_available"))
+    core_avail = bool(info.get("core_update_available"))
+    if not latest and not core_latest:
         print("idh: cannot check the latest PyPI version (network unreachable)", file=sys.stderr)
         return 1
-    if not info["update_available"]:
-        print(f"idh is already up to date ({current})")
+    if not (cli_avail or core_avail):
+        core_note = f", decrypthub-vmp-core {core_cur}" if core_cur else ""
+        print(f"idh is already up to date ({current}{core_note})")
         return 0
-    print(f"new version available: {current} -> {latest}")
+    if cli_avail:
+        print(f"new version available: {current} -> {latest}")
+    if core_avail:
+        print(f"new decrypthub-vmp-core available: {core_cur} -> {core_latest}")
     method = detect_install_method()
     print(f"install method: {method}")
     if args.check_only:
@@ -988,7 +996,8 @@ def _run_update(args: argparse.Namespace) -> int:
         if confirm.strip().lower() != "y":
             print("cancelled")
             return 0
-    print(f"upgrading idh -> {latest} ...")
+    target_desc = latest if cli_avail else f"decrypthub-vmp-core {core_latest}"
+    print(f"upgrading idh -> {target_desc} ...")
     ok, output = run_upgrade(method, capture=True)
     if output:
         print(output)
@@ -996,7 +1005,7 @@ def _run_update(args: argparse.Namespace) -> int:
         print(f"idh: upgrade failed: {output}", file=sys.stderr)
         print(f"idh: run manually: {method} upgrade", file=sys.stderr)
         return 1
-    print(f"upgrade complete, current version: {latest}")
+    print(f"upgrade complete, current version: {target_desc}")
     print("note: if an AI client (Claude Code / Codex / Cursor) already has an active `idh mcp` session, run `/mcp reconnect` or restart it to load the new version.")
     return 0
 

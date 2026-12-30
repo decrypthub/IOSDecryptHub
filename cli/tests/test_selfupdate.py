@@ -60,3 +60,46 @@ def test_cached_update_status_reads_settings_without_network(monkeypatch, tmp_pa
         "updateAvailable": True,
         "autoUpdate": True,
     }
+
+
+def test_dual_package_upgrade_commands_include_vmp_core() -> None:
+    assert selfupdate.upgrade_commands("uv") == [
+        ["uv", "tool", "upgrade", "ios-decrypt-hub", "--reinstall-package", "decrypthub-vmp-core"]
+    ]
+    assert selfupdate.upgrade_commands("pipx") == [
+        ["pipx", "upgrade", "ios-decrypt-hub"],
+        ["pipx", "runpip", "ios-decrypt-hub", "install", "--upgrade", "decrypthub-vmp-core"],
+    ]
+    pip_cmd = selfupdate.upgrade_commands("pip")[0]
+    assert "ios-decrypt-hub" in pip_cmd and "decrypthub-vmp-core" in pip_cmd
+
+
+def test_maybe_auto_update_triggers_on_vmp_core_only_update(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setenv("IDH_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("IDH_INSTALL_METHOD", "uv")
+    monkeypatch.setattr(selfupdate, "latest_pypi_version", lambda timeout=5.0: __version__)
+    monkeypatch.setattr(selfupdate, "latest_vmp_core_version", lambda timeout=5.0: "9.9.9")
+    calls: list[str] = []
+    monkeypatch.setattr(selfupdate, "run_upgrade", lambda method, *, capture=True, upgrade_core=True: (calls.append(method) or True, "ok"))
+    result = selfupdate.maybe_auto_update(force=True)
+    assert result["status"] == "upgraded"
+    assert calls == ["uv"]
+    assert "decrypthub-vmp-core" in capsys.readouterr().err
+
+
+def test_mcp_update_notice_surfaces_core_and_device_skew(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("IDH_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    from idh.settings import update_settings
+    # Clean state -> None
+    assert selfupdate.mcp_update_notice() is None
+    # Phone plugin newer than CLI -> cli_behind_device
+    skew = selfupdate.mcp_update_notice(device_version="9.9.9")
+    assert skew is not None
+    assert skew["versionSkew"] == "cli_behind_device"
+    assert "idh update" in skew["recommendedCommands"]
+    # Cached vmp-core update -> notice appears without network
+    update_settings(last_vmp_core_version="9.9.9")
+    notice = selfupdate.mcp_update_notice()
+    assert notice is not None
+    assert notice["vmpCore"]["updateAvailable"] is True
+    assert "decrypthub-vmp-core" in notice["summary"]

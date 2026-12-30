@@ -25,6 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "update_interval": 24 * 3600,
     "last_update_check": 0.0,
     "last_update_version": "",
+    "last_vmp_core_version": "",
     "prompt_registry": DEFAULT_PROMPT_REGISTRY,
     "prompt_interval": 6 * 3600,
     "last_prompt_check": 0.0,

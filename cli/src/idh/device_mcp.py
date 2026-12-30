@@ -13,6 +13,7 @@ from .application import ApplicationService
 from .device_api import DeviceError
 from .mcp_protocol import protocol_version
 from .prompts import PromptStore
+from .selfupdate import mcp_update_notice
 from decrypthub_vmp_core.mcp_tools import (
     LiveBridge,
     VMP_TOOL_NAMES,
@@ -182,10 +183,16 @@ class DeviceMCPServer:
         try:
             if method == "initialize":
                 requested = params.get("protocolVersion")
+                base_instructions = "START WITH idh_quick_triage for a single read-only overview of online processes, stats, active hooks, and app images. For multi-hop pointer dereferencing (image+offset or absolute addr + offsets[]), use idh_read_memory_chain. For multi-step queries/hooks in one round-trip, use idh_batch_operations. Use idh_call_operation for any of the 90+ device/process operations (single online process bundleId/processGeneration is auto-resolved when omitted; explicit stale generation still fails closed; invalid_arguments/unknown_operation errors inline the expected schema or similar operation names). Use idh_list_capabilities to browse the full catalogue. Before non-trivial reverse-engineering or forensic tasks, call idh_list_skills and read the matching playbook via idh_get_skill. State-changing operations require explicit allow_mutation=true; this confirmation is local to the CLI. No MCP is sent to the phone."
+                notice = mcp_update_notice()
+                if notice is not None:
+                    cmds = notice.get("recommendedCommands") or []
+                    cmd_hint = f" (run: {', '.join(cmds)})" if cmds else ""
+                    base_instructions += f" [UPDATE NOTICE] {notice['summary']}{cmd_hint}"
                 result = {"protocolVersion": protocol_version(requested),
                           "serverInfo": {"name": "idh", "version": __version__},
                           "capabilities": {"tools": {"listChanged": False}},
-                          "instructions": "START WITH idh_quick_triage for a single read-only overview of online processes, stats, active hooks, and app images. For multi-hop pointer dereferencing (image+offset or absolute addr + offsets[]), use idh_read_memory_chain. For multi-step queries/hooks in one round-trip, use idh_batch_operations. Use idh_call_operation for any of the 90+ device/process operations (single online process bundleId/processGeneration is auto-resolved when omitted; explicit stale generation still fails closed; invalid_arguments/unknown_operation errors inline the expected schema or similar operation names). Use idh_list_capabilities to browse the full catalogue. Before non-trivial reverse-engineering or forensic tasks, call idh_list_skills and read the matching playbook via idh_get_skill. State-changing operations require explicit allow_mutation=true; this confirmation is local to the CLI. No MCP is sent to the phone."}
+                          "instructions": base_instructions}
             elif method == "ping":
                 result = {}
             elif method == "tools/list":

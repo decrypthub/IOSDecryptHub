@@ -19,9 +19,11 @@ from datetime import datetime, timezone
 import struct
 from typing import Any
 
+from . import __version__
 from .device_api import DeviceClient, DeviceError, validate_catalogue
 from .archive_policy import ARCHIVE_BUDGET
 from .archive_export import export_archive_file, publish_temp_file
+from .selfupdate import current_vmp_core_version, mcp_update_notice
 from .trace_analysis import (
     analyze_vmp_rows,
     diff_trace_rows,
@@ -218,7 +220,7 @@ class ApplicationService:
     def invalidate_catalogue_cache(self) -> None:
         self._catalogue_cache.clear()
 
-    def targets(self) -> list[ProcessTarget]:
+    def _targets_and_health(self) -> tuple[list[ProcessTarget], dict[str, Any]]:
         health = self.client.health()
         result, seen = [], set()
         for item in health["apps"]:
@@ -232,6 +234,10 @@ class ApplicationService:
                 raise DeviceError("invalid_process_identity", "Duplicate process registration")
             seen.add(key)
             result.append(ProcessTarget(*key, item["pid"]))
+        return result, health
+
+    def targets(self) -> list[ProcessTarget]:
+        result, _health = self._targets_and_health()
         return result
 
     def execute(self, operation: str, arguments: dict[str, Any] | None = None, *,
@@ -1059,7 +1065,12 @@ class ApplicationService:
 
     def quick_triage(self, *, bundle_id: str | None = None, generation: str | None = None) -> dict[str, Any]:
         """Single read-only call summarizing device processes, active hooks, stats, and app images."""
-        targets = self.targets()
+        targets, health = self._targets_and_health()
+        device_version = (
+            str(health.get("productVersion") or health.get("version") or "").strip() or None
+            if isinstance(health, dict)
+            else None
+        )
         processes = [{**p.arguments(), "pid": p.pid} for p in targets]
         focused: ProcessTarget | None = None
         warnings: list[dict[str, Any]] = []
@@ -1121,9 +1132,22 @@ class ApplicationService:
             recommended_next.append(f"Target {focused.bundle_id} (pid={focused.pid}) is online. Use idh_call_operation directly (single-process generation is auto-bound when omitted) or idh_read_memory_chain / idh_batch_operations for multi-step inspection.")
             recommended_next.append("Call idh_list_skills / idh_get_skill before complex protocol, signature, or static-crypto analysis.")
 
+        update_notice = mcp_update_notice(device_version=device_version)
+        if update_notice is not None:
+            recommended_next.append(update_notice["summary"])
+
+        versions_info: dict[str, Any] = {
+            "cli": __version__,
+            "vmpCore": current_vmp_core_version(),
+        }
+        if device_version:
+            versions_info["device"] = device_version
+
         return {
             "ok": True,
             "source": {"address": self.client.endpoint.base_url},
+            "versions": versions_info,
+            **({"updateNotice": update_notice} if update_notice is not None else {}),
             "processCount": len(processes),
             "processes": processes,
             "focusedProcess": ({**focused.arguments(), "pid": focused.pid} if focused is not None else None),
