@@ -219,11 +219,99 @@ static NSDictionary *tool_search_memory(NSDictionary *args) {
     return tool_ok(out);
 }
 
+// read_memory_batch —— 单次批量读取最多 16 段内存（总计 <= 64 KiB），单项不可读不中断整批。
+static NSDictionary *tool_read_memory_batch(NSDictionary *args) {
+    id rawRanges = args[@"ranges"];
+    if (![rawRanges isKindOfClass:NSArray.class]) return tool_err(@"ranges must be a non-empty array");
+    NSArray *ranges = rawRanges;
+    if (ranges.count < 1 || ranges.count > 16) return tool_err(@"ranges must contain 1..16 descriptors");
+
+    NSString *encoding = [args[@"encoding"] isKindOfClass:NSString.class] ? args[@"encoding"] : @"base64";
+    if (![encoding isEqualToString:@"base64"] && ![encoding isEqualToString:@"hex"]) {
+        return tool_err(@"encoding must be 'base64' or 'hex'");
+    }
+    BOOL useBase64 = [encoding isEqualToString:@"base64"];
+
+    const size_t maxTotal = 65536;
+    uint64_t addrs[16] = {0};
+    size_t sizes[16] = {0};
+    size_t totalRequested = 0;
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        id item = ranges[i];
+        if (![item isKindOfClass:NSDictionary.class]) return tool_err(@"each range must be {address, size}");
+        id addrObj = item[@"address"];
+        id sizeObj = item[@"size"];
+        if (![addrObj isKindOfClass:NSString.class] || ![(NSString *)addrObj length])
+            return tool_err(@"each range requires string 'address'");
+        if (![sizeObj isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)sizeObj) == CFBooleanGetTypeID() ||
+            !isfinite([sizeObj doubleValue]) || [sizeObj doubleValue] != floor([sizeObj doubleValue]) ||
+            [sizeObj doubleValue] < 1 || [sizeObj doubleValue] > (double)maxTotal) {
+            return tool_err(@"each range requires integer 'size' in 1..65536");
+        }
+        const char *cs = [(NSString *)addrObj UTF8String];
+        char *end = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(cs, &end, 0);
+        if (errno != 0 || !end || end == cs || *end != '\0')
+            return tool_err(@"invalid range address");
+        size_t sz = (size_t)[sizeObj unsignedLongLongValue];
+        if (totalRequested + sz > maxTotal)
+            return tool_err(@"total requested bytes across ranges exceeds 65536");
+        addrs[i] = (uint64_t)parsed;
+        sizes[i] = sz;
+        totalRequested += sz;
+    }
+
+    uint8_t *buf = malloc(maxTotal);
+    if (!buf) return tool_err(@"out of memory");
+    NSMutableArray *results = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSUInteger okCount = 0;
+    size_t totalGot = 0;
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        int got = analysis_read_memory(addrs[i], sizes[i], buf, sizes[i]);
+        NSString *addrHex = [NSString stringWithFormat:@"0x%llx", (unsigned long long)addrs[i]];
+        if (got < 0) {
+            [results addObject:@{
+                @"index": @(i),
+                @"ok": @NO,
+                @"address": addrHex,
+                @"requested_size": @(sizes[i]),
+                @"error": got == -2 ? @"memory_unreadable" : @"invalid_arguments",
+            }];
+            continue;
+        }
+        okCount++;
+        totalGot += (size_t)got;
+        NSData *raw = [NSData dataWithBytesNoCopy:buf length:(NSUInteger)got freeWhenDone:NO];
+        NSMutableDictionary *entry = [@{
+            @"index": @(i),
+            @"ok": @YES,
+            @"address": addrHex,
+            @"requested_size": @(sizes[i]),
+            @"size": @(got),
+            @"truncated": @((size_t)got < sizes[i]),
+        } mutableCopy];
+        if (useBase64) entry[@"base64"] = [raw base64EncodedStringWithOptions:0] ?: @"";
+        else entry[@"hex"] = DHHexFromData(raw);
+        [results addObject:entry];
+    }
+    free(buf);
+    return tool_ok(@{
+        @"count": @(results.count),
+        @"okCount": @(okCount),
+        @"totalBytes": @(totalGot),
+        @"encoding": encoding,
+        @"results": results,
+    });
+}
+
 // get_macho_info —— 列举 App bundle 内已加载镜像
 
 NSDictionary *DHCapabilityMemoryExecute(NSString *name, NSDictionary *args) {
     if ([name isEqualToString:@"get_memory_mapping"]) return tool_memory_mapping(args);
     if ([name isEqualToString:@"read_memory"]) return tool_read_memory(args);
+    if ([name isEqualToString:@"read_memory_batch"]) return tool_read_memory_batch(args);
     if ([name isEqualToString:@"search_memory"]) return tool_search_memory(args);
     return nil;
 }

@@ -559,8 +559,8 @@ __asm__(
 "_dh_thunk_trampoline:\n"
 ".cfi_startproc\n"
 ".cfi_def_cfa sp, 16\n"
-"  sub  sp, sp, #0x450\n"
-".cfi_def_cfa_offset 0x460\n"
+"  sub  sp, sp, #0x460\n"
+".cfi_def_cfa_offset 0x470\n"
 "  stp  x0, x1, [sp, #0x00]\n"
 "  stp  x2, x3, [sp, #0x10]\n"
 "  stp  x4, x5, [sp, #0x20]\n"
@@ -591,18 +591,18 @@ __asm__(
 "  stp x26, x27, [x9, #208]\n"
 "  stp x28, x29, [x9, #224]\n"
 "  str x30, [x9, #240]\n"
-"  ldr x10, [sp, #0x450]\n"
-"  ldr x11, [sp, #0x458]\n"
+"  ldr x10, [sp, #0x460]\n"
+"  ldr x11, [sp, #0x468]\n"
 "  stp x10, x11, [x9, #128]\n"
-"  add x10, sp, #0x460\n"
+"  add x10, sp, #0x470\n"
 "  str x10, [x9, #248]\n"
 "  ldr x10, [sp, #0xD0]\n"
-"  add x11, sp, #0x460\n"
+"  add x11, sp, #0x470\n"
 #if defined(__arm64e__)
 "  pacib x10, x11\n"
 #endif
 "  str x10, [x9, #256]\n"
-".cfi_offset 30, -0x230\n"
+".cfi_offset 30, -0x240\n"
 "  mrs x10, nzcv\n"
 "  str x10, [x9, #264]\n"
 "  mrs x10, fpcr\n"
@@ -625,6 +625,12 @@ __asm__(
 "  stp q26, q27, [x9, #704]\n"
 "  stp q28, q29, [x9, #736]\n"
 "  stp q30, q31, [x9, #768]\n"
+#if defined(__aarch64__) || defined(__arm64__)
+"  mrs x10, TPIDR_EL0\n"
+"  str x10, [x9, #800]\n"
+"  mrs x10, TPIDRRO_EL0\n"
+"  str x10, [x9, #808]\n"
+#endif
 "  adrp x16, _g_dh_thunk_orig@PAGE\n"
 "  add  x16, x16, _g_dh_thunk_orig@PAGEOFF\n"
 "  add  x16, x16, x17, lsl #3\n"
@@ -650,7 +656,7 @@ __asm__(
 "Ldh_boundary_regular:\n"
 "  ldr x0, [sp, #0x48]\n"
 "  add x1, sp, #0\n"
-"  add  x2, sp, #0x460\n"
+"  add  x2, sp, #0x470\n"
 "  ldr x3, [sp, #0xD0]\n"
 "  add x4, sp, #0x130\n"
 "  bl   _dh_thunk_handler\n"
@@ -684,7 +690,7 @@ __asm__(
 "  ldrb w15, [x15, x17]\n"
 "  cbnz w15, 1f\n"
 ".cfi_remember_state\n"
-"  add  sp, sp, #0x460\n"
+"  add  sp, sp, #0x470\n"
 ".cfi_def_cfa_offset 0\n"
 "  br   x16\n"
 "// post \u8def\u5f84: \u9700\u8981\u8fd4\u56de\u503c\u7684\u69fd\u4f4d\u3002\u5148\u8c03\u539f\u51fd\u6570, \u4fdd\u5b58 x0/x1/q0/q1, \u8ba9 C \u8bb0\u5f55\u4e00\u6b21, \u518d\u539f\u6837\u8fd4\u56de\u3002\n"
@@ -706,11 +712,11 @@ __asm__(
 "  ldr  x11, [x10, #0x40]\n"
 "  str  x11, [x9, #0x40]\n"
 "  sub  sp, sp, #0x100\n"
-".cfi_def_cfa_offset 0x560\n"
+".cfi_def_cfa_offset 0x570\n"
 "  adrp x9, _g_dh_thunk_stack_bytes@PAGE\n"
 "  add  x9, x9, _g_dh_thunk_stack_bytes@PAGEOFF\n"
 "  ldrh w9, [x9, x17, lsl #1]\n"
-"  add  x10, sp, #0x560\n"
+"  add  x10, sp, #0x570\n"
 "  mov  x11, sp\n"
 "  cbz  x9, 3f\n"
 "2:\n"
@@ -721,7 +727,7 @@ __asm__(
 "3:\n"
 "  blr  x16\n"
 "  add  sp, sp, #0x100\n"
-".cfi_def_cfa_offset 0x460\n"
+".cfi_def_cfa_offset 0x470\n"
 "  str  x0, [sp, #0x00]\n"
 "  str  x1, [sp, #0x08]\n"
 "  stp  q0, q1, [sp, #0x50]\n"
@@ -738,7 +744,7 @@ __asm__(
 "  ldp  q0, q1, [sp, #0x50]\n"
 "  ldp  q2, q3, [sp, #0x70]\n"
 "  ldr  x30, [sp, #0xD8]\n"
-"  add  sp, sp, #0x460\n"
+"  add  sp, sp, #0x470\n"
 ".cfi_def_cfa_offset 0\n"
 "  ret\n"
 ".cfi_endproc\n"
@@ -883,7 +889,7 @@ int dh_thunk_post_frame(uint64_t pc,uint64_t sp,uint64_t callerSP) {
     extern void dh_thunk_trampoline(void),dh_live_bridge(void);
     uint64_t start=(uint64_t)ptrauth_strip((void *)dh_thunk_trampoline,ptrauth_key_function_pointer);
     uint64_t end=(uint64_t)ptrauth_strip((void *)dh_live_bridge,ptrauth_key_function_pointer);
-    return pc>=start && pc<end && (sp+0x560==callerSP || sp+0x460==callerSP);
+    return pc>=start && pc<end && (sp+0x570==callerSP || sp+0x470==callerSP);
 #else
     return 0;
 #endif
@@ -1498,6 +1504,8 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             regs[@"nzcv"] = dh_hex_u64(full->nzcv);
             regs[@"fpcr"] = dh_hex_u64(full->fpcr);
             regs[@"fpsr"] = dh_hex_u64(full->fpsr);
+            regs[@"tpidr_el0"] = dh_hex_u64(full->tpidr_el0);
+            regs[@"tpidrro_el0"] = dh_hex_u64(full->tpidrro_el0);
         } else {
             for (int i = 0; i < 9; i++) regs[[NSString stringWithFormat:@"x%d", i]] = dh_hex_u64(origEntryGpr[i]);
         }

@@ -106,7 +106,7 @@ static void function_body(void *p) {IDHFlowProbe *probe=CFBridgingRelease(p);[pr
 }
 - (uint64_t)partial {
     DHRawStack stack;dh_unwind_current(&stack);BOOL bridge=NO;
-    for(unsigned i=0;i<stack.count;i++)if(dh_thunk_post_frame(stack.pc[i],stack.sp[i],stack.sp[i]+0x560) || dh_thunk_post_frame(stack.pc[i],stack.sp[i],stack.sp[i]+0x460)){stack.count=i+1;bridge=YES;break;}
+    for(unsigned i=0;i<stack.count;i++)if(dh_thunk_post_frame(stack.pc[i],stack.sp[i],stack.sp[i]+0x570) || dh_thunk_post_frame(stack.pc[i],stack.sp[i],stack.sp[i]+0x470)){stack.count=i+1;bridge=YES;break;}
     require(bridge,@"partial fixture did not capture the real active post bridge");
     stack.complete=0;stack.truncated=1;stack.stopReason=DH_UNWIND_FRAME_LIMIT;
     DHFlowCheck(&stack);require(dh_call_parent()!=0,@"verified active bridge lost parent because higher frames were truncated");

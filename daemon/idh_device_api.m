@@ -58,6 +58,15 @@ static NSArray *device_definitions(void) {
               @"addr":@{@"type":@"string",@"pattern":@"^0x[0-9a-fA-F]{1,16}$"},
               @"size":@{@"type":@"integer",@"minimum":@1,@"maximum":@262144},
           }}},
+        @{@"name":@"oop_memory_read_batch",@"description":@"Mode-0 out-of-process batch Mach memory read of up to 16 {addr, size} descriptors (<= 64 KiB total) via a single task_for_pid without dylib injection.",
+          @"inputSchema":@{@"type":@"object",@"required":@[@"pid",@"ranges"],@"additionalProperties":@NO,@"properties":@{
+              @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
+              @"ranges":@{@"type":@"array",@"minItems":@1,@"maxItems":@16,@"items":@{
+                  @"type":@"object",@"required":@[@"addr",@"size"],@"additionalProperties":@NO,@"properties":@{
+                      @"addr":@{@"type":@"string",@"pattern":@"^0x[0-9a-fA-F]{1,16}$"},
+                      @"size":@{@"type":@"integer",@"minimum":@1,@"maximum":@65536},
+                  }}},
+          }}},
         @{@"name":@"oop_scan_crypto",@"description":@"Mode-0 out-of-process Mach VM scan for live AES-128/256 key schedules, crypto constants (AES S-box/InvSbox/Te0, SHA-256, SM4, ChaCha20), and 16KB-512KB high-entropy white-box LUTs without injection.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
               @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
@@ -82,17 +91,21 @@ static NSArray *device_definitions(void) {
               @"duration_ms":@{@"type":@"integer",@"minimum":@50,@"maximum":@10000},
               @"full_regs":@{@"type":@"boolean"},
               @"mem_size":@{@"type":@"integer",@"minimum":@0,@"maximum":@256},
+              @"stack_bytes":@{@"type":@"integer",@"minimum":@0,@"maximum":@32768},
+              @"capture_simd":@{@"type":@"boolean"},
           }}},
-        @{@"name":@"oop_list_images",@"description":@"Mode-0 out-of-process Mach-O loaded image list via TASK_DYLD_INFO (resolve ASLR base/path without dylib injection).",
+        @{@"name":@"oop_list_images",@"description":@"Mode-0 out-of-process Mach-O loaded image list via TASK_DYLD_INFO (resolve ASLR base/slide/uuid/text_size/path without dylib injection).",
           @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
               @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
               @"query":@{@"type":@"string"},
+              @"offset":@{@"type":@"integer",@"minimum":@0,@"maximum":@2048},
               @"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@512},
           }}},
         @{@"name":@"oop_vm_regions",@"description":@"Mode-0 out-of-process Mach VM region table via mach_vm_region_recurse without dylib injection.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"pid"],@"additionalProperties":@NO,@"properties":@{
               @"pid":@{@"type":@"integer",@"minimum":@2,@"maximum":@2147483647},
               @"min_size":@{@"type":@"integer",@"minimum":@0,@"maximum":@1073741824},
+              @"offset":@{@"type":@"integer",@"minimum":@0,@"maximum":@8192},
               @"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@512},
           }}},
     ];
@@ -102,7 +115,7 @@ NSArray<NSDictionary *> *IDHDeviceOperations(void) {
     static NSArray *operations;static dispatch_once_t once;
     dispatch_once(&once, ^{
     NSMutableArray *out = [NSMutableArray new];
-    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings",@"oop_memory_read",@"oop_scan_crypto",@"oop_sample_threads",@"oop_hw_watch",@"oop_list_images",@"oop_vm_regions"]];
+    NSSet *reads=[NSSet setWithArray:@[@"generate_device_profile",@"get_app_settings",@"list_installed_apps",@"read_app_events",@"get_injection_scope",@"get_process_identity",@"get_session_settings",@"oop_memory_read",@"oop_memory_read_batch",@"oop_scan_crypto",@"oop_sample_threads",@"oop_hw_watch",@"oop_list_images",@"oop_vm_regions"]];
     for(NSDictionary *d in device_definitions())
         [out addObject:@{@"name":d[@"name"],@"description":d[@"description"],@"inputSchema":IDHCapabilityStrictSchema(d[@"inputSchema"]),
             @"readOnly":[reads containsObject:d[@"name"]]?@YES:@NO,@"requiresProcess":@NO,@"origin":@"device"}];

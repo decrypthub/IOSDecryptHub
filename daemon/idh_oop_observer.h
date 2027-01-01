@@ -6,6 +6,7 @@
 // Zero dylib injection, zero __TEXT inline patching, zero x30 corruption.
 
 NSDictionary *IDHOopMemoryRead(NSDictionary *arguments);
+NSDictionary *IDHOopMemoryReadBatch(NSDictionary *arguments);
 NSDictionary *IDHOopScanCrypto(NSDictionary *arguments);
 NSDictionary *IDHOopSampleThreads(NSDictionary *arguments);
 NSDictionary *IDHOopHwWatch(NSDictionary *arguments);

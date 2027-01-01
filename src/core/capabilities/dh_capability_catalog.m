@@ -195,6 +195,30 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             },
         },
         @{
+            @"name": @"read_memory_batch",
+            @"description": @"Batch-read up to 16 memory descriptors ({address, size}, total <= 64 KiB) in one round-trip. Unreadable entries fail individually without aborting remaining ranges.",
+            @"inputSchema": @{
+                @"type": @"object",
+                @"properties": @{
+                    @"ranges": @{
+                        @"type": @"array",
+                        @"minItems": @1,
+                        @"maxItems": @16,
+                        @"items": @{
+                            @"type": @"object",
+                            @"required": @[@"address", @"size"],
+                            @"properties": @{
+                                @"address": @{@"type": @"string", @"description": @"In-process hex address"},
+                                @"size": @{@"type": @"integer", @"minimum": @1, @"maximum": @65536},
+                            },
+                        },
+                    },
+                    @"encoding": @{@"type": @"string", @"enum": @[@"base64", @"hex"], @"description": @"Payload encoding (default base64)"},
+                },
+                @"required": @[@"ranges"],
+            },
+        },
+        @{
             @"name": @"search_memory",
             @"description": @"Scan [address, address+length) for a byte pattern or string. Skips unmapped pages. Returns hit addresses, and optional surrounding hex/ASCII context when context_bytes > 0.",
             @"inputSchema": @{
@@ -674,6 +698,28 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             },
         },
         @{
+            @"name": @"native_call",
+            @"description": @"Lightweight direct ARM64 native function call (no QBDI overhead). Requires allow_mutation=true. Supports x0..x7 integer/pointer args, d0..d7 double args, x8 sret buffer, and call-owned mutable buffers[] returning afterHex.",
+            @"inputSchema": @{
+                @"type": @"object",
+                @"properties": @{
+                    @"allow_mutation": @{@"type": @"boolean", @"description": @"Explicit opt-in required to directly execute native target code (must be true)"},
+                    @"module": @{@"type": @"string", @"description": @"Loaded image name/path; omit to search RTLD_DEFAULT or main executable"},
+                    @"image": @{@"type": @"string", @"description": @"Alias for module"},
+                    @"symbol": @{@"type": @"string", @"description": @"Exported C symbol name (alternative to addr/rva/vmaddr)"},
+                    @"addr": @{@"type": @"string", @"description": @"Absolute executable address (hex string)"},
+                    @"rva": @{@"type": @"string", @"description": @"ASLR-safe offset from image load_address (hex string)"},
+                    @"vmaddr": @{@"type": @"string", @"description": @"ASLR-safe unslid Mach-O vmaddr (hex string)"},
+                    @"args": @{@"type": @"array", @"maxItems": @8, @"items": @{@"oneOf": @[@{@"type": @"number"}, @{@"type": @"string"}]}, @"description": @"Up to 8 integer/pointer arguments (x0..x7)"},
+                    @"float_args": @{@"type": @"array", @"maxItems": @8, @"items": @{@"type": @"number"}, @"description": @"Up to 8 IEEE-754 double arguments (d0..d7)"},
+                    @"buffers": @{@"type": @"array", @"maxItems": @8, @"description": @"Call-owned mutable buffers bound to x0..x7 (<=65536B each, <=131072B total); returned as afterHex", @"items": @{@"type": @"object", @"required": @[@"arg", @"hex"], @"properties": @{@"arg": @{@"type": @"integer", @"minimum": @0, @"maximum": @7}, @"hex": @{@"type": @"string", @"maxLength": @131072}}}},
+                    @"sret_size": @{@"type": @"integer", @"minimum": @0, @"maximum": @65536, @"description": @"Optional ARM64 indirect-return buffer size passed in x8 (sret), returned as sretHex"},
+                    @"return_float": @{@"type": @"boolean", @"description": @"Include d0 double return register (default true)"},
+                },
+                @"required": @[@"allow_mutation"],
+            },
+        },
+        @{
             @"name": @"trace_function",
             @"description": @"QBDI instruction-level trace of ONE function: creates a one-shot QBDI VM, instruments the target's module, calls the function on the calling thread with up to 8 integer/pointer arguments, records up to max_insns instructions (instruction + time budgets), then destroys the VM. REPLAY semantics: the function is executed once under instrumentation, so side effects are real; only x0-x7 args are seeded (no stack/float args). Returns retval, stop_reason, truncated, duration and the instruction list. Available in the arm64 jailbreak build only.",
             @"inputSchema": @{
@@ -715,7 +761,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
     ];
     NSMutableArray *tools = [NSMutableArray array];
-    NSSet *mutations = [NSSet setWithArray:@[@"hook_method", @"hook_inline", @"hook_import", @"unhook", @"trace_function", @"objc_call", @"objc_build_gpb", @"run_hook_selftest", @"trace_live_arm", @"trace_live_cancel", @"run_live_selftest"]];
+    NSSet *mutations = [NSSet setWithArray:@[@"hook_method", @"hook_inline", @"hook_import", @"unhook", @"native_call", @"trace_function", @"objc_call", @"objc_build_gpb", @"run_hook_selftest", @"trace_live_arm", @"trace_live_cancel", @"run_live_selftest"]];
     for (NSDictionary *definition in base) {
         NSMutableDictionary *d = [definition mutableCopy];
         NSMutableDictionary *schema = [d[@"inputSchema"] mutableCopy];
@@ -818,6 +864,8 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             @"allow_vmp_hazard":@{@"type":@"boolean",@"description":@"Override pre-flight guard refusing QBDI on x30-relative inline jump-table VMP dispatchers (default false)"},
             @"record_mem":@{@"type":@"boolean",@"description":@"Record per-instruction memory reads/writes [{op,addr,size,val}] via QBDI POSTINST for VMP memory-aware taint slicing and lookup-table detection (default false)"},
             @"capture_callstack":@{@"type":@"boolean",@"description":@"Capture libunwind call stack at trace entry (default true; set false for VMP/CFI-less functions)"},
+            @"stack_bytes":@{@"type":@"integer",@"minimum":@0,@"maximum":@32768,@"description":@"Stack window bytes captured at entry SP (default 256, max 32768)"},
+            @"snapshot_only":@{@"type":@"boolean",@"description":@"Capture atomic entry CPU (GPR/SIMD/TPIDR_EL0/TPIDRRO_EL0) + stack_bytes on next call and return natively without entering QBDI (default false)"},
             @"thread_id":@{@"type":@"string"}}}},
         @{@"name":@"trace_live_read",@"description":@"Read pending/completed actual-call trace and bounded instruction pages, entry/exit CPU, original stack bytes, synchronous unwind and recording truncation. Does not execute the target. Native execution outside the target module is counted as opaque transfers.",
           @"inputSchema":@{@"type":@"object",@"required":@[@"trace_id"],@"properties":@{@"trace_id":@{@"type":@"string"},@"offset":@{@"type":@"integer",@"minimum":@0},@"limit":@{@"type":@"integer",@"minimum":@1,@"maximum":@1024}}}},
@@ -874,7 +922,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             @"start_pc":@{@"type":@"string"},
             @"only_at_pcs":@{@"type":@"array",@"maxItems":@16,@"items":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}},
             @"pc_ranges":@{@"type":@"array",@"maxItems":@16,@"items":@{@"type":@"object",@"required":@[@"start",@"end"],@"properties":@{@"start":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]},@"end":@{@"oneOf":@[@{@"type":@"string"},@{@"type":@"number"}]}}}},
-            @"record_simd":@{@"type":@"boolean"},@"record_mem":@{@"type":@"boolean"},@"capture_callstack":@{@"type":@"boolean"},@"thread_id":@{@"type":@"string"}}}},
+            @"record_simd":@{@"type":@"boolean"},@"record_mem":@{@"type":@"boolean"},@"capture_callstack":@{@"type":@"boolean"},@"stack_bytes":@{@"type":@"integer",@"minimum":@0,@"maximum":@32768},@"thread_id":@{@"type":@"string"}}}},
         @{@"name":@"get_control_trace_state",@"description":@"Read native-control preparation/calibration, retained roots/continuations and the shared eight-session budget. Does not install or execute anything.",@"inputSchema":@{@"type":@"object",@"properties":@{}}},
         @{@"name":@"run_control_selftest",@"description":@"Run owned real native C++/ObjC inside/outside catches, destructor/finally, observed setjmp/longjmp/siglongjmp, mask and 0-to-1 behavior, recursive root, adjacent native calls, retained disabled forwarding, recording budget and cancellation. force_breakpoints:true independently exercises the owned Mach checkpoint backend. Requires a fresh process with eight unused sessions and no async window; restart afterward. Business functions are not called.",@"inputSchema":@{@"type":@"object",@"required":@[@"process_generation"],@"properties":@{@"process_generation":@{@"type":@"string"},@"force_breakpoints":@{@"type":@"boolean"}}}}
     ]];

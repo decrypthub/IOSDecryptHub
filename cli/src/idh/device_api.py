@@ -127,6 +127,7 @@ _SLOW_OP_TIMEOUTS: dict[str, float] = {
     "start_dump": 40.0,
     "oop_scan_crypto": 40.0,
     "objc_call": 30.0,
+    "native_call": 30.0,
 }
 
 
@@ -462,6 +463,13 @@ class IDHSession:
         addr_hex = hex(addr) if isinstance(addr, int) else str(addr)
         return self.client.call("oop_memory_read", {"pid": int(pid), "addr": addr_hex, "size": int(size)})
 
+    def oop_memory_read_batch(self, pid: int, ranges: list[tuple[int | str, int]]) -> dict[str, Any]:
+        payload = [
+            {"addr": (hex(a) if isinstance(a, int) else str(a)), "size": int(sz)}
+            for a, sz in ranges
+        ]
+        return self.client.call("oop_memory_read_batch", {"pid": int(pid), "ranges": payload})
+
     def oop_scan_crypto(self, pid: int, *, max_regions: int = 256, max_hits: int = 32) -> dict[str, Any]:
         return self.client.call("oop_scan_crypto", {
             "pid": int(pid), "max_regions": int(max_regions), "max_hits": int(max_hits),
@@ -473,21 +481,31 @@ class IDHSession:
         })
 
     def oop_hw_watch(self, pid: int, addr: int | str, *, mode: str = "x", width: int = 4,
-                     max_hits: int = 8, duration_ms: int = 2000) -> dict[str, Any]:
+                     max_hits: int = 8, duration_ms: int = 2000,
+                     stack_bytes: int = 0, capture_simd: bool = False) -> dict[str, Any]:
         addr_hex = hex(addr) if isinstance(addr, int) else str(addr)
-        return self.client.call("oop_hw_watch", {
+        req: dict[str, Any] = {
             "pid": int(pid), "addr": addr_hex, "mode": mode,
             "width": int(width), "max_hits": int(max_hits), "duration_ms": int(duration_ms),
-        })
+        }
+        if stack_bytes > 0:
+            req["stack_bytes"] = int(stack_bytes)
+        if capture_simd:
+            req["capture_simd"] = True
+        return self.client.call("oop_hw_watch", req)
 
-    def oop_list_images(self, pid: int, *, query: str | None = None, limit: int = 200) -> dict[str, Any]:
+    def oop_list_images(self, pid: int, *, query: str | None = None, offset: int = 0, limit: int = 200) -> dict[str, Any]:
         args: dict[str, Any] = {"pid": int(pid), "limit": int(limit)}
         if query:
             args["query"] = str(query)
+        if offset > 0:
+            args["offset"] = int(offset)
         return self.client.call("oop_list_images", args)
 
-    def oop_vm_regions(self, pid: int, *, min_size: int = 0, limit: int = 256) -> dict[str, Any]:
+    def oop_vm_regions(self, pid: int, *, min_size: int = 0, offset: int = 0, limit: int = 256) -> dict[str, Any]:
         args: dict[str, Any] = {"pid": int(pid), "limit": int(limit)}
         if min_size > 0:
             args["min_size"] = int(min_size)
+        if offset > 0:
+            args["offset"] = int(offset)
         return self.client.call("oop_vm_regions", args)

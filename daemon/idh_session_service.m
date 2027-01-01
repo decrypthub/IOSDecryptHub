@@ -1007,6 +1007,7 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
         return page ?: failure(@"storage_error");
     }
     if ([tool isEqualToString:@"oop_memory_read"]) return IDHOopMemoryRead(arguments);
+    if ([tool isEqualToString:@"oop_memory_read_batch"]) return IDHOopMemoryReadBatch(arguments);
     if ([tool isEqualToString:@"oop_scan_crypto"]) return IDHOopScanCrypto(arguments);
     if ([tool isEqualToString:@"oop_sample_threads"]) return IDHOopSampleThreads(arguments);
     if ([tool isEqualToString:@"oop_hw_watch"]) return IDHOopHwWatch(arguments);

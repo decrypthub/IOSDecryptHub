@@ -51,6 +51,10 @@ class ProcessTarget:
 
 _HANDLE_STR_RE = re.compile(r"^h_\d+_[0-9a-fA-F]{6,}$")
 _MAX_DUMP_MEMORY_BYTES = 512 * 1024 * 1024  # 512 MiB (streamed in 256 KiB chunks directly to disk)
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_DYLIB_IN_CACHE = 0x80000000
+_SHARED_CACHE_FILEOFF_THRESHOLD = 0x1000000
+_SHARED_CACHE_MAX_LINKEDIT_BYTES = 32 * 1024 * 1024
 _OBJC_ALLOWED_TYPED_ARG_KINDS = frozenset({
     "string", "nsstring", "cstr",
     "data", "nsdata", "nsdata_b64",
@@ -580,8 +584,13 @@ class ApplicationService:
 
     def dump_memory_to_file(self, address: str | int, size: int, output: str | Path, *,
                             bundle_id: str | None = None, generation: str | None = None,
+                            pid: int | None = None,
                             force: bool = False, chunk_size: int = 262144) -> dict[str, Any]:
-        """Stream process memory in bounded chunks and write atomically to a local host file."""
+        """Stream process memory in bounded chunks and write atomically to a local host file.
+
+        Supports both injected mode (read_memory) and Mode-0 out-of-process mode when `pid >= 2`
+        (oop_memory_read, no dylib injection required).
+        """
         if isinstance(address, str):
             try:
                 base_addr = int(address, 0)
@@ -595,11 +604,14 @@ class ApplicationService:
             raise DeviceError("invalid_arguments", f"size must be between 1 and {_MAX_DUMP_MEMORY_BYTES} bytes")
         if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 262144:
             raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 262144")
+        if pid is not None and (type(pid) is not int or pid < 2):
+            raise DeviceError("invalid_arguments", "pid must be an integer >= 2")
 
         destination = self._validate_output_path(output)
         if destination.exists() and not force:
             raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
-        target = self.select_process(bundle_id, generation)
+        use_oop = isinstance(pid, int) and pid >= 2
+        target: ProcessTarget | None = None if use_oop else self.select_process(bundle_id, generation)
         use_base64 = True
         step = chunk_size
         remaining = size
@@ -615,29 +627,33 @@ class ApplicationService:
                 temporary = Path(handle.name)
                 while remaining > 0:
                     want = min(remaining, step)
-                    req_args: dict[str, Any] = {
-                        **target.arguments(),
-                        "address": hex(cursor),
-                        "size": want,
-                    }
-                    if use_base64:
-                        req_args["encoding"] = "base64"
-                        req_args["include_hexdump"] = False
-                    try:
-                        reply = self.invoke("read_memory", req_args)
-                    except DeviceError as error:
-                        # Smoothly fall back to 4KB hex reads on older agents that don't support encoding/256KB.
-                        if use_base64 and error.code == "invalid_arguments":
-                            use_base64 = False
-                            step = min(step, 4096)
-                            continue
-                        raise
+                    if use_oop:
+                        reply = self.invoke("oop_memory_read", {"pid": pid, "addr": hex(cursor), "size": want})
+                    else:
+                        assert target is not None
+                        req_args: dict[str, Any] = {
+                            **target.arguments(),
+                            "address": hex(cursor),
+                            "size": want,
+                        }
+                        if use_base64:
+                            req_args["encoding"] = "base64"
+                            req_args["include_hexdump"] = False
+                        try:
+                            reply = self.invoke("read_memory", req_args)
+                        except DeviceError as error:
+                            # Smoothly fall back to 4KB hex reads on older agents that don't support encoding/256KB.
+                            if use_base64 and error.code == "invalid_arguments":
+                                use_base64 = False
+                                step = min(step, 4096)
+                                continue
+                            raise
                     if "base64" in reply and isinstance(reply["base64"], str):
                         raw = base64.b64decode(reply["base64"])
                     elif "hex" in reply and isinstance(reply["hex"], str):
                         raw = bytes.fromhex(reply["hex"])
                     else:
-                        raise DeviceError("invalid_memory_response", "read_memory returned neither base64 nor hex")
+                        raise DeviceError("invalid_memory_response", "memory read returned neither base64 nor hex")
                     if not raw:
                         break
                     handle.write(raw)
@@ -646,7 +662,7 @@ class ApplicationService:
                     cursor += len(raw)
                     remaining -= len(raw)
                     chunks += 1
-                    if len(raw) < want and not reply.get("truncated"):
+                    if len(raw) < want and not reply.get("truncated") and not reply.get("short"):
                         break
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -662,7 +678,7 @@ class ApplicationService:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "path": str(destination),
             "address": hex(base_addr),
@@ -671,9 +687,15 @@ class ApplicationService:
             "complete": written == size,
             "chunks": chunks,
             "sha256": digest.hexdigest(),
-            "bundleId": target.bundle_id,
-            "processGeneration": target.generation,
         }
+        if use_oop:
+            result["pid"] = pid
+            result["mode"] = "oop_mach"
+        else:
+            assert target is not None
+            result["bundleId"] = target.bundle_id
+            result["processGeneration"] = target.generation
+        return result
 
     def pull_sandbox_file(self, remote_path: str, output: str | Path, *,
                           bundle_id: str | None = None, generation: str | None = None,
@@ -749,30 +771,66 @@ class ApplicationService:
 
     def pull_image(self, output: str | Path, *, image: str | None = None,
                    bundle_id: str | None = None, generation: str | None = None,
+                   pid: int | None = None,
                    force: bool = False, chunk_size: int = 262144,
                    offset: int = 0, size: int | None = None,
                    full_macho: bool = False) -> dict[str, Any]:
-        """Stream a loaded Mach-O image's __TEXT region or full LC_SEGMENT_64 reconstruction to host."""
+        """Stream a loaded Mach-O image's __TEXT region or full LC_SEGMENT_64 reconstruction to host.
+
+        Supports both injected mode (`list_loaded_images` + `read_memory`) and Mode-0 out-of-process
+        mode when `pid >= 2` (`oop_list_images` + `oop_memory_read`). Automatically repacks dyld
+        shared-cache system libraries (`MH_DYLIB_IN_CACHE` / huge `__TEXT` fileoff) into compact
+        local thin Mach-O 64 files.
+        """
         if type(offset) is not int or offset < 0:
             raise DeviceError("invalid_arguments", "offset must be a non-negative integer")
-        target = self.select_process(bundle_id, generation)
-        req: dict[str, Any] = {**target.arguments(), "scope": "all", "limit": 200}
-        if image and image.strip() and image.strip().lower() != "main":
-            req["query"] = image.strip()
-        listing = self.invoke("list_loaded_images", req)
-        images = listing.get("images")
-        if not isinstance(images, list) or not images:
+        if pid is not None and (type(pid) is not int or pid < 2):
+            raise DeviceError("invalid_arguments", "pid must be an integer >= 2")
+
+        use_oop = isinstance(pid, int) and pid >= 2
+        target: ProcessTarget | None = None
+        if use_oop:
+            oop_req: dict[str, Any] = {"pid": pid, "limit": 200}
+            if image and image.strip() and image.strip().lower() != "main":
+                oop_req["query"] = image.strip()
+            listing = self.invoke("oop_list_images", oop_req)
+            raw_images = listing.get("images")
+            images: list[dict[str, Any]] = []
+            if isinstance(raw_images, list):
+                for item in raw_images:
+                    if not isinstance(item, dict):
+                        continue
+                    load_addr = item.get("load_address") or item.get("loadAddress")
+                    text_sz = item.get("text_size") if item.get("text_size") is not None else item.get("textSize")
+                    images.append({
+                        **item,
+                        "load_address": load_addr,
+                        "text_start": item.get("text_start") or load_addr,
+                        "text_size": text_sz,
+                    })
+        else:
+            target = self.select_process(bundle_id, generation)
+            req: dict[str, Any] = {**target.arguments(), "scope": "all", "limit": 200}
+            if image and image.strip() and image.strip().lower() != "main":
+                req["query"] = image.strip()
+            listing = self.invoke("list_loaded_images", req)
+            raw_images = listing.get("images")
+            images = [item for item in raw_images if isinstance(item, dict)] if isinstance(raw_images, list) else []
+
+        if not images:
             raise DeviceError("image_not_found", f"No loaded image matched {image or 'main'}")
         chosen = None
         if not image or not image.strip() or image.strip().lower() == "main":
-            chosen = next((item for item in images if isinstance(item, dict) and item.get("main") is True), None)
+            chosen = next((item for item in images if item.get("main") is True), None)
+            if chosen is None and use_oop:
+                chosen = next((item for item in images if item.get("index") == 0), images[0])
         else:
             needle = image.strip().lower()
-            chosen = next((item for item in images if isinstance(item, dict) and str(item.get("name", "")).lower() == needle), None)
+            chosen = next((item for item in images if str(item.get("name", "")).lower() == needle), None)
             if chosen is None and len(images) == 1:
                 chosen = images[0]
             elif chosen is None:
-                matches = [item for item in images if isinstance(item, dict) and needle in str(item.get("path", "")).lower()]
+                matches = [item for item in images if needle in str(item.get("path", "")).lower()]
                 if len(matches) == 1:
                     chosen = matches[0]
                 elif len(matches) > 1:
@@ -781,7 +839,7 @@ class ApplicationService:
         if not isinstance(chosen, dict):
             raise DeviceError("image_not_found", f"Image '{image or 'main'}' not found")
         if full_macho:
-            return self._pull_full_macho(target, chosen, output, force=force, chunk_size=chunk_size)
+            return self._pull_full_macho(target, chosen, output, force=force, chunk_size=chunk_size, pid=pid)
         start_addr = chosen.get("text_start") or chosen.get("load_address")
         if not isinstance(start_addr, str) or not start_addr:
             raise DeviceError("invalid_image_bounds", "Selected image has no readable start address")
@@ -790,6 +848,30 @@ class ApplicationService:
         except ValueError as exc:
             raise DeviceError("invalid_image_bounds", f"Invalid image start address: {start_addr}") from exc
         raw_text_size = chosen.get("text_size")
+        if size is None and (type(raw_text_size) is not int or raw_text_size <= 0):
+            # Older Mode-0 daemons without textSize in oop_list_images: inspect Mach-O __TEXT header directly.
+            try:
+                hdr_probe, _ = self._read_memory_bytes(target, start_int, 4096, pid=pid)
+                if len(hdr_probe) >= 32:
+                    m_magic, _, _, _, m_ncmds, m_szcmds, _, _ = struct.unpack("<IIIIIIII", hdr_probe[:32])
+                    if m_magic == _MH_MAGIC_64:
+                        hpos = 32
+                        hlim = min(len(hdr_probe), 32 + m_szcmds)
+                        for _ in range(m_ncmds):
+                            if hpos + 8 > hlim:
+                                break
+                            hcmd, hsz = struct.unpack("<II", hdr_probe[hpos:hpos + 8])
+                            if hsz < 8 or hpos + hsz > hlim:
+                                break
+                            if hcmd == 0x19 and hsz >= 72:
+                                sname = hdr_probe[hpos + 8:hpos + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
+                                if sname == "__TEXT":
+                                    _, vmsz, _, fsz = struct.unpack("<QQQQ", hdr_probe[hpos + 24:hpos + 56])
+                                    raw_text_size = int(vmsz or fsz)
+                                    break
+                            hpos += hsz
+            except DeviceError:
+                pass
         if size is not None:
             total_bytes = size
         elif type(raw_text_size) is int and raw_text_size > 0:
@@ -804,8 +886,9 @@ class ApplicationService:
             hex(start_int + offset),
             total_bytes,
             output,
-            bundle_id=target.bundle_id,
-            generation=target.generation,
+            bundle_id=(target.bundle_id if target is not None else None),
+            generation=(target.generation if target is not None else None),
+            pid=pid,
             force=force,
             chunk_size=chunk_size,
         )
@@ -823,27 +906,276 @@ class ApplicationService:
             "fullMacho": False,
         }
 
-    def _pull_full_macho(self, target: ProcessTarget, chosen: dict[str, Any], output: str | Path, *,
-                         force: bool = False, chunk_size: int = 262144) -> dict[str, Any]:
+    @staticmethod
+    def _repack_macho_header(
+        hdr_bytes: bytes,
+        ncmds: int,
+        sizeofcmds: int,
+        flags: int,
+        seg_plans: list[dict[str, Any]],
+    ) -> bytearray:
+        """Rewrite Mach-O 64 header/load commands for compact repacked shared-cache segments."""
+        hdr_len = min(len(hdr_bytes), 32 + sizeofcmds)
+        patched = bytearray(hdr_bytes[:hdr_len])
+        # Clear MH_DYLIB_IN_CACHE so offline loaders treat the repacked thin Mach-O normally.
+        struct.pack_into("<I", patched, 24, flags & ~_MH_DYLIB_IN_CACHE)
+
+        plan_by_pos: dict[int, dict[str, Any]] = {p["cmd_pos"]: p for p in seg_plans}
+        mapped_spans: list[tuple[int, int, int]] = [
+            (p["fileoff"], p["fileoff"] + p["actual_bytes"], p["new_fileoff"])
+            for p in seg_plans
+            if p.get("actual_bytes", 0) > 0
+        ]
+
+        def _remap_off(old_off: int, length: int = 0) -> int | None:
+            if old_off == 0 and length == 0:
+                return 0
+            for old_lo, old_hi, new_lo in mapped_spans:
+                if old_lo <= old_off < old_hi and (length <= 0 or old_off + length <= old_hi):
+                    return new_lo + (old_off - old_lo)
+            return None
+
+        pos = 32
+        for _ in range(ncmds):
+            if pos + 8 > hdr_len:
+                break
+            cmd, cmdsize = struct.unpack_from("<II", patched, pos)
+            if cmdsize < 8 or pos + cmdsize > hdr_len:
+                break
+            if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+                plan = plan_by_pos.get(pos)
+                if plan is not None:
+                    actual_bytes = int(plan.get("actual_bytes", 0))
+                    new_foff = int(plan.get("new_fileoff", 0)) if actual_bytes > 0 else 0
+                    old_foff = int(plan["fileoff"])
+                    old_fsize = int(plan["filesize"])
+                    raw_vm = int(plan["raw_vmaddr"])
+                    vmsize = int(plan["vmsize"])
+                    struct.pack_into("<QQ", patched, pos + 40, new_foff, actual_bytes)
+                    nsects = struct.unpack_from("<I", patched, pos + 64)[0]
+                    spos = pos + 72
+                    for _si in range(nsects):
+                        if spos + 80 > pos + cmdsize:
+                            break
+                        s_addr, s_size, s_off = struct.unpack_from("<QQI", patched, spos + 32)
+                        if s_off != 0:
+                            if actual_bytes <= 0:
+                                new_s_off = 0
+                            elif old_foff <= s_off < old_foff + old_fsize:
+                                rel = s_off - old_foff
+                                new_s_off = (new_foff + rel) if rel < actual_bytes else 0
+                            elif raw_vm <= s_addr < raw_vm + vmsize:
+                                rel = s_addr - raw_vm
+                                new_s_off = (new_foff + rel) if rel < actual_bytes else 0
+                            else:
+                                new_s_off = 0
+                            if new_s_off > 0xFFFFFFFF:
+                                new_s_off = 0
+                            struct.pack_into("<I", patched, spos + 48, new_s_off)
+                        spos += 80
+            elif cmd in (0x21, 0x2C) and cmdsize >= 20:  # LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64
+                struct.pack_into("<I", patched, pos + 16, 0)
+            elif cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
+                symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", patched, pos + 8)
+                new_sym = _remap_off(symoff, nsyms * 16) if nsyms else 0
+                new_str = _remap_off(stroff, strsize) if strsize else 0
+                if new_sym is None or new_str is None:
+                    struct.pack_into("<IIII", patched, pos + 8, 0, 0, 0, 0)
+                else:
+                    struct.pack_into("<IIII", patched, pos + 8, new_sym, nsyms, new_str, strsize)
+            elif cmd == 0xB and cmdsize >= 80:  # LC_DYSYMTAB
+                pair_specs = ((32, 16), (40, 52), (48, 4), (56, 4), (64, 8), (72, 8))
+                for rel_p, elem_sz in pair_specs:
+                    t_off, t_cnt = struct.unpack_from("<II", patched, pos + rel_p)
+                    mapped = _remap_off(t_off, t_cnt * elem_sz) if t_cnt else 0
+                    if mapped is None:
+                        struct.pack_into("<II", patched, pos + rel_p, 0, 0)
+                    else:
+                        struct.pack_into("<II", patched, pos + rel_p, mapped, t_cnt)
+            elif cmd in (0x22, 0x80000022) and cmdsize >= 48:  # LC_DYLD_INFO / LC_DYLD_INFO_ONLY
+                vals = list(struct.unpack_from("<10I", patched, pos + 8))
+                for idx_p in range(0, 10, 2):
+                    d_off, d_sz = vals[idx_p], vals[idx_p + 1]
+                    mapped = _remap_off(d_off, d_sz) if d_sz else 0
+                    if mapped is None:
+                        vals[idx_p], vals[idx_p + 1] = 0, 0
+                    else:
+                        vals[idx_p] = mapped
+                struct.pack_into("<10I", patched, pos + 8, *vals)
+            elif cmd in (0x1D, 0x26, 0x29, 0x80000033, 0x80000034) and cmdsize >= 16:
+                d_off, d_sz = struct.unpack_from("<II", patched, pos + 8)
+                mapped = _remap_off(d_off, d_sz) if d_sz else 0
+                if mapped is None:
+                    struct.pack_into("<II", patched, pos + 8, 0, 0)
+                else:
+                    struct.pack_into("<II", patched, pos + 8, mapped, d_sz)
+            pos += cmdsize
+        return patched
+
+    def _repack_shared_cache_macho(
+        self,
+        target: ProcessTarget | None,
+        chosen: dict[str, Any],
+        destination: Path,
+        *,
+        load_addr: int,
+        slide: int,
+        hdr_bytes: bytes,
+        ncmds: int,
+        sizeofcmds: int,
+        flags: int,
+        segments: list[dict[str, Any]],
+        original_file_end: int,
+        force: bool = False,
+        chunk_size: int = 262144,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Compactly repack a dyld shared-cache Mach-O 64 image by laying out segments sequentially."""
+        ordered = sorted(segments, key=lambda s: (0 if s["name"] == "__TEXT" else 1, s["cmd_pos"]))
+        seg_plans: list[dict[str, Any]] = []
+        skipped_segments: list[dict[str, Any]] = []
+        written_segments: list[dict[str, Any]] = []
+        total_written = 0
+        cursor = 0
+        temporary: Path | None = None
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w+b", dir=destination.parent, prefix="." + destination.name + ".",
+                                             suffix=".tmp", delete=False) as handle:
+                temporary = Path(handle.name)
+                for seg in ordered:
+                    plan = dict(seg)
+                    if seg["name"] == "__LINKEDIT" and seg["filesize"] > _SHARED_CACHE_MAX_LINKEDIT_BYTES:
+                        plan["new_fileoff"] = 0
+                        plan["actual_bytes"] = 0
+                        seg_plans.append(plan)
+                        skipped_segments.append({
+                            "name": "__LINKEDIT",
+                            "error": "shared_cache_linkedit_skipped",
+                            "originalSize": seg["filesize"],
+                            "readBytes": 0,
+                        })
+                        continue
+                    if seg["name"] == "__TEXT":
+                        new_foff = 0
+                    else:
+                        new_foff = (cursor + 0xFFF) & ~0xFFF
+                    if new_foff + seg["filesize"] > _MAX_DUMP_MEMORY_BYTES:
+                        plan["new_fileoff"] = 0
+                        plan["actual_bytes"] = 0
+                        seg_plans.append(plan)
+                        skipped_segments.append({
+                            "name": seg["name"],
+                            "error": "exceeds_repack_cap",
+                            "originalSize": seg["filesize"],
+                            "readBytes": 0,
+                        })
+                        continue
+                    handle.seek(new_foff)
+                    seg_va = seg["vmaddr"]
+                    seg_rem = seg["filesize"]
+                    seg_got = 0
+                    seg_err: str | None = None
+                    while seg_rem > 0:
+                        want = min(seg_rem, chunk_size)
+                        try:
+                            raw, _ = self._read_memory_bytes(target, seg_va + seg_got, want, pid=pid)
+                        except DeviceError as exc:
+                            seg_err = exc.message
+                            break
+                        if not raw:
+                            break
+                        handle.write(raw)
+                        seg_got += len(raw)
+                        seg_rem -= len(raw)
+                    plan["new_fileoff"] = new_foff
+                    plan["actual_bytes"] = seg_got
+                    seg_plans.append(plan)
+                    total_written += seg_got
+                    if seg_got > 0:
+                        end_pos = new_foff + seg_got
+                        if end_pos > cursor:
+                            cursor = end_pos
+                        written_segments.append({
+                            "name": seg["name"],
+                            "fileoff": hex(new_foff),
+                            "originalFileoff": hex(seg["fileoff"]),
+                            "bytes": seg_got,
+                            "expected": seg["filesize"],
+                        })
+                    if seg_err:
+                        skipped_segments.append({"name": seg["name"], "error": seg_err, "readBytes": seg_got})
+
+                patched_hdr = self._repack_macho_header(hdr_bytes, ncmds, sizeofcmds, flags, seg_plans)
+                handle.seek(0)
+                handle.write(patched_hdr)
+                final_size = max(cursor, len(patched_hdr))
+                handle.truncate(final_size)
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.seek(0)
+                digest = hashlib.sha256()
+                while True:
+                    blk = handle.read(262144)
+                    if not blk:
+                        break
+                    digest.update(blk)
+            self._publish_temp_file(temporary, destination, force=force)
+            temporary = None
+        except OSError as error:
+            raise DeviceError("file_write_failed", str(error)) from error
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        result: dict[str, Any] = {
+            "ok": True,
+            "path": str(destination),
+            "image": chosen.get("name"),
+            "imagePath": chosen.get("path"),
+            "uuid": chosen.get("uuid"),
+            "loadAddress": hex(load_addr),
+            "slide": hex(slide),
+            "bytes": final_size,
+            "readBytes": total_written,
+            "originalFileEnd": hex(original_file_end),
+            "repackedSharedCache": True,
+            "sha256": digest.hexdigest(),
+            "segments": written_segments,
+            "skippedSegments": skipped_segments,
+            "fullMacho": True,
+        }
+        if isinstance(pid, int) and pid >= 2:
+            result["pid"] = pid
+            result["mode"] = "oop_mach"
+        elif target is not None:
+            result["bundleId"] = target.bundle_id
+            result["processGeneration"] = target.generation
+        return result
+
+    def _pull_full_macho(self, target: ProcessTarget | None, chosen: dict[str, Any], output: str | Path, *,
+                         force: bool = False, chunk_size: int = 262144, pid: int | None = None) -> dict[str, Any]:
         """Reconstruct a complete thin Mach-O 64 image across all readable LC_SEGMENT_64 segments (IDH-13)."""
-        load_str = chosen.get("load_address") or chosen.get("text_start")
+        load_str = chosen.get("load_address") or chosen.get("loadAddress") or chosen.get("text_start")
         if not isinstance(load_str, str) or not load_str:
             raise DeviceError("invalid_image_bounds", "Selected image has no load_address")
         load_addr = int(load_str, 0)
         slide_val = chosen.get("slide")
-        slide = int(slide_val, 0) if isinstance(slide_val, str) else (int(slide_val) if isinstance(slide_val, int) else 0)
+        slide = int(slide_val, 0) if isinstance(slide_val, str) and slide_val else (int(slide_val) if isinstance(slide_val, int) else 0)
         destination = self._validate_output_path(output)
         if destination.exists() and not force:
             raise DeviceError("output_exists", f"Output exists: {destination} (pass force=True to replace)")
-        hdr_bytes, _ = self._read_memory_bytes(target, load_addr, 4096)
+        hdr_bytes, _ = self._read_memory_bytes(target, load_addr, 4096, pid=pid)
         if len(hdr_bytes) < 32:
             raise DeviceError("invalid_image_bounds", "Failed to read Mach-O header")
-        magic, _cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack("<IIIIIIII", hdr_bytes[:32])
-        if magic != 0xFEEDFACF:
+        magic, _cputype, _cpusub, _filetype, ncmds, sizeofcmds, flags, _res = struct.unpack("<IIIIIIII", hdr_bytes[:32])
+        if magic != _MH_MAGIC_64:
             raise DeviceError("invalid_image_bounds", f"Expected MH_MAGIC_64 (0xfeedfacf), got {hex(magic)}")
         total_hdr = 32 + sizeofcmds
         if total_hdr > len(hdr_bytes):
-            hdr_bytes, _ = self._read_memory_bytes(target, load_addr, min(total_hdr, 262144))
+            hdr_bytes, _ = self._read_memory_bytes(target, load_addr, min(total_hdr, 262144), pid=pid)
         segments: list[dict[str, Any]] = []
         cryptid_off: int | None = None
         pos = 32
@@ -858,10 +1190,12 @@ class ApplicationService:
                 segname = hdr_bytes[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
                 vmaddr, vmsize, fileoff, filesize = struct.unpack("<QQQQ", hdr_bytes[pos + 24:pos + 56])
                 if segname != "__PAGEZERO" and filesize > 0:
-                    live_va = (vmaddr + slide) if slide else (load_addr if segname == "__TEXT" else vmaddr)
                     segments.append({
+                        "cmd_pos": pos,
                         "name": segname,
-                        "vmaddr": live_va,
+                        "raw_vmaddr": vmaddr,
+                        "vmsize": vmsize,
+                        "vmaddr": (vmaddr + slide) if slide else (load_addr if segname == "__TEXT" else vmaddr),
                         "fileoff": fileoff,
                         "filesize": filesize,
                     })
@@ -870,28 +1204,40 @@ class ApplicationService:
             elif cmd == 0x2C and cmdsize >= 24:  # LC_ENCRYPTION_INFO_64
                 cryptid_off = pos + 16
             pos += cmdsize
-        if not segments or max_file_end <= 0 or max_file_end > _MAX_DUMP_MEMORY_BYTES:
+        if not segments or max_file_end <= 0:
             raise DeviceError("invalid_image_bounds", f"Unusable Mach-O segment layout (size={max_file_end})")
         # Recalculate slide from __TEXT vmaddr if slide wasn't provided
-        if not slide:
-            text_seg = next((s for s in segments if s["name"] == "__TEXT"), None)
-            if text_seg is not None:
-                # Re-parse raw vmaddr for __TEXT
-                pos = 32
-                for _ in range(ncmds):
-                    if pos + 8 > len(hdr_bytes):
-                        break
-                    cmd, cmdsize = struct.unpack("<II", hdr_bytes[pos:pos + 8])
-                    if cmd == 0x19 and cmdsize >= 72:
-                        sn = hdr_bytes[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
-                        if sn == "__TEXT":
-                            raw_vm = struct.unpack("<Q", hdr_bytes[pos + 24:pos + 32])[0]
-                            slide = load_addr - raw_vm
-                            break
-                    pos += max(cmdsize, 8)
-                for s in segments:
-                    if s["name"] != "__TEXT":
-                        s["vmaddr"] += slide
+        text_seg = next((s for s in segments if s["name"] == "__TEXT"), None)
+        if not slide and text_seg is not None:
+            slide = load_addr - text_seg["raw_vmaddr"]
+            for s in segments:
+                s["vmaddr"] = s["raw_vmaddr"] + slide
+
+        # Detect dyld shared cache system libraries (MH_DYLIB_IN_CACHE or huge __TEXT fileoff >= 16 MiB)
+        # and compactly repack LC_SEGMENT_64 segments instead of failing the 512 MiB cap or writing a sparse file.
+        is_shared_cache = (
+            bool(flags & _MH_DYLIB_IN_CACHE)
+            or (text_seg is not None and text_seg["fileoff"] >= _SHARED_CACHE_FILEOFF_THRESHOLD)
+            or max_file_end > _MAX_DUMP_MEMORY_BYTES
+        )
+        if is_shared_cache:
+            return self._repack_shared_cache_macho(
+                target,
+                chosen,
+                destination,
+                load_addr=load_addr,
+                slide=slide,
+                hdr_bytes=hdr_bytes,
+                ncmds=ncmds,
+                sizeofcmds=sizeofcmds,
+                flags=flags,
+                segments=segments,
+                original_file_end=max_file_end,
+                force=force,
+                chunk_size=chunk_size,
+                pid=pid,
+            )
+
         temporary: Path | None = None
         written_segments: list[dict[str, Any]] = []
         skipped_segments: list[dict[str, Any]] = []
@@ -912,7 +1258,7 @@ class ApplicationService:
                     while seg_rem > 0:
                         want = min(seg_rem, chunk_size)
                         try:
-                            raw, _ = self._read_memory_bytes(target, seg_va + seg_got, want)
+                            raw, _ = self._read_memory_bytes(target, seg_va + seg_got, want, pid=pid)
                         except DeviceError as exc:
                             seg_err = exc.message
                             break
@@ -949,7 +1295,7 @@ class ApplicationService:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "path": str(destination),
             "image": chosen.get("name"),
@@ -959,38 +1305,50 @@ class ApplicationService:
             "slide": hex(slide),
             "bytes": max_file_end,
             "readBytes": total_written,
+            "repackedSharedCache": False,
             "sha256": digest.hexdigest(),
             "segments": written_segments,
             "skippedSegments": skipped_segments,
             "fullMacho": True,
-            "bundleId": target.bundle_id,
-            "processGeneration": target.generation,
         }
+        if isinstance(pid, int) and pid >= 2:
+            result["pid"] = pid
+            result["mode"] = "oop_mach"
+        elif target is not None:
+            result["bundleId"] = target.bundle_id
+            result["processGeneration"] = target.generation
+        return result
 
-    def _read_memory_bytes(self, target: ProcessTarget, address: int, size: int) -> tuple[bytes, dict[str, Any]]:
-        req: dict[str, Any] = {
-            **target.arguments(),
-            "address": hex(address),
-            "size": size,
-            "encoding": "base64",
-            "include_hexdump": False,
-        }
-        try:
-            reply = self.invoke("read_memory", req)
-        except DeviceError as error:
-            if error.code != "invalid_arguments":
-                raise
-            reply = self.invoke("read_memory", {
+    def _read_memory_bytes(self, target: ProcessTarget | None, address: int, size: int, *,
+                           pid: int | None = None) -> tuple[bytes, dict[str, Any]]:
+        if isinstance(pid, int) and pid >= 2:
+            reply = self.invoke("oop_memory_read", {"pid": pid, "addr": hex(address), "size": size})
+        else:
+            if target is None:
+                raise DeviceError("process_generation_required", "Target process or Mode-0 pid is required")
+            req: dict[str, Any] = {
                 **target.arguments(),
                 "address": hex(address),
                 "size": size,
-            })
+                "encoding": "base64",
+                "include_hexdump": False,
+            }
+            try:
+                reply = self.invoke("read_memory", req)
+            except DeviceError as error:
+                if error.code != "invalid_arguments":
+                    raise
+                reply = self.invoke("read_memory", {
+                    **target.arguments(),
+                    "address": hex(address),
+                    "size": size,
+                })
         if "base64" in reply and isinstance(reply["base64"], str):
             raw = base64.b64decode(reply["base64"])
         elif "hex" in reply and isinstance(reply["hex"], str):
             raw = bytes.fromhex(reply["hex"])
         else:
-            raise DeviceError("invalid_memory_response", "read_memory returned neither base64 nor hex")
+            raise DeviceError("invalid_memory_response", "memory read returned neither base64 nor hex")
         return raw, reply
 
     @staticmethod

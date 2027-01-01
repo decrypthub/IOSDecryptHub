@@ -3,6 +3,7 @@
 #import "dh_capability_common.h"
 #import "analysis.h"
 #import "dh_thunk.h"
+#import "dh_native_call.h"
 #import "dh_event.h"
 #import "dh_call_context.h"
 #import "dh_hook_selftest.h"
@@ -648,7 +649,7 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     uint64_t target = 0, original = 0, thread = 0;
     if (!isControl && !dh_thunk_live_target([args[@"slot"] intValue], &target, &original))
         return tool_err(@"slot must be an enabled Inline hook in this process");
-    if (!isControl && target && ![args[@"allow_vmp_hazard"] boolValue]) {
+    if (!isControl && target && !DHLivePendingIsSnapshotOnly() && ![args[@"allow_vmp_hazard"] boolValue]) {
         char vmpReason[512] = {0};
         if (analysis_check_vmp_dispatcher_hazard(target, vmpReason, sizeof(vmpReason)) != 0)
             return tool_err([NSString stringWithFormat:@"refusing QBDI live trace on VMP x30-dispatcher hazard: %s", vmpReason]);
@@ -878,6 +879,7 @@ NSDictionary *DHCapabilityHooksExecute(NSString *name, NSDictionary *args) {
     if ([name isEqualToString:@"hook_import"]) return tool_hook_import(args);
     if ([name isEqualToString:@"hook_method"]) return tool_hook_method(args);
     if ([name isEqualToString:@"hook_inline"]) return tool_hook_inline(args);
+    if ([name isEqualToString:@"native_call"]) return dh_native_call_execute(args);
     if ([name isEqualToString:@"trace_function"]) return tool_trace_function(args);
     if ([name isEqualToString:@"list_hooks"]) return tool_list_hooks(args);
     if ([name isEqualToString:@"unhook"]) return tool_unhook(args);

@@ -276,6 +276,7 @@ SRC     := src/trace/dh_control_breakpoint.m $(CONTROL_MIG_SRC) $(CONTROL_MIG_CL
            src/core/dh_capability.c \
            src/core/dh_thunk.m \
            src/core/dh_objc_ext.m \
+           src/core/dh_native_call.m \
            src/core/dh_call_context.c \
            src/core/dh_event.m \
            src/core/dh_flow_swift.m src/core/dh_flow_dispatch.m \

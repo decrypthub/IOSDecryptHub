@@ -60,6 +60,7 @@ static const DHCapabilityRoute capability_routes[] = {
     {"list_imports", DHCapabilitySymbolsExecute},
     {"list_keychain_items", DHCapabilityResourcesExecute},
     {"list_loaded_images", DHCapabilitySymbolsExecute},
+    {"native_call", DHCapabilityHooksExecute},
     {"objc_build_gpb", DHCapabilityObjcExecute},
     {"objc_call", DHCapabilityObjcExecute},
     {"objc_dump_ivars", DHCapabilityObjcExecute},
@@ -70,6 +71,7 @@ static const DHCapabilityRoute capability_routes[] = {
     {"query_noise", DHCapabilityEventsExecute},
     {"read_file", DHCapabilityResourcesExecute},
     {"read_memory", DHCapabilityMemoryExecute},
+    {"read_memory_batch", DHCapabilityMemoryExecute},
     {"register_unwind_recipe", DHCapabilityFlowExecute},
     {"resolve_symbol", DHCapabilitySymbolsExecute},
     {"run_control_selftest", DHCapabilityHooksExecute},
@@ -98,7 +100,7 @@ static const DHCapabilityRoute capability_routes[] = {
 static NSDictionary *dispatch_tool(NSString *name, NSDictionary *args) {
     if([@[@"register_unwind_recipe",@"set_unwind_recipe_enabled",@"run_unwind_selftest",@"run_operation_selftest",@"run_swift_selftest",@"configure_swift_capture",@"configure_dispatch_entry",@"run_dispatch_entry_selftest"] containsObject:name] && ![args[@"process_generation"] isEqual:DHProcessGeneration()])return tool_err(@"missing or stale process_generation");
     if([@[@"configure_async_capture",@"run_flow_selftest"] containsObject:name] && ![args[@"process_generation"] isEqual:DHProcessGeneration()])return tool_err(@"missing or stale process_generation");
-    if ([@[@"hook_method", @"hook_inline", @"hook_import", @"unhook", @"trace_function", @"objc_call", @"objc_build_gpb", @"run_hook_selftest", @"trace_live_arm", @"trace_live_cancel", @"run_live_selftest",@"prepare_control_trace",@"trace_control_arm",@"run_control_selftest"] containsObject:name]) {
+    if ([@[@"hook_method", @"hook_inline", @"hook_import", @"unhook", @"native_call", @"trace_function", @"objc_call", @"objc_build_gpb", @"run_hook_selftest", @"trace_live_arm", @"trace_live_cancel", @"run_live_selftest",@"prepare_control_trace",@"trace_control_arm",@"run_control_selftest"] containsObject:name]) {
         NSString *generation = args[@"process_generation"];
         if (![generation isKindOfClass:NSString.class] || ![generation isEqualToString:DHProcessGeneration()])
             return tool_err(@"missing or stale process_generation; fetch get_capabilities and re-resolve the target before mutation");
@@ -123,7 +125,7 @@ static BOOL tool_is_heavy(NSString *name) {
                                       @"find_selector_refs", @"find_function_refs",
                                       @"analyze_function", @"disassemble_function",
                                       @"find_objc_methods", @"find_instances", @"export_events", @"start_dump",
-                                      @"trace_function", @"run_hook_selftest", @"run_live_selftest", @"trace_live_arm", @"trace_live_cancel",@"configure_async_capture",@"run_flow_selftest",@"configure_swift_capture",@"run_swift_selftest",@"configure_dispatch_entry",@"run_dispatch_entry_selftest",@"prepare_control_trace",@"trace_control_arm",@"run_control_selftest"]];
+                                      @"native_call", @"trace_function", @"run_hook_selftest", @"run_live_selftest", @"trace_live_arm", @"trace_live_cancel",@"configure_async_capture",@"run_flow_selftest",@"configure_swift_capture",@"run_swift_selftest",@"configure_dispatch_entry",@"run_dispatch_entry_selftest",@"prepare_control_trace",@"trace_control_arm",@"run_control_selftest"]];
     });
     return [heavy containsObject:name];
 }
@@ -132,7 +134,7 @@ static BOOL tool_executes_target_code(NSString *name) {
     static NSSet<NSString *> *executing;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        executing = [NSSet setWithArray:@[@"objc_call", @"objc_build_gpb", @"trace_function", @"prepare_control_trace",
+        executing = [NSSet setWithArray:@[@"objc_call", @"objc_build_gpb", @"native_call", @"trace_function", @"prepare_control_trace",
             @"run_hook_selftest", @"run_live_selftest", @"run_control_selftest",
             @"run_flow_selftest", @"run_swift_selftest", @"run_operation_selftest",
             @"run_dispatch_entry_selftest", @"run_unwind_selftest"]];

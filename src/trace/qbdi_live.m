@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <mach/mach.h>
 #include <errno.h>
+#include <math.h>
 #include <unistd.h>
 #include <string.h>
 #include <ptrauth.h>
@@ -29,6 +30,8 @@ enum { DH_LIVE_MODE_FULL=0, DH_LIVE_MODE_COMPACT=1, DH_LIVE_MODE_EDGES=2 };
 #define DH_LIVE_COMPACT_MAX_INSNS 524288u
 #define DH_LIVE_SIMD_MAX_INSNS 16384u
 #define DH_LIVE_MAX_MS 30000u
+#define DH_LIVE_STACK_DEFAULT 256u
+#define DH_LIVE_STACK_MAX 32768u
 typedef struct {
     uint64_t pc,sp,nzcv,x[31];
     uint64_t fpcr,fpsr;
@@ -60,6 +63,9 @@ typedef struct {
     unsigned extraModuleCount;
     DHLivePcRange extraRanges[16];
     unsigned extraRangeCount;
+    unsigned stackBytes;
+    int hasStackBytes;
+    int snapshotOnly;
 } DHLivePendingExtras;
 static __thread DHLivePendingExtras g_live_pending_extras;
 
@@ -131,11 +137,36 @@ BOOL DHLiveSetPendingOptions(NSDictionary *args, NSString **error) {
         }
         g_live_pending_extras.extraRangeCount = (unsigned)arr.count;
     }
+    id sbObj = args[@"stack_bytes"];
+    if (sbObj != nil) {
+        if (![sbObj isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)sbObj) == CFBooleanGetTypeID() ||
+            !isfinite([sbObj doubleValue]) || [sbObj doubleValue] != floor([sbObj doubleValue]) ||
+            [sbObj doubleValue] < 0 || [sbObj doubleValue] > (double)DH_LIVE_STACK_MAX) {
+            if (error) *error = @"stack_bytes must be an integer in 0..32768";
+            return NO;
+        }
+        g_live_pending_extras.stackBytes = [sbObj unsignedIntValue];
+        g_live_pending_extras.hasStackBytes = 1;
+    }
+    id snapObj = args[@"snapshot_only"];
+    if (snapObj != nil) {
+        if (![snapObj isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)snapObj) != CFBooleanGetTypeID()) {
+            if (error) *error = @"snapshot_only must be a boolean";
+            return NO;
+        }
+        g_live_pending_extras.snapshotOnly = [snapObj boolValue] ? 1 : 0;
+    }
     return YES;
 }
 
 BOOL DHLivePendingIsCompact(void) {
     return g_live_pending_extras.traceMode != DH_LIVE_MODE_FULL;
+}
+
+BOOL DHLivePendingIsSnapshotOnly(void) {
+    return g_live_pending_extras.snapshotOnly != 0;
 }
 
 typedef struct {
@@ -165,7 +196,8 @@ typedef struct {
     unsigned onlyPcCount;
     int recordSimd, recordMem, captureCallstack;
     int lastRecIdx;
-    uint8_t stackBytes[256];vm_size_t stackLength;
+    int snapshotOnly;
+    uint8_t *stackBuf; unsigned stackCap; vm_size_t stackLength;
     DHControlSession control;
     DHCallContext entryCall;
     unsigned resumed,nativeRequested,nativeRestore,exitObservation;
@@ -354,6 +386,8 @@ static void free_session_buffers(DHLiveSession *s) {
     free(s->simdRecords);    s->simdRecords = NULL;
     free(s->compactRecords); s->compactRecords = NULL;
     free(s->records);        s->records = NULL;
+    free(s->stackBuf);       s->stackBuf = NULL;
+    s->stackCap = 0;         s->stackLength = 0;
     s->count = 0;
 }
 static NSString *hex64(uint64_t value) {return [NSString stringWithFormat:@"0x%llx",value];}
@@ -362,6 +396,7 @@ static NSDictionary *cpu_dictionary(const DHCPUContext *cpu) {
     for (unsigned i=0;i<31;i++) g[[NSString stringWithFormat:@"x%u",i]]=hex64(cpu->x[i]);
     g[@"sp"]=hex64(cpu->sp);g[@"pc"]=hex64(cpu->pc);g[@"nzcv"]=hex64(cpu->nzcv);
     g[@"fpcr"]=hex64(cpu->fpcr);g[@"fpsr"]=hex64(cpu->fpsr);
+    g[@"tpidr_el0"]=hex64(cpu->tpidr_el0);g[@"tpidrro_el0"]=hex64(cpu->tpidrro_el0);
     NSMutableArray *simd=[NSMutableArray array];
     for (unsigned i=0;i<32;i++) [simd addObject:[NSString stringWithFormat:@"%016llx%016llx",(uint64_t)(cpu->q[i]>>64),(uint64_t)cpu->q[i]]];
     return @{@"gpr":g,@"q0_q31":simd};
@@ -369,29 +404,37 @@ static NSDictionary *cpu_dictionary(const DHCPUContext *cpu) {
 static NSDictionary *live_arm(int slot,uint64_t target,uint64_t original,unsigned count,unsigned milliseconds,uint64_t threadID,int control,uint64_t skipInsns,BOOL recordSimd,BOOL recordMem,BOOL captureCallstack,uint64_t startPc,const DHLivePcRange *pcRanges,unsigned pcRangeCount,const uint64_t *onlyPcs,unsigned onlyPcCount) {
     DHLivePendingExtras extras = g_live_pending_extras;
     memset(&g_live_pending_extras, 0, sizeof(g_live_pending_extras));
+    unsigned stackCap = extras.hasStackBytes ? extras.stackBytes : DH_LIVE_STACK_DEFAULT;
+    if (stackCap > DH_LIVE_STACK_MAX) stackCap = DH_LIVE_STACK_MAX;
+    if (extras.snapshotOnly && control) {
+        return @{@"ok":@NO,@"error":@"snapshot_only is only supported on trace_live_arm, not trace_control_arm"};
+    }
 #if !DH_HAVE_QBDI
-    (void)extras;
-    (void)slot;(void)target;(void)original;(void)count;(void)milliseconds;(void)threadID;(void)control;(void)skipInsns;(void)recordSimd;(void)recordMem;(void)captureCallstack;(void)startPc;(void)pcRanges;(void)pcRangeCount;(void)onlyPcs;(void)onlyPcCount;
-    return @{@"ok":@NO,@"error":@"QBDI live backend is unavailable"};
-#else
+    if (!extras.snapshotOnly) {
+        (void)slot;(void)target;(void)original;(void)count;(void)milliseconds;(void)threadID;(void)control;(void)skipInsns;(void)recordSimd;(void)recordMem;(void)captureCallstack;(void)startPc;(void)pcRanges;(void)pcRangeCount;(void)onlyPcs;(void)onlyPcCount;
+        return @{@"ok":@NO,@"error":@"QBDI live backend is unavailable"};
+    }
+#endif
     if((dh_control_boundary_kind((unsigned)slot)==DH_CONTROL_ROOT)!=!!control)
         return @{@"ok":@NO,@"error":@"normal-return and native-control roots use separate arm modes"};
     char controlError[256]={0};if(control && !dh_control_prepare(controlError,sizeof(controlError)))return @{@"ok":@NO,@"error":@(controlError)};
-    unsigned maxAllowed = (extras.traceMode != DH_LIVE_MODE_FULL) ? DH_LIVE_COMPACT_MAX_INSNS : DH_LIVE_MAX_INSNS;
-    if (!count || count>maxAllowed || milliseconds<1 || milliseconds>DH_LIVE_MAX_MS)
-        return @{@"ok":@NO,@"error":extras.traceMode != DH_LIVE_MODE_FULL
-            ? @"compact/edges live budget requires 1..524288 instructions / 1..30000 milliseconds"
-            : @"live record budget requires 1..65536 instructions / 1..30000 milliseconds"};
-    if (extras.traceMode != DH_LIVE_MODE_FULL && recordSimd)
-        return @{@"ok":@NO,@"error":@"record_simd is only supported in full trace_mode"};
-    if (skipInsns > 5000000ULL)
-        return @{@"ok":@NO,@"error":@"skip_insns must be within 0..5000000"};
-    if (pcRangeCount > 16)
-        return @{@"ok":@NO,@"error":@"pc_ranges supports at most 16 ranges"};
-    if (onlyPcCount > 16)
-        return @{@"ok":@NO,@"error":@"only_at_pcs supports at most 16 PCs"};
-    if (recordSimd && count > DH_LIVE_SIMD_MAX_INSNS)
-        return @{@"ok":@NO,@"error":@"record_simd:true supports at most 16384 instructions to prevent device OOM; pass record_simd:false for up to 65536"};
+    if (!extras.snapshotOnly) {
+        unsigned maxAllowed = (extras.traceMode != DH_LIVE_MODE_FULL) ? DH_LIVE_COMPACT_MAX_INSNS : DH_LIVE_MAX_INSNS;
+        if (!count || count>maxAllowed || milliseconds<1 || milliseconds>DH_LIVE_MAX_MS)
+            return @{@"ok":@NO,@"error":extras.traceMode != DH_LIVE_MODE_FULL
+                ? @"compact/edges live budget requires 1..524288 instructions / 1..30000 milliseconds"
+                : @"live record budget requires 1..65536 instructions / 1..30000 milliseconds"};
+        if (extras.traceMode != DH_LIVE_MODE_FULL && recordSimd)
+            return @{@"ok":@NO,@"error":@"record_simd is only supported in full trace_mode"};
+        if (skipInsns > 5000000ULL)
+            return @{@"ok":@NO,@"error":@"skip_insns must be within 0..5000000"};
+        if (pcRangeCount > 16)
+            return @{@"ok":@NO,@"error":@"pc_ranges supports at most 16 ranges"};
+        if (onlyPcCount > 16)
+            return @{@"ok":@NO,@"error":@"only_at_pcs supports at most 16 PCs"};
+        if (recordSimd && count > DH_LIVE_SIMD_MAX_INSNS)
+            return @{@"ok":@NO,@"error":@"record_simd:true supports at most 16384 instructions to prevent device OOM; pass record_simd:false for up to 65536"};
+    }
     if ([DHLogStore shared].paused || [[DHLogStore shared] isPausedForCategory:DHCategoryOther])
         return @{@"ok":@NO,@"error":@"resume global/other capture before arming a live trace"};
     pthread_mutex_lock(&sessionLock);
@@ -427,11 +470,16 @@ static NSDictionary *live_arm(int slot,uint64_t target,uint64_t original,unsigne
     }
     DHLiveSession *s=calloc(1,sizeof(*s));
     if (!s) {pthread_mutex_unlock(&sessionLock);return @{@"ok":@NO,@"error":@"live allocation failed"};}
-    s->capacity=count;s->timeBudget=milliseconds;s->target=target;s->original=original;s->slot=slot;s->threadFilter=threadID;
-    s->skipInsns=skipInsns;s->skipped=0;s->filtered=0;s->recordSimd=recordSimd?1:0;s->recordMem=recordMem?1:0;s->captureCallstack=captureCallstack?1:0;
+    s->capacity=extras.snapshotOnly?0:count;s->timeBudget=milliseconds;s->target=target;s->original=original;s->slot=slot;s->threadFilter=threadID;
+    s->skipInsns=skipInsns;s->skipped=0;s->filtered=0;s->recordSimd=(!extras.snapshotOnly && recordSimd)?1:0;s->recordMem=(!extras.snapshotOnly && recordMem)?1:0;s->captureCallstack=captureCallstack?1:0;
+    s->snapshotOnly=extras.snapshotOnly?1:0;
+    s->stackCap=stackCap;
+    if (stackCap > 0) s->stackBuf = calloc(1, stackCap);
     s->traceMode=extras.traceMode;
+#if DH_HAVE_QBDI
     s->preCbId=QBDI_INVALID_EVENTID;
     s->postCbId=QBDI_INVALID_EVENTID;
+#endif
     s->lastRecIdx=-1;
     s->startPc=startPc;s->startedRecording=(startPc==0)?1:0;
     if (pcRanges && pcRangeCount > 0) {
@@ -442,75 +490,82 @@ static NSDictionary *live_arm(int slot,uint64_t target,uint64_t original,unsigne
         memcpy(s->onlyPcs, onlyPcs, onlyPcCount * sizeof(uint64_t));
         s->onlyPcCount = onlyPcCount;
     }
-    if (s->traceMode != DH_LIVE_MODE_FULL) {
-        s->compactRecords = calloc(count, sizeof(DHLiveCompactRecord));
-    } else {
-        s->records = calloc(count, sizeof(DHLiveInstruction));
-        if (recordSimd) s->simdRecords = calloc(count, sizeof(DHLiveSimd));
-    }
-    if (recordMem) s->memRecords=calloc(count,sizeof(DHLiveMemRecord));
-    size_t page=(size_t)getpagesize(),usable=2*1024*1024;s->mappingSize=usable+2*page;
-    s->mapping=mmap(NULL,s->mappingSize,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
-    BOOL hasRecBuf = (s->traceMode != DH_LIVE_MODE_FULL) ? (s->compactRecords != NULL) : (s->records != NULL);
-    BOOL ready=hasRecBuf && (!recordSimd || s->simdRecords) && (!recordMem || s->memRecords) && s->mapping!=MAP_FAILED && !mprotect((char *)s->mapping+page,usable,PROT_READ|PROT_WRITE);
-    if (ready) {
-        s->transfer.analysisTop=(char *)s->mapping+page+usable;
-        Options options=(Options)(control?dh_control_option():0);qbdi_initVM(&s->vm,NULL,NULL,options);
-        ready=s->vm && qbdi_addInstrumentedModuleFromAddr(s->vm,target);
+    BOOL ready = (!stackCap || s->stackBuf != NULL);
+    if (!extras.snapshotOnly) {
+#if DH_HAVE_QBDI
+        if (s->traceMode != DH_LIVE_MODE_FULL) {
+            s->compactRecords = calloc(count, sizeof(DHLiveCompactRecord));
+        } else {
+            s->records = calloc(count, sizeof(DHLiveInstruction));
+            if (recordSimd) s->simdRecords = calloc(count, sizeof(DHLiveSimd));
+        }
+        if (recordMem) s->memRecords=calloc(count,sizeof(DHLiveMemRecord));
+        size_t page=(size_t)getpagesize(),usable=2*1024*1024;s->mappingSize=usable+2*page;
+        s->mapping=mmap(NULL,s->mappingSize,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
+        BOOL hasRecBuf = (s->traceMode != DH_LIVE_MODE_FULL) ? (s->compactRecords != NULL) : (s->records != NULL);
+        ready = ready && hasRecBuf && (!recordSimd || s->simdRecords) && (!recordMem || s->memRecords) && s->mapping!=MAP_FAILED && !mprotect((char *)s->mapping+page,usable,PROT_READ|PROT_WRITE);
         if (ready) {
-            if(control)ready=dh_control_initialize(&s->control,s->vm,&s->transfer,target,controlError,sizeof(controlError));
-            qbdi_addInstrumentedRange(s->vm,original,original+128);
-            // IDH-08: Instrument optional extra companion frameworks and anonymous/unpacked code ranges.
-            if (extras.extraModuleCount > 0) {
-                uint32_t imgCount = _dyld_image_count();
-                for (unsigned mi = 0; mi < extras.extraModuleCount; mi++) {
-                    NSString *needle = [@(extras.extraModules[mi]) lowercaseString];
-                    for (uint32_t ii = 0; ii < imgCount; ii++) {
-                        const char *iname = _dyld_get_image_name(ii);
-                        if (!iname) continue;
-                        NSString *ip = @(iname);
-                        if ([ip.lastPathComponent.lowercaseString isEqualToString:needle] ||
-                            [ip.lowercaseString rangeOfString:needle].location != NSNotFound) {
-                            const struct mach_header *ih = _dyld_get_image_header(ii);
-                            if (ih && qbdi_addInstrumentedModuleFromAddr(s->vm, (rword)(uintptr_t)ih)) {
-                                s->extraModulesAdded++;
+            s->transfer.analysisTop=(char *)s->mapping+page+usable;
+            Options options=(Options)(control?dh_control_option():0);qbdi_initVM(&s->vm,NULL,NULL,options);
+            ready=s->vm && qbdi_addInstrumentedModuleFromAddr(s->vm,target);
+            if (ready) {
+                if(control)ready=dh_control_initialize(&s->control,s->vm,&s->transfer,target,controlError,sizeof(controlError));
+                qbdi_addInstrumentedRange(s->vm,original,original+128);
+                // IDH-08: Instrument optional extra companion frameworks and anonymous/unpacked code ranges.
+                if (extras.extraModuleCount > 0) {
+                    uint32_t imgCount = _dyld_image_count();
+                    for (unsigned mi = 0; mi < extras.extraModuleCount; mi++) {
+                        NSString *needle = [@(extras.extraModules[mi]) lowercaseString];
+                        for (uint32_t ii = 0; ii < imgCount; ii++) {
+                            const char *iname = _dyld_get_image_name(ii);
+                            if (!iname) continue;
+                            NSString *ip = @(iname);
+                            if ([ip.lastPathComponent.lowercaseString isEqualToString:needle] ||
+                                [ip.lowercaseString rangeOfString:needle].location != NSNotFound) {
+                                const struct mach_header *ih = _dyld_get_image_header(ii);
+                                if (ih && qbdi_addInstrumentedModuleFromAddr(s->vm, (rword)(uintptr_t)ih)) {
+                                    s->extraModulesAdded++;
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
                 }
-            }
-            for (unsigned ri = 0; ri < extras.extraRangeCount; ri++) {
-                qbdi_addInstrumentedRange(s->vm, (rword)extras.extraRanges[ri].start, (rword)extras.extraRanges[ri].end);
-                s->extraRangesAdded++;
-            }
-            s->preCbId = qbdi_addCodeCB(s->vm,QBDI_PREINST,live_instruction,s,0);
-            ready=ready && s->preCbId != QBDI_INVALID_EVENTID &&
-                qbdi_addVMEventCB(s->vm,(VMEvent)(QBDI_EXEC_TRANSFER_CALL|QBDI_EXEC_TRANSFER_RETURN),live_transfer,s)!=QBDI_INVALID_EVENTID;
-            if (ready && recordMem) {
-                s->postCbId = qbdi_addCodeCB(s->vm, QBDI_POSTINST, live_instruction_post, s, 0);
-                ready = qbdi_recordMemoryAccess(s->vm, QBDI_MEMORY_READ_WRITE) && s->postCbId != QBDI_INVALID_EVENTID;
+                for (unsigned ri = 0; ri < extras.extraRangeCount; ri++) {
+                    qbdi_addInstrumentedRange(s->vm, (rword)extras.extraRanges[ri].start, (rword)extras.extraRanges[ri].end);
+                    s->extraRangesAdded++;
+                }
+                s->preCbId = qbdi_addCodeCB(s->vm,QBDI_PREINST,live_instruction,s,0);
+                ready=ready && s->preCbId != QBDI_INVALID_EVENTID &&
+                    qbdi_addVMEventCB(s->vm,(VMEvent)(QBDI_EXEC_TRANSFER_CALL|QBDI_EXEC_TRANSFER_RETURN),live_transfer,s)!=QBDI_INVALID_EVENTID;
+                if (ready && recordMem) {
+                    s->postCbId = qbdi_addCodeCB(s->vm, QBDI_POSTINST, live_instruction_post, s, 0);
+                    ready = qbdi_recordMemoryAccess(s->vm, QBDI_MEMORY_READ_WRITE) && s->postCbId != QBDI_INVALID_EVENTID;
+                }
             }
         }
+#endif
     }
     if (!ready) {
+#if DH_HAVE_QBDI
         if (s->vm) qbdi_terminateVM(s->vm);
+#endif
         if (s->mapping && s->mapping!=MAP_FAILED) munmap(s->mapping,s->mappingSize);
-        free(s->memRecords);free(s->simdRecords);free(s->compactRecords);free(s->records);free(s);pthread_mutex_unlock(&sessionLock);
+        free(s->stackBuf);free(s->memRecords);free(s->simdRecords);free(s->compactRecords);free(s->records);free(s);pthread_mutex_unlock(&sessionLock);
         return @{@"ok":@NO,@"error":@"live VM/range/callback preparation failed before arming; target not executed"};
     }
     uint64_t sid=nextSessionId++;s->id=sid;sessions[sessionCount++]=s;strlcpy(s->stop,"awaiting-real-call",sizeof(s->stop));
     atomic_store(&s->state,LIVE_ARMED);atomic_store_explicit(&armedSession,s,memory_order_release);
     pthread_mutex_unlock(&sessionLock);
-    NSString *modeName = s->traceMode == DH_LIVE_MODE_EDGES ? @"edges" : (s->traceMode == DH_LIVE_MODE_COMPACT ? @"compact" : @"full");
-    return @{@"ok":@YES,@"traceId":trace_id(sid),@"executionMode":@"live-next-call",@"state":@"armed",
+    NSString *modeName = s->snapshotOnly ? @"snapshot" : (s->traceMode == DH_LIVE_MODE_EDGES ? @"edges" : (s->traceMode == DH_LIVE_MODE_COMPACT ? @"compact" : @"full"));
+    return @{@"ok":@YES,@"traceId":trace_id(sid),@"executionMode":s->snapshotOnly?@"live-snapshot-only":@"live-next-call",@"state":@"armed",
+        @"snapshotOnly":@(s->snapshotOnly!=0),@"stackBytes":@(s->stackCap),
         @"traceMode":modeName,@"extraModulesAdded":@(s->extraModulesAdded),@"extraRangesAdded":@(s->extraRangesAdded),
-        @"slot":@(slot),@"target":hex64(target),@"recordBudget":@(count),@"skipInsns":@(skipInsns),
+        @"slot":@(slot),@"target":hex64(target),@"recordBudget":@(s->capacity),@"skipInsns":@(skipInsns),
         @"startPc":startPc?hex64(startPc):(id)[NSNull null],@"pcRangeCount":@(pcRangeCount),
-        @"onlyPcCount":@(onlyPcCount),@"recordSimd":@(recordSimd?YES:NO),@"recordMem":@(recordMem?YES:NO),
+        @"onlyPcCount":@(onlyPcCount),@"recordSimd":@(s->recordSimd!=0),@"recordMem":@(s->recordMem!=0),
         @"captureCallstack":@(captureCallstack?YES:NO),
         @"normalReturnRequired":@(!control),@"nativeControl":@(control!=0)};
-#endif
 }
 NSDictionary *DHLiveArm(int slot,uint64_t target,uint64_t original,unsigned count,unsigned milliseconds,uint64_t threadID) {
     return live_arm(slot,target,original,count,milliseconds,threadID,0,0,count<=DH_LIVE_SIMD_MAX_INSNS,NO,YES,0,NULL,0,NULL,0);
@@ -555,7 +610,9 @@ static void capture_entry(DHLiveSession *s,const DHCPUContext *entry,uint64_t to
     s->entry=*entry;s->entry.pc=s->target;s->token=token;s->threadID=thread;s->savedErrno=savedErrno;
     s->transfer.thunkSP=(uintptr_t)entry-0x130;
     uintptr_t top=(uintptr_t)pthread_get_stackaddr_np(pthread_self());size_t length=pthread_get_stacksize_np(pthread_self());
-    if(entry->sp>=top-length && entry->sp<top)vm_read_overwrite(mach_task_self(),entry->sp,MIN((size_t)256,top-entry->sp),(vm_address_t)s->stackBytes,&s->stackLength);
+    s->stackLength = 0;
+    if(s->stackBuf && s->stackCap > 0 && entry->sp>=top-length && entry->sp<top)
+        vm_read_overwrite(mach_task_self(),entry->sp,MIN((size_t)s->stackCap,top-entry->sp),(vm_address_t)s->stackBuf,&s->stackLength);
     if (s->captureCallstack) {
         dh_unwind_capture(&s->entry,s->target,&s->stack);
     } else {
@@ -601,19 +658,33 @@ void *dh_live_control_resume(void *transfer,const DHCPUContext *cpu,uint64_t pc,
 }
 int dh_live_native_handoff(DHLiveTransfer *transfer) {return ((DHLiveSession *)transfer)->nativeRestore!=0;}
 DHLiveTransfer *dh_live_claim(uint64_t slot,uint64_t original,const DHCPUContext *entry,uint64_t token) {
-#if DH_HAVE_QBDI
     int savedErrno=errno;
     DHLiveSession *s=atomic_load_explicit(&armedSession,memory_order_acquire);
     if (!s || s->control.enabled || inLive || !token || (token>>63) || s->slot!=slot || original!=s->original) return NULL;
+#if !DH_HAVE_QBDI
+    if (!s->snapshotOnly) return NULL;
+#endif
     uint64_t threadID=0;pthread_threadid_np(NULL,&threadID);
     if (s->threadFilter && s->threadFilter!=threadID) return NULL;
     int expected=LIVE_ARMED;
     if (!atomic_compare_exchange_strong(&s->state,&expected,LIVE_RUNNING)) return NULL;
     capture_entry(s,entry,token,threadID,savedErrno);
+    if (s->snapshotOnly) {
+        // Atomic entry snapshot without entering QBDI: return NULL so the thunk restores
+        // all entry registers and forwards natively to the original target.
+        uint64_t now = DHMonotonicNS();
+        s->started = now;
+        s->finished = now;
+        s->exit = s->entry;
+        s->guestErrno = savedErrno;
+        s->callOK = 1;
+        strlcpy(s->stop, "snapshot-only", sizeof(s->stop));
+        atomic_store_explicit(&s->state, LIVE_DONE, memory_order_release);
+        disarm_if_matches(s);
+        errno = savedErrno;
+        return NULL;
+    }
     return &s->transfer;
-#else
-    (void)slot;(void)original;(void)entry;(void)token;return NULL;
-#endif
 }
 DHCPUContext *dh_live_run(DHLiveTransfer *transfer) {
 #if DH_HAVE_QBDI
@@ -668,7 +739,8 @@ DHCPUContext *dh_live_run(DHLiveTransfer *transfer) {
 static NSDictionary *live_read_session(DHLiveSession *s,NSString *identifier,unsigned offset,unsigned limit) {
     int state=atomic_load_explicit(&s->state,memory_order_acquire);
     NSString *name=state==LIVE_ARMED?@"armed":state==LIVE_RUNNING?@"running":state==LIVE_DONE?@"completed":state==LIVE_CANCELLED?@"cancelled":state==LIVE_ESCAPED?@"nonlocal-exit":@"failed";
-    NSMutableDictionary *r=[@{@"ok":@YES,@"traceId":identifier,@"state":name,@"executionMode":s->control.enabled?@"live-native-control":@"live",
+    NSMutableDictionary *r=[@{@"ok":@YES,@"traceId":identifier,@"state":name,@"executionMode":s->snapshotOnly?@"live-snapshot-only":(s->control.enabled?@"live-native-control":@"live"),
+        @"snapshotOnly":@(s->snapshotOnly!=0),@"stackBytesRequested":@(s->stackCap),
         @"processGeneration":DHProcessGeneration(),@"slot":@(s->slot),@"syntheticCall":@NO,@"inputPointerSubstitution":@NO} mutableCopy];
     if (state==LIVE_ARMED || state==LIVE_RUNNING) return r; // 不读取正在写的快照。
     r[@"stopReason"]=state==LIVE_CANCELLED?@"cancelled-before-call":@(s->stop);r[@"recordingTruncated"]=@(s->truncated!=0);r[@"count"]=@(s->count);
@@ -684,7 +756,7 @@ static NSDictionary *live_read_session(DHLiveSession *s,NSString *identifier,uns
         r[@"controlFlow"]=DHControlSnapshot(&s->control);r[@"normalReturnRequired"]=@NO;
     }
     if(state==LIVE_CANCELLED || (state!=LIVE_DONE && !s->control.enabled))return r;
-    BOOL returned=state==LIVE_DONE && s->callOK && s->exit.pc==rawcode(s->entry.x[30]) && s->exit.sp==s->entry.sp;
+    BOOL returned=s->snapshotOnly ? (state==LIVE_DONE && s->callOK) : (state==LIVE_DONE && s->callOK && s->exit.pc==rawcode(s->entry.x[30]) && s->exit.sp==s->entry.sp);
     r[@"callCompleted"]=@(returned);r[@"threadId"]=@(s->threadID);r[@"callId"]=DHCallID(s->token>>63?0:s->token);
     r[@"target"]=hex64(s->target);r[@"originalTrampoline"]=hex64(s->original);
     r[@"durationNs"]=hex64(s->finished-s->started);r[@"nativeTransferEvents"]=@(s->transfers);
@@ -697,10 +769,13 @@ static NSDictionary *live_read_session(DHLiveSession *s,NSString *identifier,uns
 #else
     r[@"pointerAuthentication"]=@NO;
 #endif
-    r[@"entryStack"]=@{@"address":hex64(s->entry.sp),@"hex":DHHexFromData([NSData dataWithBytes:s->stackBytes length:s->stackLength]),@"capturedBytes":@(s->stackLength)};
+    NSString *stackHex = (s->stackBuf && s->stackLength > 0)
+        ? DHHexFromData([NSData dataWithBytes:s->stackBuf length:s->stackLength])
+        : @"";
+    r[@"entryStack"]=@{@"address":hex64(s->entry.sp),@"hex":stackHex,@"capturedBytes":@(s->stackLength),@"requestedBytes":@(s->stackCap)};
     r[@"stack"]=DHResolveStack(DHStackDictionary(&s->stack),YES);
     r[@"skipped"]=@(s->skipped);r[@"filtered"]=@(s->filtered);r[@"recordSimd"]=@(s->simdRecords!=NULL);r[@"recordMem"]=@(s->memRecords!=NULL);
-    r[@"traceMode"]=s->traceMode==DH_LIVE_MODE_EDGES?@"edges":(s->traceMode==DH_LIVE_MODE_COMPACT?@"compact":@"full");
+    r[@"traceMode"]=s->snapshotOnly?@"snapshot":(s->traceMode==DH_LIVE_MODE_EDGES?@"edges":(s->traceMode==DH_LIVE_MODE_COMPACT?@"compact":@"full"));
     r[@"extraModulesAdded"]=@(s->extraModulesAdded);r[@"extraRangesAdded"]=@(s->extraRangesAdded);
     NSMutableArray *records=[NSMutableArray array];limit=MIN(MAX(limit,1),1024);unsigned end=MIN(s->count,offset+limit);
     for (unsigned i=offset;i<end;i++) {

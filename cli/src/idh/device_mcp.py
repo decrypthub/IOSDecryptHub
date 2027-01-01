@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -362,6 +363,7 @@ class DeviceMCPServer:
                             image=args.get("image"),
                             bundle_id=args.get("bundleId"),
                             generation=args.get("processGeneration"),
+                            pid=args.get("pid"),
                             force=args.get("force", False),
                             chunk_size=args.get("chunk_size", 262144),
                             offset=args.get("offset", 0),
@@ -378,6 +380,7 @@ class DeviceMCPServer:
                             args["output"],
                             bundle_id=args.get("bundleId"),
                             generation=args.get("processGeneration"),
+                            pid=args.get("pid"),
                             force=args.get("force", False),
                             chunk_size=args.get("chunk_size", 262144),
                         )
@@ -453,7 +456,7 @@ class DeviceMCPServer:
     @staticmethod
     def _discovery_tools() -> list[dict[str, Any]]:
         return [
-            {"name": "idh_list_capabilities", "description": "Discover the selected device's actual current operation catalogue. Re-run after Apps start/stop; no process operations are invented while offline. Prefer names=['op1','op2'] with detail='full' (or offset/limit paging) instead of fetching all 99 full schemas at once.",
+            {"name": "idh_list_capabilities", "description": "Discover the selected device's actual current operation catalogue. Re-run after Apps start/stop; no process operations are invented while offline. Prefer names=['op1','op2'] with detail='full' (or offset/limit paging) instead of fetching all 104 full schemas at once.",
              "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
                  "names": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string"},
                            "description": "Exact operation name(s) to fetch, e.g. [\"read_memory\", \"unhook\"]"},
@@ -577,7 +580,7 @@ class DeviceMCPServer:
                     "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
-            {"name": "idh_pull_image", "description": "Stream a loaded Mach-O image from live iOS process memory to a local PC file for offline vmp_* analysis/emulation. Set full_macho=true to reconstruct all readable LC_SEGMENT_64 segments (__TEXT, __DATA_CONST, __DATA, __LINKEDIT) with cryptid=0; default dumps __TEXT. Requires allow_mutation=true.",
+            {"name": "idh_pull_image", "description": "Stream a loaded Mach-O image from live iOS process memory to a local PC file for offline vmp_* analysis/emulation. Supports injected mode or Mode-0 out-of-process `pid` mode, and automatically repacks dyld shared-cache libraries into compact thin Mach-O 64 files. Set full_macho=true to reconstruct all readable LC_SEGMENT_64 segments (__TEXT, __DATA_CONST, __DATA, __LINKEDIT) with cryptid=0; default dumps __TEXT. Requires allow_mutation=true.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["output", "allow_mutation"], "properties": {
                     "output": {"type": "string", "description": "Local destination Mach-O path on PC"},
@@ -587,10 +590,11 @@ class DeviceMCPServer:
                     "size": {"type": "integer", "minimum": 1, "description": "Byte length when full_macho=false"},
                     "force": {"type": "boolean", "description": "Overwrite existing local file (default false)"},
                     "chunk_size": {"type": "integer", "minimum": 1, "maximum": 262144},
+                    "pid": {"type": "integer", "minimum": 2, "maximum": 2147483647, "description": "Optional iOS PID for Mode-0 out-of-process pulling (no injection required)"},
                     "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
-            {"name": "idh_dump_memory", "description": "Stream an arbitrary live memory region (up to 512 MiB) from the iOS target directly to a local PC file (atomic write + SHA-256). Requires allow_mutation=true.",
+            {"name": "idh_dump_memory", "description": "Stream an arbitrary live memory region (up to 512 MiB) from the iOS target directly to a local PC file (atomic write + SHA-256). Supports injected mode or Mode-0 out-of-process `pid` mode. Requires allow_mutation=true.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["address", "size", "output", "allow_mutation"], "properties": {
                     "address": {"type": ["string", "integer"], "description": "Start address (hex string or int)"},
@@ -598,6 +602,7 @@ class DeviceMCPServer:
                     "output": {"type": "string", "description": "Local destination path on PC"},
                     "force": {"type": "boolean", "description": "Overwrite existing local file (default false)"},
                     "chunk_size": {"type": "integer", "minimum": 1, "maximum": 262144},
+                    "pid": {"type": "integer", "minimum": 2, "maximum": 2147483647, "description": "Optional iOS PID for Mode-0 out-of-process memory dump (no injection required)"},
                     "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
@@ -630,65 +635,624 @@ class DeviceMCPServer:
     @staticmethod
     def _vmp_tools() -> list[dict[str, Any]]:
         tools = copy.deepcopy(vmp_tool_definitions(platform="ios"))
-        # IDH-01: expose optional iOS Mode-0 `pid` on live-bridge VMP tools while keeping decrypthub-vmp-core neutral.
+        # IDH-01 / Phase 3: expose optional iOS targeting fields (`pid`, `bundleId`, `processGeneration`)
+        # on live-bridge VMP tools while keeping decrypthub-vmp-core platform-neutral.
         pid_prop = {
             "type": "integer",
             "minimum": 2,
             "maximum": 2147483647,
             "description": "Optional iOS PID for Mode-0 out-of-process Mach memory reads (no dylib injection required)",
         }
+        bundle_prop = {"type": "string", "description": "Optional IDH bundleId for live bridge operations"}
+        gen_prop = {"type": "string", "description": "Optional IDH processGeneration for live bridge operations"}
         for tool in tools:
             if tool.get("name") in {"vmp_snapshot_for_emu", "vmp_emu_run", "vmp_emu_dispatch", "vmp_emu_diff", "vmp_probe_crypto", "vmp_verify_oracle"}:
                 props = tool.get("inputSchema", {}).get("properties")
-                if isinstance(props, dict) and "pid" not in props:
-                    props["pid"] = copy.deepcopy(pid_prop)
+                if isinstance(props, dict):
+                    if "pid" not in props:
+                        props["pid"] = copy.deepcopy(pid_prop)
+                    if "bundleId" not in props:
+                        props["bundleId"] = copy.deepcopy(bundle_prop)
+                    if "processGeneration" not in props:
+                        props["processGeneration"] = copy.deepcopy(gen_prop)
         return tools
 
     def _build_vmp_live_bridge(self, tool_args: dict[str, Any]) -> LiveBridge:
-        bundle_id = tool_args.get("bundleId")
-        generation = tool_args.get("processGeneration")
+        bundle_id = tool_args.get("bundleId") or tool_args.get("bundle_id")
+        generation = tool_args.get("processGeneration") or tool_args.get("process_generation")
         explicit_pid = tool_args.get("pid")
+        use_oop = isinstance(explicit_pid, int) and explicit_pid >= 2
+        oop_batch_supported = True
+        inj_batch_supported = True
+
+        def _proc_args(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+            out: dict[str, Any] = dict(extra or {})
+            if isinstance(bundle_id, str) and bundle_id:
+                out["bundleId"] = bundle_id
+            if isinstance(generation, str) and generation:
+                out["processGeneration"] = generation
+            return out
+
+        def _decode_mem_payload(obj: Any) -> bytes | None:
+            if not isinstance(obj, dict):
+                return None
+            b64 = obj.get("base64") or obj.get("data_base64")
+            if isinstance(b64, str) and b64:
+                try:
+                    return base64.b64decode(b64)
+                except Exception:
+                    pass
+            hx = obj.get("hex") or obj.get("data")
+            if isinstance(hx, str) and hx:
+                try:
+                    return bytes.fromhex(hx.replace(" ", "").replace("\n", ""))
+                except ValueError:
+                    pass
+            return None
+
+        def _parse_int(val: Any, default: int = 0) -> int:
+            if type(val) is int:
+                return val
+            if isinstance(val, str) and val.strip():
+                try:
+                    return int(val.strip(), 0)
+                except ValueError:
+                    return default
+            return default
 
         def _read_mem(va: int, size: int) -> bytes | None:
             # Prefer Mode-0 out-of-process Mach read when an explicit pid is given (no injection needed)
-            if isinstance(explicit_pid, int) and explicit_pid >= 2:
+            if use_oop:
                 try:
                     res = self.application.invoke(
                         "oop_memory_read",
                         {"pid": explicit_pid, "addr": hex(va), "size": int(size)},
                         allow_mutation=False,
                     )
-                    if isinstance(res, dict) and isinstance(res.get("base64"), str) and res["base64"]:
-                        return base64.b64decode(res["base64"])
+                    raw = _decode_mem_payload(res)
+                    if raw is not None:
+                        return raw
                 except Exception:
                     if not bundle_id and not generation:
                         return None
             # IDH-01: read_memory strict schema requires "address" (NOT "addr")!
-            op_args: dict[str, Any] = {"address": hex(va), "size": int(size), "encoding": "base64", "include_hexdump": False}
-            if isinstance(bundle_id, str) and bundle_id:
-                op_args["bundleId"] = bundle_id
-            if isinstance(generation, str) and generation:
-                op_args["processGeneration"] = generation
+            op_args = _proc_args({"address": hex(va), "size": int(size), "encoding": "base64", "include_hexdump": False})
             try:
                 res = self.application.invoke("read_memory", op_args, allow_mutation=False, resolve_unique_process=True)
             except Exception:
                 return None
-            if isinstance(res, dict):
-                b64 = res.get("base64") or res.get("data_base64")
-                if isinstance(b64, str) and b64:
-                    try:
-                        return base64.b64decode(b64)
-                    except Exception:
-                        pass
-                hx = res.get("hex") or res.get("data")
-                if isinstance(hx, str) and hx:
-                    try:
-                        return bytes.fromhex(hx.replace(" ", "").replace("\n", ""))
-                    except ValueError:
-                        pass
-            return None
+            return _decode_mem_payload(res)
 
-        return LiveBridge(platform="ios", read_mem=_read_mem)
+        def _read_mem_batch(ranges: list[tuple[int, int]]) -> list[bytes | None]:
+            nonlocal oop_batch_supported, inj_batch_supported
+            if not ranges:
+                return []
+            out: list[bytes | None] = [None] * len(ranges)
+            idx = 0
+            n = len(ranges)
+            while idx < n:
+                va0, sz0 = int(ranges[idx][0]), int(ranges[idx][1])
+                if sz0 <= 0 or sz0 > 65536:
+                    out[idx] = _read_mem(va0, sz0) if sz0 > 0 else b""
+                    idx += 1
+                    continue
+                chunk_indices: list[int] = []
+                chunk_pairs: list[tuple[int, int]] = []
+                total_bytes = 0
+                while idx < n and len(chunk_pairs) < 16:
+                    va, sz = int(ranges[idx][0]), int(ranges[idx][1])
+                    if sz <= 0 or sz > 65536:
+                        break
+                    if chunk_pairs and total_bytes + sz > 65536:
+                        break
+                    chunk_indices.append(idx)
+                    chunk_pairs.append((va, sz))
+                    total_bytes += sz
+                    idx += 1
+                batch_ok = False
+                if use_oop and oop_batch_supported:
+                    try:
+                        res = self.application.invoke(
+                            "oop_memory_read_batch",
+                            {
+                                "pid": explicit_pid,
+                                "ranges": [{"addr": hex(va), "size": sz} for va, sz in chunk_pairs],
+                            },
+                            allow_mutation=False,
+                        )
+                        items = res.get("results") if isinstance(res, dict) else None
+                        if isinstance(items, list) and len(items) == len(chunk_pairs):
+                            for ci, entry in zip(chunk_indices, items):
+                                if isinstance(entry, dict) and entry.get("ok") is not False:
+                                    out[ci] = _decode_mem_payload(entry)
+                            batch_ok = True
+                    except Exception:
+                        oop_batch_supported = False
+                elif not use_oop and inj_batch_supported:
+                    try:
+                        res = self.application.invoke(
+                            "read_memory_batch",
+                            _proc_args({
+                                "ranges": [{"address": hex(va), "size": sz} for va, sz in chunk_pairs],
+                                "encoding": "base64",
+                            }),
+                            allow_mutation=False,
+                            resolve_unique_process=True,
+                        )
+                        items = res.get("results") if isinstance(res, dict) else None
+                        if isinstance(items, list) and len(items) == len(chunk_pairs):
+                            for ci, entry in zip(chunk_indices, items):
+                                if isinstance(entry, dict) and entry.get("ok") is not False:
+                                    out[ci] = _decode_mem_payload(entry)
+                            batch_ok = True
+                    except Exception:
+                        inj_batch_supported = False
+                if not batch_ok:
+                    for ci, (va, sz) in zip(chunk_indices, chunk_pairs):
+                        out[ci] = _read_mem(va, sz)
+            return out
+
+        def _list_maps() -> list[dict[str, Any]]:
+            maps: list[dict[str, Any]] = []
+            if use_oop:
+                images_raw: list[dict[str, Any]] = []
+                offset = 0
+                seen_img_bases: set[tuple[int, str]] = set()
+                for _ in range(32):
+                    try:
+                        req_img: dict[str, Any] = {"pid": explicit_pid, "limit": 200}
+                        if offset > 0:
+                            req_img["offset"] = offset
+                        resp = self.application.invoke("oop_list_images", req_img, allow_mutation=False)
+                    except Exception:
+                        break
+                    page = resp.get("images") if isinstance(resp, dict) else None
+                    if not isinstance(page, list) or not page:
+                        break
+                    added = 0
+                    for item in page:
+                        if not isinstance(item, dict):
+                            continue
+                        la = _parse_int(item.get("loadAddress") or item.get("load_address"), 0)
+                        pth = str(item.get("path") or item.get("name") or "")
+                        key = (la, pth)
+                        if key in seen_img_bases:
+                            continue
+                        seen_img_bases.add(key)
+                        images_raw.append(item)
+                        added += 1
+                    has_more = bool(resp.get("hasMore") or resp.get("has_more"))
+                    next_off = resp.get("nextOffset") if resp.get("nextOffset") is not None else resp.get("next_offset")
+                    if not has_more or added == 0:
+                        break
+                    if isinstance(next_off, int) and next_off > offset:
+                        offset = next_off
+                    else:
+                        offset += len(page)
+
+                img_spans: list[tuple[int, int, str, int, str | None]] = []
+                for item in images_raw:
+                    start = _parse_int(item.get("loadAddress") or item.get("load_address"), 0)
+                    tsize = _parse_int(item.get("textSize") if item.get("textSize") is not None else item.get("text_size"), 0)
+                    end = start + tsize if tsize > 0 else start
+                    path = str(item.get("path") or item.get("name") or "")
+                    slide = _parse_int(item.get("slide"), 0)
+                    uid = item.get("uuid") if isinstance(item.get("uuid"), str) and item.get("uuid") else None
+                    img_spans.append((start, end, path, slide, uid))
+
+                regions_raw: list[dict[str, Any]] = []
+                reg_off = 0
+                seen_reg_starts: set[tuple[int, int]] = set()
+                for _ in range(32):
+                    try:
+                        req_reg: dict[str, Any] = {"pid": explicit_pid, "limit": 256}
+                        if reg_off > 0:
+                            req_reg["offset"] = reg_off
+                        resp_r = self.application.invoke("oop_vm_regions", req_reg, allow_mutation=False)
+                    except Exception:
+                        break
+                    rpage = resp_r.get("regions") if isinstance(resp_r, dict) else None
+                    if not isinstance(rpage, list) or not rpage:
+                        break
+                    added_r = 0
+                    for reg in rpage:
+                        if not isinstance(reg, dict):
+                            continue
+                        rs = _parse_int(reg.get("start"), 0)
+                        re_ = _parse_int(reg.get("end"), 0)
+                        rkey = (rs, re_)
+                        if rkey in seen_reg_starts:
+                            continue
+                        seen_reg_starts.add(rkey)
+                        regions_raw.append(reg)
+                        added_r += 1
+                    has_more_r = bool(resp_r.get("hasMore") or resp_r.get("has_more"))
+                    next_off_r = resp_r.get("nextOffset") if resp_r.get("nextOffset") is not None else resp_r.get("next_offset")
+                    if not has_more_r or added_r == 0:
+                        break
+                    if isinstance(next_off_r, int) and next_off_r > reg_off:
+                        reg_off = next_off_r
+                    else:
+                        reg_off += len(rpage)
+
+                covered_img_starts: set[int] = set()
+                for reg in regions_raw:
+                    rs = _parse_int(reg.get("start"), 0)
+                    re_ = _parse_int(reg.get("end"), 0)
+                    perms = str(reg.get("perms") or "---")
+                    matched_path = ""
+                    matched_slide = 0
+                    matched_uuid: str | None = None
+                    for istart, iend, ipath, islide, iuuid in img_spans:
+                        if istart and (rs == istart or (iend > istart and istart <= rs < iend)):
+                            matched_path = ipath
+                            matched_slide = islide
+                            matched_uuid = iuuid
+                            covered_img_starts.add(istart)
+                            break
+                    maps.append({
+                        "start": hex(rs),
+                        "end": hex(re_),
+                        "perms": perms,
+                        "path": matched_path,
+                        "slide": matched_slide,
+                        "uuid": matched_uuid,
+                    })
+                for istart, iend, ipath, islide, iuuid in img_spans:
+                    if istart and istart not in covered_img_starts:
+                        maps.append({
+                            "start": hex(istart),
+                            "end": hex(iend),
+                            "perms": "r-x",
+                            "path": ipath,
+                            "slide": islide,
+                            "uuid": iuuid,
+                        })
+                return maps
+
+            offset = 0
+            seen_bases: set[tuple[int, str]] = set()
+            for _ in range(32):
+                try:
+                    resp = self.application.invoke(
+                        "list_loaded_images",
+                        _proc_args({"scope": "all", "offset": offset, "limit": 500}),
+                        allow_mutation=False,
+                        resolve_unique_process=True,
+                    )
+                except Exception:
+                    break
+                page = resp.get("images") if isinstance(resp, dict) else None
+                if not isinstance(page, list) or not page:
+                    break
+                added = 0
+                for item in page:
+                    if not isinstance(item, dict):
+                        continue
+                    start = _parse_int(item.get("text_start") or item.get("load_address"), 0)
+                    end = _parse_int(item.get("text_end"), 0)
+                    if end <= start:
+                        tsize = _parse_int(item.get("text_size"), 0)
+                        end = start + tsize if tsize > 0 else start
+                    path = str(item.get("path") or item.get("name") or "")
+                    key = (start, path)
+                    if key in seen_bases:
+                        continue
+                    seen_bases.add(key)
+                    added += 1
+                    slide = _parse_int(item.get("slide"), 0)
+                    uid = item.get("uuid") if isinstance(item.get("uuid"), str) and item.get("uuid") else None
+                    maps.append({
+                        "start": hex(start),
+                        "end": hex(end),
+                        "perms": "r-x",
+                        "path": path,
+                        "slide": slide,
+                        "uuid": uid,
+                    })
+                has_more = bool(resp.get("has_more") or resp.get("hasMore"))
+                next_off = resp.get("next_offset") if resp.get("next_offset") is not None else resp.get("nextOffset")
+                if not has_more or added == 0:
+                    break
+                if isinstance(next_off, int) and next_off > offset:
+                    offset = next_off
+                else:
+                    offset += len(page)
+            return maps
+
+        def _marshal_objc_arg(val: Any) -> Any:
+            if isinstance(val, dict) and "type" in val:
+                return val
+            if val is None:
+                return {"type": "null"}
+            if type(val) is bool:
+                return {"type": "bool", "value": val}
+            if type(val) is int:
+                return {"type": "int", "value": val}
+            if type(val) is float:
+                return {"type": "double", "value": val}
+            if isinstance(val, (bytes, bytearray)):
+                return {"type": "data", "hex": bytes(val).hex()}
+            if isinstance(val, str):
+                if val.startswith("h_") and re.match(r"^h_\d+_[0-9a-fA-F]{6,}$", val):
+                    return {"type": "handle", "value": val}
+                return {"type": "string", "value": val}
+            return {"type": "string", "value": str(val)}
+
+        def _rpc_call(spec: dict[str, Any]) -> dict[str, Any]:
+            if not isinstance(spec, dict):
+                return {"ok": False, "error": "rpc_call spec must be a dict", "ret": None, "result": None, "outMemWrites": []}
+            kind = str(spec.get("kind") or "native").lower()
+            try:
+                if kind == "objc":
+                    cls_name = spec.get("class") or spec.get("className")
+                    sel_name = spec.get("selector")
+                    is_cls = bool(spec.get("isClassMethod", spec.get("class_method", False)))
+                    op_args: dict[str, Any] = _proc_args({
+                        "selector": sel_name,
+                        "class_method": is_cls,
+                    })
+                    if isinstance(cls_name, str) and cls_name:
+                        op_args["class"] = cls_name
+                    recv = spec.get("object") or spec.get("handle") or spec.get("receiver")
+                    if not is_cls and isinstance(recv, str) and recv:
+                        if recv.startswith("h_"):
+                            op_args["handle"] = recv
+                        elif recv.startswith("0x") or recv.startswith("0X"):
+                            op_args["object"] = recv
+                    raw_args = spec.get("args")
+                    if isinstance(raw_args, list) and raw_args:
+                        op_args["args"] = [_marshal_objc_arg(a) for a in raw_args]
+                    if spec.get("retain") is True:
+                        op_args["retain"] = True
+                    res = self.application.invoke(
+                        "objc_call",
+                        op_args,
+                        allow_mutation=True,
+                        resolve_unique_process=True,
+                    )
+                    ret_val: Any = None
+                    if isinstance(res, dict):
+                        if isinstance(res.get("data_base64"), str) and res["data_base64"]:
+                            ret_val = base64.b64decode(res["data_base64"])
+                        elif isinstance(res.get("data_hex"), str) and res["data_hex"]:
+                            ret_val = bytes.fromhex(res["data_hex"])
+                        elif "result" in res:
+                            ret_val = res["result"]
+                        elif "value" in res:
+                            ret_val = res["value"]
+                        elif "description" in res:
+                            ret_val = res["description"]
+                        elif "retval" in res:
+                            ret_val = res["retval"]
+                    return {
+                        "ok": True,
+                        "kind": "objc",
+                        "ret": ret_val,
+                        "result": ret_val,
+                        "outMemWrites": [],
+                        "raw": res,
+                    }
+
+                if kind == "native":
+                    op_args = _proc_args({"allow_mutation": True})
+                    for key in ("module", "image", "symbol", "rva", "vmaddr"):
+                        if spec.get(key) is not None:
+                            op_args[key] = spec[key]
+                    if spec.get("addr") is not None:
+                        a = spec["addr"]
+                        op_args["addr"] = hex(a) if type(a) is int else str(a)
+                    elif spec.get("address") is not None:
+                        a = spec["address"]
+                        op_args["addr"] = hex(a) if type(a) is int else str(a)
+                    if spec.get("args") is not None:
+                        op_args["args"] = [
+                            (hex(x) if type(x) is int else x)
+                            for x in list(spec["args"])[:8]
+                        ]
+                    if spec.get("float_args") is not None:
+                        op_args["float_args"] = [float(x) for x in list(spec["float_args"])[:8]]
+                    buf_list: list[dict[str, Any]] = []
+                    if isinstance(spec.get("buffers"), list):
+                        for b in spec["buffers"]:
+                            if isinstance(b, dict) and "arg" in b:
+                                hx = b.get("hex")
+                                if hx is None and isinstance(b.get("size"), int) and b["size"] >= 0:
+                                    hx = "00" * b["size"]
+                                elif hx is None and isinstance(b.get("bytes"), (bytes, bytearray)):
+                                    hx = bytes(b["bytes"]).hex()
+                                if isinstance(hx, str):
+                                    buf_list.append({"arg": int(b["arg"]), "hex": hx})
+                    if buf_list:
+                        op_args["buffers"] = buf_list
+                    if spec.get("sret_size") is not None:
+                        op_args["sret_size"] = int(spec["sret_size"])
+                    if spec.get("return_float") is not None:
+                        op_args["return_float"] = bool(spec["return_float"])
+
+                    res = self.application.invoke(
+                        "native_call",
+                        op_args,
+                        allow_mutation=True,
+                        resolve_unique_process=True,
+                    )
+                    ret_val = 0
+                    if isinstance(res, dict):
+                        if isinstance(res.get("retval"), str):
+                            ret_val = _parse_int(res["retval"], 0)
+                        elif type(res.get("retval_dec")) is int:
+                            ret_val = res["retval_dec"]
+                    out_writes: list[dict[str, Any]] = []
+                    if isinstance(res, dict):
+                        for bitem in res.get("buffers") or ():
+                            if isinstance(bitem, dict):
+                                out_writes.append({
+                                    "arg": bitem.get("arg"),
+                                    "length": bitem.get("length"),
+                                    "hex": str(bitem.get("afterHex") or ""),
+                                })
+                        if isinstance(res.get("sretHex"), str):
+                            out_writes.append({
+                                "arg": "sret",
+                                "addr": res.get("sretAddress"),
+                                "length": res.get("sretSize"),
+                                "hex": res["sretHex"],
+                            })
+                    return {
+                        "ok": True,
+                        "kind": "native",
+                        "ret": ret_val,
+                        "result": ret_val,
+                        "retvalHex": res.get("retval") if isinstance(res, dict) else hex(ret_val),
+                        "retX1": res.get("ret_x1") if isinstance(res, dict) else None,
+                        "retD0": res.get("ret_d0") if isinstance(res, dict) else None,
+                        "outMemWrites": out_writes,
+                        "raw": res,
+                    }
+
+                return {"ok": False, "error": f"unsupported rpc_call kind: {kind!r}", "ret": None, "result": None, "outMemWrites": []}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "ret": None, "result": None, "outMemWrites": []}
+
+        _OBJC_TARGET_RE = re.compile(r"^([+-])\[([^\s\]]+)\s+([^\]]+)\]$")
+
+        def _live_oracle(payload: bytes, ts: int, nonce: int, device_id: str) -> bytes:
+            target_sym = tool_args.get("symbol")
+            out_size = int(tool_args.get("out_size", 32))
+            arg_tpl = tool_args.get("arg_template")
+
+            objc_match = _OBJC_TARGET_RE.match(target_sym.strip()) if isinstance(target_sym, str) else None
+            if objc_match:
+                is_cls = objc_match.group(1) == "+"
+                cls_name = objc_match.group(2)
+                sel_name = objc_match.group(3)
+                resp = _rpc_call({
+                    "kind": "objc",
+                    "class": cls_name,
+                    "selector": sel_name,
+                    "isClassMethod": is_cls,
+                    "args": [payload, int(ts), int(nonce), str(device_id)],
+                })
+                if not resp.get("ok"):
+                    raise RuntimeError(f"iOS ObjC live oracle failed: {resp.get('error')}")
+                rv = resp.get("ret")
+                if isinstance(rv, (bytes, bytearray)):
+                    return bytes(rv)
+                if isinstance(rv, str):
+                    s = rv.strip()
+                    try:
+                        return bytes.fromhex(s)
+                    except ValueError:
+                        return s.encode("utf-8")
+                raise RuntimeError(f"iOS ObjC live oracle returned non-bytes result: {rv!r}")
+
+            template = arg_tpl if isinstance(arg_tpl, list) and arg_tpl else [
+                "$payload_ptr", "$payload_len", "$ts", "$nonce", "$device_id", "$out_ptr",
+            ]
+            call_args: list[int] = []
+            call_bufs: list[dict[str, Any]] = []
+            out_arg_idx: int | None = None
+            for idx_a, item in enumerate(template[:8]):
+                tok = item if isinstance(item, str) else (item.get("placeholder") if isinstance(item, dict) else None)
+                if tok == "$payload_ptr":
+                    call_args.append(0)
+                    call_bufs.append({"arg": idx_a, "hex": payload.hex()})
+                elif tok == "$payload_len":
+                    call_args.append(len(payload))
+                elif tok == "$ts":
+                    call_args.append(int(ts))
+                elif tok == "$nonce":
+                    call_args.append(int(nonce))
+                elif tok == "$device_id":
+                    call_args.append(0)
+                    call_bufs.append({"arg": idx_a, "hex": (str(device_id).encode("utf-8") + b"\x00").hex()})
+                elif tok == "$out_ptr":
+                    call_args.append(0)
+                    call_bufs.append({"arg": idx_a, "hex": "00" * max(1, out_size)})
+                    out_arg_idx = idx_a
+                elif isinstance(item, int):
+                    call_args.append(item)
+                elif isinstance(item, str):
+                    call_args.append(_parse_int(item, 0))
+                elif isinstance(item, dict):
+                    akind = str(item.get("type") or "").lower()
+                    if akind == "bytes":
+                        call_args.append(0)
+                        call_bufs.append({"arg": idx_a, "hex": str(item.get("hex") or "")})
+                    elif akind == "cstr":
+                        call_args.append(0)
+                        call_bufs.append({"arg": idx_a, "hex": (str(item.get("value") or "").encode("utf-8") + b"\x00").hex()})
+                    elif akind == "outbuf":
+                        osz = max(1, int(item.get("size", out_size)))
+                        call_args.append(0)
+                        call_bufs.append({"arg": idx_a, "hex": "00" * osz})
+                        out_arg_idx = idx_a
+                    elif akind == "int":
+                        call_args.append(_parse_int(item.get("value"), 0))
+                    else:
+                        call_args.append(0)
+                else:
+                    call_args.append(0)
+
+            nc_spec: dict[str, Any] = {"kind": "native", "args": call_args, "buffers": call_bufs}
+            if isinstance(target_sym, int):
+                nc_spec["addr"] = hex(target_sym)
+            elif isinstance(target_sym, str) and target_sym.strip():
+                tsym = target_sym.strip()
+                if tsym.startswith("0x") or tsym.startswith("0X"):
+                    nc_spec["addr"] = tsym
+                else:
+                    nc_spec["symbol"] = tsym
+            else:
+                raise RuntimeError("vmp_verify_oracle live_oracle requires `symbol`")
+
+            resp = _rpc_call(nc_spec)
+            if not resp.get("ok"):
+                raise RuntimeError(f"iOS native_call live oracle failed: {resp.get('error')}")
+            writes = resp.get("outMemWrites") or []
+            if out_arg_idx is not None:
+                for w in writes:
+                    if isinstance(w, dict) and w.get("arg") == out_arg_idx:
+                        return bytes.fromhex(str(w.get("hex") or ""))
+            if writes:
+                return bytes.fromhex(str(writes[-1].get("hex") or ""))
+            return b""
+
+        def _pull_module(name: str) -> bytes | None:
+            if not isinstance(name, str) or not name.strip():
+                return None
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(prefix="idh-vmp-mod-", suffix=".macho", delete=False) as fp:
+                    tmp_path = Path(fp.name)
+                self.application.pull_image(
+                    tmp_path,
+                    image=name.strip(),
+                    bundle_id=(bundle_id if isinstance(bundle_id, str) and bundle_id else None),
+                    generation=(generation if isinstance(generation, str) and generation else None),
+                    pid=(explicit_pid if use_oop else None),
+                    force=True,
+                    full_macho=True,
+                )
+                return tmp_path.read_bytes()
+            except Exception:
+                return None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        return LiveBridge(
+            platform="ios",
+            read_mem=_read_mem,
+            read_mem_batch=_read_mem_batch,
+            list_maps=_list_maps,
+            live_oracle=_live_oracle,
+            rpc_call=_rpc_call,
+            pull_module=_pull_module,
+        )
 
     @staticmethod
     def _skill_tools() -> list[dict[str, Any]]:

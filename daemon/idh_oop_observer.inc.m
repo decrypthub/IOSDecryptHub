@@ -8,6 +8,7 @@
 #include <mach/vm_prot.h>
 #include <mach/vm_region.h>
 #include <mach-o/dyld_images.h>
+#include <mach-o/loader.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -271,6 +272,99 @@ NSDictionary *IDHOopMemoryRead(NSDictionary *arguments) {
         @"got": @(outSize),
         @"short": @(outSize < sizeVal),
         @"base64": [data base64EncodedStringWithOptions:0],
+        @"agentContacted": @NO,
+        @"mode": @"oop_mach",
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 1b. oop_memory_read_batch (up to 16 descriptors, <= 64 KiB total)
+// ---------------------------------------------------------------------------
+NSDictionary *IDHOopMemoryReadBatch(NSDictionary *arguments) {
+    uint64_t pidVal = 0;
+    if (!idh_oop_parse_u64(arguments[@"pid"], &pidVal) || pidVal < 2 || pidVal > INT32_MAX)
+        return idh_oop_err(@"invalid_arguments", @"valid pid >= 2 required");
+    id rawRanges = arguments[@"ranges"];
+    if (![rawRanges isKindOfClass:NSArray.class])
+        return idh_oop_err(@"invalid_arguments", @"ranges must be a non-empty array");
+    NSArray *ranges = rawRanges;
+    if (ranges.count < 1 || ranges.count > 16)
+        return idh_oop_err(@"invalid_arguments", @"ranges must contain 1..16 descriptors");
+
+    const uint64_t kMaxTotal = 65536ULL;
+    uint64_t addrs[16] = {0};
+    uint64_t sizes[16] = {0};
+    uint64_t totalReq = 0;
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        id item = ranges[i];
+        if (![item isKindOfClass:NSDictionary.class])
+            return idh_oop_err(@"invalid_arguments", @"each range must be {addr, size}");
+        id addrVal = item[@"addr"] ?: item[@"address"];
+        uint64_t a = 0, sz = 0;
+        if (!idh_oop_parse_u64(addrVal, &a))
+            return idh_oop_err(@"invalid_arguments", @"valid addr required in each range");
+        if (!idh_oop_parse_u64(item[@"size"], &sz) || sz < 1 || sz > kMaxTotal)
+            return idh_oop_err(@"invalid_arguments", @"size must be in 1..65536");
+        if (totalReq + sz > kMaxTotal)
+            return idh_oop_err(@"invalid_arguments", @"total batch size exceeds 65536 bytes");
+        addrs[i] = idh_oop_strip_pac(a);
+        sizes[i] = sz;
+        totalReq += sz;
+    }
+
+    pid_t pid = (pid_t)pidVal;
+    mach_port_t task = MACH_PORT_NULL;
+    NSDictionary *err = nil;
+    if (idh_oop_acquire_task(pid, &task, &err) != KERN_SUCCESS) return err;
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)kMaxTotal);
+    if (!buf) {
+        mach_port_deallocate(mach_task_self(), task);
+        return idh_oop_err(@"oom", @"failed to allocate batch read buffer");
+    }
+
+    NSMutableArray *results = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSUInteger okCount = 0;
+    uint64_t totalGot = 0;
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        mach_vm_size_t outSize = 0;
+        kern_return_t kr = mach_vm_read_overwrite(
+            task, (mach_vm_address_t)addrs[i], (mach_vm_size_t)sizes[i],
+            (mach_vm_address_t)(uintptr_t)buf, &outSize);
+        NSString *addrHex = [NSString stringWithFormat:@"0x%llx", (unsigned long long)addrs[i]];
+        if (kr != KERN_SUCCESS) {
+            [results addObject:@{
+                @"index": @(i),
+                @"ok": @NO,
+                @"addr": addrHex,
+                @"requested": @(sizes[i]),
+                @"error": @"memory_unreadable",
+                @"kr": @(kr),
+            }];
+            continue;
+        }
+        okCount++;
+        totalGot += (uint64_t)outSize;
+        NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)outSize];
+        [results addObject:@{
+            @"index": @(i),
+            @"ok": @YES,
+            @"addr": addrHex,
+            @"requested": @(sizes[i]),
+            @"got": @(outSize),
+            @"short": @(outSize < sizes[i]),
+            @"base64": [data base64EncodedStringWithOptions:0] ?: @"",
+        }];
+    }
+    free(buf);
+    mach_port_deallocate(mach_task_self(), task);
+    return @{
+        @"ok": @YES,
+        @"pid": @(pid),
+        @"count": @(results.count),
+        @"okCount": @(okCount),
+        @"totalBytes": @(totalGot),
+        @"results": results,
         @"agentContacted": @NO,
         @"mode": @"oop_mach",
     };
@@ -566,13 +660,84 @@ static void idh_oop_annotate_pc(uint64_t pc, NSArray<NSDictionary *> *sortedImgs
     }
 }
 
+static void idh_oop_inspect_macho_header(
+    mach_port_t task,
+    uint64_t loadAddr,
+    int64_t *slideOut,
+    uint64_t *textSizeOut,
+    NSString **uuidOut
+) {
+    if (slideOut) *slideOut = 0;
+    if (textSizeOut) *textSizeOut = 0;
+    if (uuidOut) *uuidOut = nil;
+    if (!loadAddr) return;
+
+    uint8_t stackBuf[4096];
+    uint8_t *buf = stackBuf;
+    uint8_t *heapBuf = NULL;
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(task, (mach_vm_address_t)loadAddr, sizeof(stackBuf),
+                               (mach_vm_address_t)(uintptr_t)stackBuf, &got) != KERN_SUCCESS ||
+        got < sizeof(struct mach_header_64)) {
+        return;
+    }
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)buf;
+    if (mh->magic != MH_MAGIC_64 || mh->ncmds > 4096) return;
+    uint64_t totalHdr = sizeof(struct mach_header_64) + (uint64_t)mh->sizeofcmds;
+    if (totalHdr > got && totalHdr <= 32768ULL) {
+        heapBuf = (uint8_t *)malloc((size_t)totalHdr);
+        if (heapBuf) {
+            mach_vm_size_t got2 = 0;
+            if (mach_vm_read_overwrite(task, (mach_vm_address_t)loadAddr, (mach_vm_size_t)totalHdr,
+                                       (mach_vm_address_t)(uintptr_t)heapBuf, &got2) == KERN_SUCCESS &&
+                got2 >= sizeof(struct mach_header_64)) {
+                buf = heapBuf;
+                got = got2;
+                mh = (const struct mach_header_64 *)buf;
+            }
+        }
+    }
+    size_t limit = (size_t)got;
+    size_t cmdLimit = sizeof(struct mach_header_64) + (size_t)mh->sizeofcmds;
+    if (cmdLimit < limit) limit = cmdLimit;
+    size_t pos = sizeof(struct mach_header_64);
+    for (uint32_t ci = 0; ci < mh->ncmds && pos + sizeof(struct load_command) <= limit; ci++) {
+        const struct load_command *lc = (const struct load_command *)(buf + pos);
+        if (lc->cmdsize < sizeof(struct load_command) || pos + lc->cmdsize > limit) break;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+                if (slideOut) *slideOut = (int64_t)loadAddr - (int64_t)seg->vmaddr;
+                if (textSizeOut) *textSizeOut = seg->vmsize;
+            }
+        } else if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *uc = (const struct uuid_command *)lc;
+            if (uuidOut) {
+                char ustr[40];
+                snprintf(ustr, sizeof(ustr),
+                         "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                         uc->uuid[0], uc->uuid[1], uc->uuid[2], uc->uuid[3],
+                         uc->uuid[4], uc->uuid[5], uc->uuid[6], uc->uuid[7],
+                         uc->uuid[8], uc->uuid[9], uc->uuid[10], uc->uuid[11],
+                         uc->uuid[12], uc->uuid[13], uc->uuid[14], uc->uuid[15]);
+                *uuidOut = [NSString stringWithUTF8String:ustr];
+            }
+        }
+        pos += lc->cmdsize;
+    }
+    if (heapBuf) free(heapBuf);
+}
+
 NSDictionary *IDHOopListImages(NSDictionary *arguments) {
-    uint64_t pidVal = 0, limit = 200;
+    uint64_t pidVal = 0, limit = 200, offset = 0;
     if (!idh_oop_parse_u64(arguments[@"pid"], &pidVal) || pidVal < 2 || pidVal > INT32_MAX)
         return idh_oop_err(@"invalid_arguments", @"valid pid >= 2 required");
     if (arguments[@"limit"] != nil &&
         (!idh_oop_parse_u64(arguments[@"limit"], &limit) || limit < 1 || limit > 512))
         return idh_oop_err(@"invalid_arguments", @"limit must be in 1..512");
+    if (arguments[@"offset"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"offset"], &offset) || offset > 2048))
+        return idh_oop_err(@"invalid_arguments", @"offset must be in 0..2048");
     NSString *query = [arguments[@"query"] isKindOfClass:NSString.class] ? [arguments[@"query"] lowercaseString] : nil;
 
     pid_t pid = (pid_t)pidVal;
@@ -580,29 +745,51 @@ NSDictionary *IDHOopListImages(NSDictionary *arguments) {
     NSDictionary *err = nil;
     if (idh_oop_acquire_task(pid, &task, &err) != KERN_SUCCESS) return err;
     NSArray<NSDictionary *> *all = idh_oop_collect_images(task, 2048);
-    mach_port_deallocate(mach_task_self(), task);
 
-    NSMutableArray *out = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *matched = [NSMutableArray array];
     for (NSDictionary *img in all) {
         if (query.length) {
             NSString *n = [img[@"name"] lowercaseString] ?: @"";
             NSString *p = [img[@"path"] lowercaseString] ?: @"";
             if (![n containsString:query] && ![p containsString:query]) continue;
         }
-        if (out.count >= limit) break;
+        [matched addObject:img];
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    NSUInteger startIdx = (NSUInteger)offset;
+    for (NSUInteger i = startIdx; i < matched.count && out.count < limit; i++) {
+        NSDictionary *img = matched[i];
+        uint64_t loadU64 = [img[@"_loadU64"] unsignedLongLongValue];
+        int64_t slide = 0;
+        uint64_t textSize = 0;
+        NSString *uuidStr = nil;
+        idh_oop_inspect_macho_header(task, loadU64, &slide, &textSize, &uuidStr);
+        NSString *slideStr = slide >= 0
+            ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)slide]
+            : [NSString stringWithFormat:@"-0x%llx", (unsigned long long)(-slide)];
         [out addObject:@{
             @"index": img[@"index"],
             @"main": img[@"main"],
             @"name": img[@"name"],
             @"path": img[@"path"],
             @"loadAddress": img[@"loadAddress"],
+            @"slide": slideStr,
+            @"text_size": @(textSize),
+            @"textSize": @(textSize),
+            @"uuid": uuidStr ?: (id)[NSNull null],
         }];
     }
+    mach_port_deallocate(mach_task_self(), task);
+    BOOL hasMore = (startIdx + out.count) < matched.count;
     return @{
         @"ok": @YES,
         @"pid": @(pid),
-        @"total": @(all.count),
+        @"total": @(matched.count),
+        @"totalImages": @(all.count),
+        @"offset": @(offset),
         @"count": @(out.count),
+        @"hasMore": @(hasMore),
+        @"nextOffset": hasMore ? (id)@(startIdx + out.count) : (id)[NSNull null],
         @"images": out,
         @"agentContacted": @NO,
         @"mode": @"oop_mach",
@@ -610,7 +797,7 @@ NSDictionary *IDHOopListImages(NSDictionary *arguments) {
 }
 
 NSDictionary *IDHOopVmRegions(NSDictionary *arguments) {
-    uint64_t pidVal = 0, minSize = 0, limit = 256;
+    uint64_t pidVal = 0, minSize = 0, limit = 256, offset = 0;
     if (!idh_oop_parse_u64(arguments[@"pid"], &pidVal) || pidVal < 2 || pidVal > INT32_MAX)
         return idh_oop_err(@"invalid_arguments", @"valid pid >= 2 required");
     if (arguments[@"min_size"] != nil && !idh_oop_parse_u64(arguments[@"min_size"], &minSize))
@@ -618,6 +805,9 @@ NSDictionary *IDHOopVmRegions(NSDictionary *arguments) {
     if (arguments[@"limit"] != nil &&
         (!idh_oop_parse_u64(arguments[@"limit"], &limit) || limit < 1 || limit > 512))
         return idh_oop_err(@"invalid_arguments", @"limit must be in 1..512");
+    if (arguments[@"offset"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"offset"], &offset) || offset > 8192))
+        return idh_oop_err(@"invalid_arguments", @"offset must be in 0..8192");
 
     pid_t pid = (pid_t)pidVal;
     mach_port_t task = MACH_PORT_NULL;
@@ -629,6 +819,7 @@ NSDictionary *IDHOopVmRegions(NSDictionary *arguments) {
     mach_vm_size_t regSize = 0;
     natural_t depth = 0;
     uint64_t totalRegions = 0;
+    uint64_t matchedRegions = 0;
     while (totalRegions < 8192) {
         struct vm_region_submap_info_64 info;
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
@@ -639,29 +830,37 @@ NSDictionary *IDHOopVmRegions(NSDictionary *arguments) {
         mach_vm_address_t nextAddr = cur + regSize;
         if (nextAddr <= cur) break;
         totalRegions++;
-        if (regSize >= minSize && regions.count < limit) {
-            char perms[4] = {
-                (info.protection & VM_PROT_READ) ? 'r' : '-',
-                (info.protection & VM_PROT_WRITE) ? 'w' : '-',
-                (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
-                '\0'
-            };
-            [regions addObject:@{
-                @"start": [NSString stringWithFormat:@"0x%llx", (unsigned long long)cur],
-                @"end": [NSString stringWithFormat:@"0x%llx", (unsigned long long)nextAddr],
-                @"size": @(regSize),
-                @"perms": @(perms),
-                @"userTag": @(info.user_tag),
-            }];
+        if (regSize >= minSize) {
+            if (matchedRegions >= offset && regions.count < limit) {
+                char perms[4] = {
+                    (info.protection & VM_PROT_READ) ? 'r' : '-',
+                    (info.protection & VM_PROT_WRITE) ? 'w' : '-',
+                    (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                    '\0'
+                };
+                [regions addObject:@{
+                    @"start": [NSString stringWithFormat:@"0x%llx", (unsigned long long)cur],
+                    @"end": [NSString stringWithFormat:@"0x%llx", (unsigned long long)nextAddr],
+                    @"size": @(regSize),
+                    @"perms": @(perms),
+                    @"userTag": @(info.user_tag),
+                }];
+            }
+            matchedRegions++;
         }
         cur = nextAddr;
     }
     mach_port_deallocate(mach_task_self(), task);
+    BOOL hasMore = (offset + (uint64_t)regions.count) < matchedRegions;
     return @{
         @"ok": @YES,
         @"pid": @(pid),
-        @"total": @(totalRegions),
+        @"total": @(matchedRegions),
+        @"totalRegions": @(totalRegions),
+        @"offset": @(offset),
         @"count": @(regions.count),
+        @"hasMore": @(hasMore),
+        @"nextOffset": hasMore ? (id)@(offset + (uint64_t)regions.count) : (id)[NSNull null],
         @"regions": regions,
         @"agentContacted": @NO,
         @"mode": @"oop_mach",
@@ -797,10 +996,14 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         (!idh_oop_parse_u64(arguments[@"duration_ms"], &durationMs) || durationMs < 50 || durationMs > 10000))
         return idh_oop_err(@"invalid_arguments", @"duration_ms must be in 50..10000");
     BOOL fullRegs = [arguments[@"full_regs"] isKindOfClass:NSNumber.class] && [arguments[@"full_regs"] boolValue];
-    uint64_t memSize = 0;
+    BOOL captureSimd = [arguments[@"capture_simd"] isKindOfClass:NSNumber.class] && [arguments[@"capture_simd"] boolValue];
+    uint64_t memSize = 0, stackBytes = 0;
     if (arguments[@"mem_size"] != nil &&
         (!idh_oop_parse_u64(arguments[@"mem_size"], &memSize) || memSize > 256))
         return idh_oop_err(@"invalid_arguments", @"mem_size must be in 0..256");
+    if (arguments[@"stack_bytes"] != nil &&
+        (!idh_oop_parse_u64(arguments[@"stack_bytes"], &stackBytes) || stackBytes > 32768))
+        return idh_oop_err(@"invalid_arguments", @"stack_bytes must be in 0..32768");
 
     pid_t pid = (pid_t)pidVal;
     uint64_t cleanAddr = idh_oop_strip_pac(rawAddr);
@@ -874,6 +1077,7 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
 
     NSMutableArray *hits = [NSMutableArray array];
     NSMutableSet<NSNumber *> *steppingThreads = [NSMutableSet set];
+    uint8_t *stackScratch = stackBytes > 0 ? (uint8_t *)malloc((size_t)stackBytes) : NULL;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + ((double)durationMs / 1000.0);
     NSUInteger forwardedOther = 0;
 
@@ -961,6 +1165,38 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
                                 rec[@"memHex"] = idh_oop_hex(mbuf, (size_t)mgot);
                             }
                         }
+                        if (stackBytes > 0 && stackScratch && sp >= 0x10000ULL) {
+                            mach_vm_size_t sgot = 0;
+                            if (mach_vm_read_overwrite(task, (mach_vm_address_t)sp, (mach_vm_size_t)stackBytes,
+                                                       (mach_vm_address_t)(uintptr_t)stackScratch, &sgot) == KERN_SUCCESS && sgot > 0) {
+                                NSData *sdata = [NSData dataWithBytes:stackScratch length:(NSUInteger)sgot];
+                                rec[@"stack"] = @{
+                                    @"address": [NSString stringWithFormat:@"0x%llx", (unsigned long long)sp],
+                                    @"requested": @(stackBytes),
+                                    @"got": @(sgot),
+                                    @"base64": [sdata base64EncodedStringWithOptions:0] ?: @"",
+                                };
+                            }
+                        }
+                        if (captureSimd) {
+                            arm_neon_state64_t neon;
+                            memset(&neon, 0, sizeof(neon));
+                            mach_msg_type_number_t neonCnt = ARM_NEON_STATE64_COUNT;
+                            if (thread_get_state(hitThread, ARM_NEON_STATE64, (thread_state_t)&neon, &neonCnt) == KERN_SUCCESS) {
+                                NSMutableArray *qArr = [NSMutableArray arrayWithCapacity:32];
+                                for (int qi = 0; qi < 32; qi++) {
+                                    uint64_t hi = (uint64_t)(neon.__v[qi] >> 64);
+                                    uint64_t lo = (uint64_t)(neon.__v[qi]);
+                                    [qArr addObject:[NSString stringWithFormat:@"%016llx%016llx",
+                                                     (unsigned long long)hi, (unsigned long long)lo]];
+                                }
+                                rec[@"simd"] = @{
+                                    @"q0_q31": qArr,
+                                    @"fpcr": [NSString stringWithFormat:@"0x%x", (unsigned)neon.__fpcr],
+                                    @"fpsr": [NSString stringWithFormat:@"0x%x", (unsigned)neon.__fpsr],
+                                };
+                            }
+                        }
                         [hits addObject:rec];
                     }
                     if (hits.count < maxHits) {
@@ -1035,6 +1271,7 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         if (dreq.thread.name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), dreq.thread.name);
         if (dreq.task_port.name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), dreq.task_port.name);
     }
+    if (stackScratch) free(stackScratch);
     idh_oop_release_exc_port(excPort, YES);
     mach_port_deallocate(mach_task_self(), task);
 
