@@ -1,3 +1,27 @@
+# 2027-01-02 Loader `Filter.plist` 兼容延迟加载 `UIKit` 应用（Unity `UnityFramework` 等）与离线诊断路径补全
+
+- **问题背景**：以《藏武》（Unity 2019.3+ `ProductName` + 动态 `UnityFramework`）为代表的薄壳 iOS App，主二进制仅静态链接 5 个基础库（含 `Foundation`，不含 `UIKit`），在 `main()` 之后才通过 `dlopen` 加载 `UnityFramework` 拉起 `UIKit`；而 ElleKit 在 spawn 最早期评估 `TweakInject/*.plist` filter，导致仅声明 `com.apple.UIKit` 的 `IOSDecryptHubLoader.plist` 被整体跳过。
+- **核心改动**：
+  - `Filter.plist`：`Filter.Bundles` 由 `["com.apple.UIKit"]` 扩展为 `["com.apple.UIKit", "com.apple.Foundation"]`。`IOSDecryptHubLoader.dylib` 本身仅链接 `-framework Foundation`、无 ObjC 类/`+load`，且 `src/loader.m` constructor 第一行即通过零系统调用的 `dh_loader_process_allowed()` 拦截 `.xpc/`、`.appex/` 与非 `.app` 系统进程；真正引擎 `decrypt_helper.dylib` 经 `dispatch_async(dispatch_get_main_queue(), ...)` 投递，天然在 `main()` 完成 `UnityFramework` 加载并进入 `UIApplicationMain` 后再 `dlopen`。
+  - `daemon/idh_oop_observer.inc.m`：`IDHOopCheckChoicyPrefs` 补齐 Rootless `/var/jb/var/mobile/Library/Preferences/com.opa334.choicyprefs.plist` 候选路径；`idh_diag_detect_hiding_tweaks` 补扫 `<jbroot>/usr/lib/TweakInject` 与 `/var/jb/usr/lib/TweakInject`；`injected_env_present_agent_unregistered` 提示补充旧版 Loader 在延迟加载 `UIKit/UnityFramework` 场景的排查指引。
+  - `tests/scope_single_truth_test.py`、`tests/offline_injection_diagnosis_test.py`：同步 `Filter.plist` 断言并新增 `loader.m` 首行零系统调用 `.app` 门禁与无 ObjC 类守卫。
+- **待验证项**：Mac 编译双架构 deb + 双真机（RootHide `.148` 与 Rootless `.192`）userspace reboot / Safari / 系统稳定性及《藏武》实机复测（Windows 本机无 iOS 编译链，本轮标记 `SKIP`）。
+
+# 2027-01-01 零侵入离线注入诊断提示（不触碰 `task_for_pid` / 不破坏越狱隐藏）
+
+- **问题背景**：部分 App 在 palera1n / 越狱隐藏（Choicy / Shadow / RootHide 黑名单）/ `__RESTRICT` 环境下，上游越狱框架未向进程注入 `DYLD_INSERT_LIBRARIES=systemhook.dylib`，导致目标 App 虽在 `enabledBundles` 且正在运行，IDH 仍仅报含糊的 `not_online: No matching registered process`，容易让用户或 AI Agent 误判为 IDH 自身 Bug；同时不应引入强制远程注入兜底以免破坏越狱隐藏。
+- **Daemon 零侵入只读诊断（`daemon/idh_oop_observer.{h,inc.m}`、`daemon/idh_session_service.m`）**：
+  - 新增纯只读 `IDHOopDiagnoseOfflineBundle()`（仅使用 `sysctl(KERN_PROC_ALL)`、`sysctl(KERN_PROCARGS2)` 环境变量标志、磁盘 Mach-O 头 `__RESTRICT` 检测及 Choicy 偏好/屏蔽插件检查，**严禁调用 `task_for_pid` 或写入/修改目标进程**，且仅提取注入标志与 dylib basename，不泄露无关环境变量）。
+  - 区分输出 `protected_core_bundle`、`mode_disabled`、`scope_disabled`、`app_not_running`、`safe_mode_or_tweak_disabled`、`choicy_loader_blocked`、`app_prewarm_or_not_injected`、`jailbreak_injection_missing`、`injected_env_present_agent_unregistered`，附带 `likelyNotIdhBug`、中英文 `hint`/`hintZh` 与 Mode-0 `oop_*` 建议；接入 `processIdentity:` 的 `not_online` 错误详情与 `appSettingsForBundle:`（离线但进程运行时附带 `diagnosis`）。
+- **手机 Manager & CLI / MCP / Prompts 全链路提示**：
+  - `app/DHAppStatusViewController.m`：当 `processes.count == 0` 且 `diagnosis.osRunning == YES` 时，在「运行进程」卡片下渲染 `DHInlineNoticeView` 提示真实原因。
+  - `cli/src/idh/application.py`、`device_mcp.py`、`doctor.py`、`prompts/instructions.md`：`select_process`、`wait_for_process`、`quick_triage`（新增 `runningUnregisteredScopedApps`）与 MCP `not_online` 错误自动透出 Daemon 诊断，并在旧版 Daemon（如 `v2.2.0`）上自动回退 `list_installed_apps` 识别 `running_unregistered_in_scope`。
+- **验证状态（2027-01-01）**：
+  - PASS：本机 CLI `pytest` 全量 **265/265** 通过（含新增 `cli/tests/test_offline_injection_diagnosis.py` 7 项）。
+  - PASS：本机 `tests/verify_architecture.sh` **47/47** 通过；`tests/offline_injection_diagnosis_test.py` 源码门禁通过。
+  - PASS：Mac (`192.168.200.137`, Xcode `iPhoneOS27.3.sdk`) 实跑 macOS 原生 Objective-C 夹具（`offline_injection_diagnosis_test.py`、`device_api_contract_test.m`、`device_service_test.py`、`process_control_test.py` + `offline_app_recovery_test.py`）全部通过，且 `idhjd` 与 `DHAppStatusViewController.m` 双架构 `arm64 + arm64e` `-Wall -Wextra -Werror` 零告警编译通过。
+  - SKIP：未重新打包发布 deb / 未触碰真机安装状态（按本次仅改代码与提示范围）。
+
 # 2026-12-30 IDH 深度 OLLVM/VMP 逆向能力审计 17 项系统性修复与全链路升级（`v2.2.0` / `cli 2.4.0` / `decrypthub-vmp-core>=0.2.0`）
 
 - **CLI & MCP 层修复（`IDH-01`, `IDH-03`, `IDH-05`, `IDH-06`, `IDH-13`, `IDH-17`）**：

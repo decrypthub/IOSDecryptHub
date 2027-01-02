@@ -6,7 +6,7 @@ if sys.platform!='darwin':print('SKIP: scope runtime fixture requires macOS Foun
 source=(root/'daemon/idh_device_apps.m').read_text('utf8')
 assert 'IDHRefreshContainerTransport' not in source and 'idh_scope_filter' not in source
 import plistlib
-assert plistlib.loads((root/'Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.UIKit']}}
+assert plistlib.loads((root/'Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.UIKit', 'com.apple.Foundation']}}
 def function(needle):
  start=source.index(needle);brace=source.index('{',start);depth=0;quoted=False;escaped=False
  for i in range(brace,len(source)):

@@ -752,10 +752,10 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"unhook",
-            @"description": @"Uninstall a dynamic hook by slot. Default soft stop: recording stops, thunk keeps forwarding, patch stays. hard=true restores the original code (inline: saved entry bytes via DobbyCodePatch; method: original IMP) and marks the slot retired; import hooks only support soft. Hard unhook is best-effort against already-running threads (in-flight calls finish through the retained trampoline).",
+            @"description": @"Stop recording. hard=true restores an owned ObjC IMP; inline hard removal refuses without thread quiescence, leaving state unchanged. Import supports soft stop only. Retired slot configuration is never reused.",
             @"inputSchema": @{
                 @"type": @"object",
-                @"properties": @{@"slot": @{@"type": @"number", @"description": @"Hook slot id"}, @"hard": @{@"type": @"boolean", @"description": @"true: restore original code/IMP and retire the slot; false/default: only stop recording"}},
+                @"properties": @{@"slot": @{@"type": @"number", @"description": @"Hook slot id"}, @"hard": @{@"type": @"boolean", @"description": @"true: restore an owned ObjC IMP and retire the slot (refused for inline hooks without thread quiescence and unsupported for import hooks); false/default: soft stop recording only"}},
                 @"required": @[@"slot"],
             },
         },
@@ -783,7 +783,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             properties[@"describe_max_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Preview byte cap for NSData/NSString (1..65536; default 1024, or 4096 when capture_return=true; alias preview_bytes)"};
             properties[@"preview_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Alias for describe_max_bytes (1..65536)"};
             properties[@"spill_to_file"] = @{@"type": @"boolean", @"description": @"Spill large captured NSData/NSString payloads to sandbox tmp/idh-captures/<gen>/... and return file_path readable via read_file"};
-            properties[@"max_hits"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @1000000, @"description": @"Auto soft-pause threshold (default 10000; 0 = unlimited; marks partial:true when reached)"};
+            properties[@"max_hits"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @1000000, @"description": @"Auto soft-pause threshold (default 10000 for read-only hooks, 0 = unlimited when override_return/override_args is active unless explicitly set; marks partial:true when reached)"};
             properties[@"sample_every"] = @{@"type": @"integer", @"minimum": @1, @"maximum": @100000, @"description": @"Record 1 in N hits (default 1)"};
             properties[@"arg_contains"] = @{@"type": @"string", @"maxLength": @127, @"description": @"Case-insensitive substring filter on described args/detail; unmatched hits are not logged"};
             properties[@"exclude_main_thread"] = @{@"type": @"boolean", @"description": @"Skip hits on the main thread (pthread_main_np()==1) at hit-time BEFORE libunwind or max_hits accounting (ideal for isolating worker/network thread pools)."};

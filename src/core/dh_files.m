@@ -233,7 +233,11 @@ NSDictionary *dh_files_read_dict(NSString *relPath, NSUInteger offset, NSUIntege
     NSDictionary *out = nil;
     @try {
         NSString *rel = dh_files_norm_rel(relPath);
-        if (!rel || rel.length == 0) {
+        if (!rel) {
+            if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"invalid path: path traversal ('..') or NUL byte is not allowed"}];
+            return nil;
+        }
+        if (rel.length == 0) {
             if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"缺少 path"}];
             return nil;
         }
@@ -346,7 +350,11 @@ NSString *dh_files_resolve_file(NSString *relPath, NSError **err) {
     NSString *abs = nil;
     @try {
         NSString *rel = dh_files_norm_rel(relPath);
-        if (!rel || rel.length == 0) {
+        if (!rel) {
+            if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"invalid path: path traversal ('..') or NUL byte is not allowed"}];
+            return nil;
+        }
+        if (rel.length == 0) {
             if (err) *err = [NSError errorWithDomain:@"dh_files" code:400 userInfo:@{NSLocalizedDescriptionKey: @"缺少 path"}];
             return nil;
         }

@@ -307,9 +307,9 @@ int dh_thunk_validate_options(const dh_hook_options *o, char *err, size_t errsz)
         if (!failure && o->return_type != 'v' && !dh_method_arg_type(ret)) failure = "ABI return must be void or a GPR scalar/pointer";
         if (!failure && o->return_type == 'v' && o->capture_ret_multi[0]) failure = "void ABI has no return registers to capture";
     }
-    else if ((o->has_override_return || o->override_arg_mask) && !o->allow_mutation)
+    if (!failure && (o->has_override_return || o->override_arg_mask) && !o->allow_mutation)
         failure = "override_return and override_args require explicit allow_mutation:true";
-    else if (o->has_override_return && o->abi_declared && o->return_type == 'v')
+    if (!failure && o->has_override_return && o->abi_declared && o->return_type == 'v')
         failure = "override_return cannot be used on void return ABI";
     if (failure) { if (err && errsz) snprintf(err, errsz, "%s", failure); return -1; }
     return 0;
@@ -426,8 +426,10 @@ int dh_thunk_install_configured(dh_hook_kind kind, const char *owner, const char
         Method m = classMethod ? class_getClassMethod(cls, sel_registerName(name)) : class_getInstanceMethod(cls, sel_registerName(name));
         char *ret = m ? method_copyReturnType(m) : NULL;
         int voidWindow = ret && ret[0] == 'v' && options->capture_ret_multi[0];
+        int voidOverride = ret && ret[0] == 'v' && options->has_override_return;
         free(ret);
         if (voidWindow) { if (err && errsz) snprintf(err, errsz, "void method ABI has no return registers to capture"); return -6; }
+        if (voidOverride) { if (err && errsz) snprintf(err, errsz, "override_return cannot be used on void ObjC method"); return -6; }
     }
     g_pending_options = options;
     g_pending_method_label = (kind == DH_HOOK_METHOD) ? label : NULL;
@@ -1395,6 +1397,21 @@ static uint64_t dh_thunk_early_post_guard(uint64_t slot, uint64_t caller_sp, con
     return DHFlowGuardBegin((int)slot, caller_sp);
 }
 
+// Bit 62 on hidden post-guard tokens (bit 63 set) instructs dh_thunk_post_handler to still apply
+// override_return on a matched call whose logging was skipped (sample_every / paused), without
+// altering logged call.id tokens (bit 63 clear) consumed by DHCallID / qbdi_live.
+#define DH_TOKEN_OVERRIDE_RET (1ULL << 62)
+
+static inline void dh_apply_override_args(const dh_hook_options *o, uint64_t *gpr, const DHCPUContext *full) {
+    if (!o || !o->allow_mutation || !o->override_arg_mask) return;
+    for (int k = 0; k < 8; k++) {
+        if (o->override_arg_mask & (1u << k)) {
+            gpr[k] = o->override_args[k];
+            if (full) ((DHCPUContext *)full)->x[k] = o->override_args[k];
+        }
+    }
+}
+
 // token 存在每次汇编帧中。递归、嵌套、同一线程复用均不靠文本/TID 猜配对。
 uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint64_t lr, const DHCPUContext *full) {
     int savedErrno=errno;
@@ -1422,9 +1439,13 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
     }
     const dh_hook_options *o = &g_slot_options[slot];
     BOOL hasArgFilter = (o->arg_contains[0] != '\0');
+    BOOL isMutating = (o->allow_mutation && (o->override_arg_mask != 0 || o->has_override_return != 0));
+    uint64_t retOverrideFlag = (o->allow_mutation && o->has_override_return) ? DH_TOKEN_OVERRIDE_RET : 0ULL;
     uint64_t maxHits = atomic_load_explicit(&s->max_hits, memory_order_relaxed);
     unsigned int sampleEvery = atomic_load_explicit(&s->sample_every, memory_order_relaxed);
     if (sampleEvery == 0) sampleEvery = 1;
+    uint64_t origEntryGpr[9];
+    memcpy(origEntryGpr, gpr, sizeof(origEntryGpr));
     uint64_t hitsSince = 0;
     if (!hasArgFilter) {
         uint64_t hits = atomic_fetch_add_explicit(&s->hits, 1, memory_order_relaxed) + 1;
@@ -1456,24 +1477,14 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
             uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
             dh_in_hook=savedInternal; errno=savedErrno; return guard;
         }
-        if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
+        // Hit passed enabled, thread filter, and max_hits: apply override_args consistently
+        // regardless of sample_every or paused logging, and tag hidden post-guard for override_return.
+        dh_apply_override_args(o, gpr, full);
+        if ((sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) || [DHLogStore shared].paused) {
             uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
-            dh_in_hook=savedInternal; errno=savedErrno; return guard;
+            dh_in_hook=savedInternal; errno=savedErrno; return guard ? (guard | retOverrideFlag) : 0;
         }
-    }
-    // Apply declarative argument overrides before forwarding when enabled & allow_mutation=true (IDH-14).
-    // Capture original entry registers first for event reporting.
-    uint64_t origEntryGpr[9];
-    memcpy(origEntryGpr, gpr, sizeof(origEntryGpr));
-    if (o->allow_mutation && o->override_arg_mask) {
-        for (int k = 0; k < 8; k++) {
-            if (o->override_arg_mask & (1u << k)) {
-                gpr[k] = o->override_args[k];
-                if (full) ((DHCPUContext *)full)->x[k] = o->override_args[k];
-            }
-        }
-    }
-    if ([DHLogStore shared].paused) {
+    } else if ([DHLogStore shared].paused && !isMutating) {
         uint64_t guard=dh_thunk_early_post_guard(slot,caller_sp,full);
         dh_in_hook=savedInternal; errno=savedErrno; return guard;
     }
@@ -1634,6 +1645,7 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
         if (hasMulti) dh_add_windows(memory, activeMulti, entryAllRegs, entryRegCount, multiCap, @"entry", detail, @"win");
 
         BOOL matchedFilter = YES;
+        BOOL matchedForMutation = YES;
         if (hasArgFilter) {
             NSString *needle = @(o->arg_contains);
             matchedFilter = ([detail rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound);
@@ -1654,6 +1666,7 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                 }
             }
             if (!matchedFilter) {
+                matchedForMutation = NO;
                 atomic_fetch_add_explicit(&s->filtered_hits, 1, memory_order_relaxed);
             } else {
                 // Only matched hits count against max_hits / sample_every when arg_contains is active (IDH-09).
@@ -1677,11 +1690,18 @@ uint64_t dh_thunk_handler(uint64_t slot, uint64_t *gpr, uint64_t caller_sp, uint
                         [[DHLogStore shared] append:pe];
                     }
                     matchedFilter = NO;
-                } else if (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0)) {
-                    matchedFilter = NO;
+                    matchedForMutation = NO;
+                } else {
+                    // Apply arg_contains-gated override_args only on matched calls!
+                    dh_apply_override_args(o, gpr, full);
+                    if ([DHLogStore shared].paused || (sampleEvery > 1 && ((hitsSince - 1) % sampleEvery != 0))) {
+                        matchedFilter = NO;
+                        if (guard) retToken = guard | retOverrideFlag;
+                    }
                 }
             }
         }
+        (void)matchedForMutation;
         if (matchedFilter) {
             DHCallContext call = dh_call_begin(g_dh_thunk_post[slot], DHMonotonicNS());
             dh_call_bind_runtime_task(&call,DHSwiftCurrentToken());
@@ -1734,19 +1754,22 @@ void dh_thunk_post_handler(uint64_t slot, uint64_t *regs, uint64_t orig, uint64_
     int savedErrno=errno;
     (void)orig;
     if (slot >= DH_THUNK_TOTAL_COUNT) return;
-    DHFlowGuardEnd(token);
+    BOOL flaggedOverrideRet = (token & DH_TOKEN_OVERRIDE_RET) != 0;
+    uint64_t rawToken = token & ~DH_TOKEN_OVERRIDE_RET;
+    DHFlowGuardEnd(rawToken);
     atomic_fetch_sub_explicit(&g_slot_inflight[slot], 1, memory_order_relaxed);
-    DHCallContext call = dh_call_end(token); // 软停/暂停后也必须弹出，不能污染后续调用。
+    DHCallContext call = dh_call_end(rawToken); // 软停/暂停后也必须弹出，不能污染后续调用。
     dh_slot_t *s = &g_slots[slot];
     const dh_hook_options *o = &g_slot_options[slot];
     BOOL enabledNow = atomic_load_explicit(&s->enabled, memory_order_acquire) != 0;
+    BOOL matchedCall = flaggedOverrideRet || (rawToken != 0 && !(rawToken >> 63));
     uint64_t originalRet0 = regs[0];
     BOOL didOverrideRet = NO;
-    if (enabledNow && o->allow_mutation && o->has_override_return) {
+    if (enabledNow && matchedCall && o->allow_mutation && o->has_override_return) {
         regs[0] = o->override_return_val;
         didOverrideRet = YES;
     }
-    if (!token || (token>>63) || !enabledNow || g_in_thunk) {errno=savedErrno;return;}
+    if (!rawToken || (rawToken>>63) || !enabledNow || g_in_thunk) {errno=savedErrno;return;}
     g_in_thunk = 1;
     int savedInternal=dh_in_hook; dh_in_hook=1;
     @autoreleasepool {

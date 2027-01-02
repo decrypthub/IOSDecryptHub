@@ -490,19 +490,7 @@ static BOOL dh_parse_strict_i64(NSString *s, int64_t *outVal) {
     return YES;
 }
 
-static BOOL dh_parse_strict_u64(NSString *s, uint64_t *outVal) {
-    if (![s isKindOfClass:[NSString class]]) return NO;
-    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (trimmed.length == 0 || [trimmed hasPrefix:@"-"]) return NO;
-    const char *cs = trimmed.UTF8String;
-    if (!cs) return NO;
-    char *end = NULL;
-    errno = 0;
-    unsigned long long v = strtoull(cs, &end, 0);
-    if (end == cs || *end != '\0' || errno == ERANGE) return NO;
-    if (outVal) *outVal = (uint64_t)v;
-    return YES;
-}
+// dh_parse_strict_u64 is shared from capabilities/dh_capability_common.h.
 
 static BOOL dh_parse_strict_double(NSString *s, double *outVal) {
     if (![s isKindOfClass:[NSString class]]) return NO;

@@ -53,7 +53,14 @@ static NSDictionary *tool_read_memory(NSDictionary *args) {
     NSString *addrStr = args[@"address"];
     NSNumber *sizeNum = args[@"size"];
     if (![addrStr isKindOfClass:NSString.class]) return tool_err(@"missing 'address'");
-    uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
+    const char *rawAddr = [addrStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].UTF8String;
+    if (!rawAddr || !rawAddr[0] || rawAddr[0] == '-') return tool_err(@"invalid hexadecimal address");
+    char *endptr = NULL;
+    errno = 0;
+    uint64_t addr = strtoull(rawAddr, &endptr, 0);
+    if (errno == ERANGE || endptr == rawAddr || (endptr && *endptr != '\0')) {
+        return tool_err(@"invalid hexadecimal address");
+    }
     size_t size = [sizeNum isKindOfClass:NSNumber.class] ? (size_t)sizeNum.unsignedLongLongValue : 256;
     if (size == 0) size = 256;
 
@@ -119,7 +126,8 @@ static NSDictionary *tool_search_memory(NSDictionary *args) {
     NSNumber *lenNum  = args[@"length"];
     if (![addrStr isKindOfClass:NSString.class]) return tool_err(@"missing 'address'");
     if (![lenNum isKindOfClass:NSNumber.class])  return tool_err(@"missing 'length'");
-    uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
+    uint64_t addr = 0;
+    if (!dh_parse_strict_u64(addrStr, &addr)) return tool_err(@"invalid hexadecimal address");
     size_t length = (size_t)lenNum.unsignedLongLongValue;
 
     const uint8_t xorKey = 0x5A;
@@ -249,16 +257,13 @@ static NSDictionary *tool_read_memory_batch(NSDictionary *args) {
             [sizeObj doubleValue] < 1 || [sizeObj doubleValue] > (double)maxTotal) {
             return tool_err(@"each range requires integer 'size' in 1..65536");
         }
-        const char *cs = [(NSString *)addrObj UTF8String];
-        char *end = NULL;
-        errno = 0;
-        unsigned long long parsed = strtoull(cs, &end, 0);
-        if (errno != 0 || !end || end == cs || *end != '\0')
+        uint64_t parsed = 0;
+        if (!dh_parse_strict_u64(addrObj, &parsed))
             return tool_err(@"invalid range address");
         size_t sz = (size_t)[sizeObj unsignedLongLongValue];
         if (totalRequested + sz > maxTotal)
             return tool_err(@"total requested bytes across ranges exceeds 65536");
-        addrs[i] = (uint64_t)parsed;
+        addrs[i] = parsed;
         sizes[i] = sz;
         totalRequested += sz;
     }

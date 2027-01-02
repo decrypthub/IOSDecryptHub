@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import select
 import threading
 import uuid
 from collections.abc import Callable
@@ -169,15 +170,18 @@ class DeviceClient:
         self.connection_reuse_count = 0
         self.last_health: dict[str, Any] | None = None
 
+    def _reset_conn(self) -> None:
+        self._conn_contract_verified = False
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
     def close(self) -> None:
         with self._conn_lock:
-            self._conn_contract_verified = False
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
-                self._conn = None
+            self._reset_conn()
 
     def __enter__(self) -> "DeviceClient":
         return self
@@ -191,18 +195,29 @@ class DeviceClient:
         host = parts.hostname or "127.0.0.1"
         port = parts.port or (443 if scheme == "https" else 80)
         if self._conn is not None and self._conn.sock is not None:
-            self._conn.timeout = timeout
+            stale = False
             try:
-                self._conn.sock.settimeout(timeout)
-            except OSError:
-                pass
-            return self._conn, True
+                sock = self._conn.sock
+                if hasattr(sock, "pending") and sock.pending() > 0:
+                    stale = True
+                else:
+                    readable, _, _ = select.select([sock], [], [], 0)
+                    if readable:
+                        stale = True
+            except (OSError, ValueError):
+                stale = True
+            if stale:
+                self._reset_conn()
+            else:
+                self._conn.timeout = timeout
+                try:
+                    self._conn.sock.settimeout(timeout)
+                except OSError:
+                    self._reset_conn()
+                else:
+                    return self._conn, True
         if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
+            self._reset_conn()
         if scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
         else:
@@ -211,7 +226,8 @@ class DeviceClient:
         self._conn_contract_verified = False
         return conn, False
 
-    def _http_pool_request(self, path: str, *, body: bytes | None, timeout: float, is_rpc: bool) -> tuple[int, object]:
+    def _http_pool_request(self, path: str, *, body: bytes | None, timeout: float, is_rpc: bool,
+                           idempotent: bool = False) -> tuple[int, object]:
         parts = urlsplit(self.endpoint.base_url)
         base_path = parts.path.rstrip("/")
         req_target = f"{base_path}{path}"
@@ -236,46 +252,33 @@ class DeviceClient:
                     resp_conn = (resp.getheader("Connection") or "").lower()
                     if reused:
                         self.connection_reuse_count += 1
-                    if not self._keep_alive or resp.will_close or "close" in resp_conn:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        self._conn = None
-                        self._conn_contract_verified = False
                     if len(payload) > MAX_RESPONSE_BYTES:
+                        # Discard socket because unread trailing response bytes would poison Keep-Alive.
+                        self._reset_conn()
                         raise DeviceError("device_response_too_large", details={"limitBytes": MAX_RESPONSE_BYTES})
+                    if not self._keep_alive or resp.will_close or "close" in resp_conn:
+                        self._reset_conn()
                     return status, read_json_bytes(payload) if payload else None
                 except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as error:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
-                    # Safe to retry once on a stale pooled keep-alive socket only when reused & idempotent (or before response on fresh reconnect)
-                    if reused and attempt == 0 and (body is None or isinstance(error, (BrokenPipeError, ConnectionResetError))):
+                    self._reset_conn()
+                    # Only retry a stale reused keep-alive socket for GET (body is None) or explicitly
+                    # idempotent/read-only calls; never retry arbitrary mutating POST after sending bytes.
+                    if reused and attempt == 0 and (body is None or idempotent):
                         continue
                     raise DeviceError("device_unavailable", str(error)) from error
                 except TimeoutError as error:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
+                    self._reset_conn()
                     raise DeviceError("device_timeout", "Device request timed out; operation completion is unconfirmed", {
                         "phase": "rpc" if is_rpc else "http", "timeoutSeconds": timeout,
                         "operationMayContinue": is_rpc}, status=504) from error
                 except (http.client.HTTPException, OSError) as error:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
+                    self._reset_conn()
                     raise DeviceError("device_unavailable", str(error)) from error
         raise DeviceError("device_unavailable", "Exhausted HTTP connection attempts")
 
     def _request_json(self, path: str, *, body: bytes | None = None,
-                      timeout_override: float | None = None) -> tuple[int, object]:
+                      timeout_override: float | None = None,
+                      idempotent: bool = False) -> tuple[int, object]:
         if path not in {"/health", DEVICE_PATH}:
             raise DeviceError("invalid_device_path")
         if self._requester is not None:
@@ -284,7 +287,7 @@ class DeviceClient:
         timeout = timeout_override if timeout_override is not None else (self.rpc_timeout if is_rpc else self.timeout)
         # Honor test monkeypatches of _DIRECT_OPEN while using persistent Keep-Alive pooling in production.
         if _DIRECT_OPEN is _DEFAULT_DIRECT_OPEN:
-            return self._http_pool_request(path, body=body, timeout=timeout, is_rpc=is_rpc)
+            return self._http_pool_request(path, body=body, timeout=timeout, is_rpc=is_rpc, idempotent=idempotent)
         headers = {"Accept": "application/json", "User-Agent": f"idh/{__version__}"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -356,7 +359,12 @@ class DeviceClient:
             raise DeviceError("device_request_too_large", details={"limitBytes": MAX_REQUEST_BYTES,
                               "actualBytes": len(body)}, status=413)
         rpc_timeout = _dynamic_rpc_timeout(operation, arguments, self.rpc_timeout)
-        status, value = self._request_json(DEVICE_PATH, body=body, timeout_override=rpc_timeout)
+        status, value = self._request_json(
+            DEVICE_PATH,
+            body=body,
+            timeout_override=rpc_timeout,
+            idempotent=(operation == "capabilities.list"),
+        )
         # The current error envelope is never converted from a previous MCP/JSON-RPC shape.
         if status != 200:
             if isinstance(value, dict) and value.get("protocol") == PROTOCOL:

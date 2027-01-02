@@ -21,7 +21,12 @@ from .usbmux import UsbMuxError, usbmux_devices
 def _endpoint_hint(endpoint: AppEndpoint) -> str | None:
     if endpoint.properties.get("status") == "online":
         if endpoint.kind == "device" and not endpoint.observed_apps:
-            return "Device service online; open IOSDecryptHub Manager on iPhone to enable injection and launch the target App."
+            return (
+                "Device service online (0 registered Agents). Enable the target App in IOSDecryptHub Manager and cold-relaunch it. "
+                "If an enabled App is already running yet still not listed, upstream jailbreak injection (systemhook/ElleKit) may be "
+                "blocked by jailbreak hiding (Choicy/Shadow/RootHide blacklist), __RESTRICT, or palera1n spawn hook (not an IDH bug); "
+                "use Mode-0 oop_* operations if jailbreak hiding must stay active."
+            )
         return None
     error = str(endpoint.properties.get("error") or "unreachable")
     if error == "contract_mismatch":

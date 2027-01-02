@@ -214,12 +214,91 @@ def _guard_objc_call_args(args: dict[str, Any]) -> None:
                                       {"path": f"$.args[{idx}].value"})
 
 
+_STRICT_ADDR_OPS: dict[str, tuple[str, ...]] = {
+    "read_memory": ("address",),
+    "search_memory": ("address",),
+    "get_memory_mapping": ("address",),
+    "write_memory": ("address",),
+    "patch_memory": ("address",),
+    "disassemble": ("address",),
+    "analyze_function": ("address",),
+    "disassemble_function": ("address",),
+    "find_xrefs": ("address",),
+    "find_string_refs": ("address",),
+    "find_function_refs": ("target",),
+    "symbolicate": ("address",),
+    "oop_memory_read": ("addr", "address"),
+    "oop_hw_watch": ("addr", "address"),
+    "hook_inline": ("addr", "rva", "vmaddr", "expected_vmaddr"),
+    "trace_function": ("addr", "start_pc"),
+    "trace_live_arm": ("start_pc",),
+    "trace_control_arm": ("start_pc",),
+    "prepare_control_trace": ("address",),
+    "native_call": ("addr", "rva", "vmaddr"),
+}
+_SANDBOX_PATH_OPS = frozenset({"read_file", "list_files", "write_file", "delete_file"})
+
+
+def _guard_operation_inputs(operation: str, args: dict[str, Any]) -> None:
+    """Fail loudly with invalid_arguments before hitting the phone on malformed addresses or path traversal."""
+    addr_fields = _STRICT_ADDR_OPS.get(operation)
+    if addr_fields:
+        for field in addr_fields:
+            if field not in args or args[field] is None:
+                continue
+            val = args[field]
+            if type(val) is int:
+                if val < 0 or val > 0xFFFFFFFFFFFFFFFF:
+                    raise DeviceError(
+                        "invalid_arguments",
+                        f"{operation} {field} must be a non-negative 64-bit integer or hex string (got {val!r})",
+                        {"operation": operation, "field": field},
+                    )
+            elif isinstance(val, str):
+                s = val.strip()
+                if not s or "_" in s or s.startswith("+") or s.startswith("-"):
+                    raise DeviceError(
+                        "invalid_arguments",
+                        f"{operation} {field} must be a 0x-prefixed hex string or non-negative integer",
+                        {"operation": operation, "field": field},
+                    )
+                try:
+                    parsed = int(s, 0)
+                except ValueError as exc:
+                    raise DeviceError(
+                        "invalid_arguments",
+                        f"{operation} {field} must be a valid hex string (e.g. '0x100004000') or integer (got {val!r})",
+                        {"operation": operation, "field": field},
+                    ) from exc
+                if parsed < 0 or parsed > 0xFFFFFFFFFFFFFFFF:
+                    raise DeviceError(
+                        "invalid_arguments",
+                        f"{operation} {field} must be within 0..0xffffffffffffffff (got {val!r})",
+                        {"operation": operation, "field": field},
+                    )
+            else:
+                raise DeviceError(
+                    "invalid_arguments",
+                    f"{operation} {field} must be a hex string or non-negative integer",
+                    {"operation": operation, "field": field},
+                )
+    if operation in _SANDBOX_PATH_OPS and "path" in args and isinstance(args["path"], str):
+        raw_path = args["path"]
+        if ".." in raw_path or "\x00" in raw_path:
+            raise DeviceError(
+                "invalid_arguments",
+                "Invalid path: path traversal ('..') or NUL byte is not allowed",
+                {"operation": operation, "field": "path"},
+            )
+
+
 class ApplicationService:
     _CATALOGUE_TTL_SECONDS = 30.0
 
     def __init__(self, client: DeviceClient):
         self.client = client
         self._catalogue_cache: dict[tuple[str, str | None, str | None, int | None], tuple[float, dict[str, Any]]] = {}
+        self._last_resolved_target: ProcessTarget | None = None
 
     def invalidate_catalogue_cache(self) -> None:
         self._catalogue_cache.clear()
@@ -272,6 +351,141 @@ class ApplicationService:
         return self.invoke(operation, arguments, allow_mutation=allow_mutation,
                            resolve_unique_process=resolve_unique_process)
 
+    def _diagnose_offline_process(self, bundle_id: str | None) -> dict[str, Any] | None:
+        """Best-effort, zero-invasion read-only diagnosis when a target bundle is not registered.
+
+        1) Queries daemon get_process_identity (on updated idhjd, carries kernel KERN_PROCARGS2,
+           on-disk __RESTRICT, and Choicy/hiding-tweak checks without touching task_for_pid).
+        2) Falls back to list_installed_apps on older daemons (e.g. v2.2.0) to detect when an app
+           is BOTH in enabledBundles and running on iOS yet has no registered IDH Agent.
+        """
+        if not isinstance(bundle_id, str) or not bundle_id.strip():
+            return None
+        bid = bundle_id.strip()
+        try:
+            identity = self.client.call("get_process_identity", {"bundleId": bid})
+        except DeviceError as error:
+            if error.code == "not_online" and isinstance(error.details, dict):
+                diag = error.details.get("diagnosis")
+                if isinstance(diag, dict) and diag.get("reason"):
+                    return diag
+        except Exception:
+            pass
+        else:
+            if isinstance(identity, dict) and identity.get("ok") is True:
+                return {
+                    "bundleId": bid,
+                    "reason": "just_registered_retry",
+                    "scopeEnabled": True,
+                    "osRunning": True,
+                    "pid": identity.get("pid"),
+                    "processGeneration": identity.get("processGeneration"),
+                    "likelyNotIdhBug": False,
+                    "hint": (
+                        f"App {bid} just registered as PID {identity.get('pid')} "
+                        f"(generation {identity.get('processGeneration')}); retry the operation now."
+                    ),
+                    "source": "get_process_identity",
+                }
+
+        try:
+            listing = self.client.call("list_installed_apps", {"bundle": bid})
+        except Exception:
+            return None
+        if not isinstance(listing, dict):
+            return None
+        raw_scope = listing.get("scope")
+        raw_apps = listing.get("apps")
+        if not isinstance(raw_scope, list) or not isinstance(raw_apps, list):
+            return None
+        scope_set = {x for x in raw_scope if isinstance(x, str)}
+        matched_app = next(
+            (a for a in raw_apps if isinstance(a, dict) and a.get("bundleId") == bid),
+            None,
+        )
+        in_scope = bid in scope_set
+        os_running = bool(matched_app.get("running")) if matched_app else False
+        if in_scope and os_running:
+            return {
+                "bundleId": bid,
+                "reason": "running_unregistered_in_scope",
+                "scopeEnabled": True,
+                "installed": True,
+                "osRunning": True,
+                "likelyNotIdhBug": True,
+                "hint": (
+                    f"App {bid} is enabled in enabledBundles and running on iOS, but no IDH Agent registered. "
+                    "This usually means upstream jailbreak injection (DYLD_INSERT_LIBRARIES=systemhook.dylib / ElleKit) "
+                    "did not enter the process (e.g., jailbreak hiding / Choicy / Shadow / RootHide blacklist, "
+                    "palera1n spawn hook skipping this app, binary __RESTRICT segment, or app launched before enabling scope "
+                    "— NOT an IDH bug). Cold-relaunch via relaunch_app, check hiding/tweak-filter settings, or use Mode-0 "
+                    "zero-injection tools (oop_list_images / oop_memory_read / oop_scan_crypto / oop_hw_watch) to preserve jailbreak hiding."
+                ),
+                "nextSteps": [
+                    "Check whether jailbreak hiding / tweak-filter (Choicy, Shadow, RootHide blacklist) or palera1n spawn hook skipped DYLD_INSERT_LIBRARIES=systemhook.dylib for this app.",
+                    "If scope was enabled while the app was already running, cold-relaunch via relaunch_app.",
+                    "To inspect without breaking jailbreak hiding, use Mode-0 out-of-process tools (oop_list_images, oop_vm_regions, oop_memory_read, oop_scan_crypto, oop_sample_threads, oop_hw_watch).",
+                ],
+                "source": "cli_fallback",
+            }
+        if not in_scope:
+            return {
+                "bundleId": bid,
+                "reason": "scope_disabled",
+                "scopeEnabled": False,
+                "installed": matched_app is not None,
+                "osRunning": os_running,
+                "likelyNotIdhBug": True,
+                "hint": f"App {bid} is not in enabledBundles injection scope. Enable it via set_injection_scope (or Manager) and cold-relaunch.",
+                "source": "cli_fallback",
+            }
+        return {
+            "bundleId": bid,
+            "reason": "app_not_running",
+            "scopeEnabled": True,
+            "installed": matched_app is not None,
+            "osRunning": False,
+            "likelyNotIdhBug": True,
+            "hint": f"App {bid} is in enabledBundles but is not currently running on iOS. Launch it or call relaunch_app.",
+            "source": "cli_fallback",
+        }
+
+    def _find_running_unregistered_scoped_apps(self, registered_bundles: set[str]) -> list[dict[str, Any]]:
+        """Read-only scan for apps that are enabled in scope and running on iOS yet unregistered in IDH."""
+        try:
+            listing = self.client.call("list_installed_apps", {})
+        except Exception:
+            return []
+        if not isinstance(listing, dict):
+            return []
+        raw_scope = listing.get("scope")
+        raw_apps = listing.get("apps")
+        if not isinstance(raw_scope, list) or not isinstance(raw_apps, list):
+            return []
+        scope_set = {x for x in raw_scope if isinstance(x, str)}
+        flagged: list[dict[str, Any]] = []
+        for item in raw_apps:
+            if not isinstance(item, dict):
+                continue
+            bid = item.get("bundleId")
+            if not isinstance(bid, str) or bid not in scope_set or bid in registered_bundles:
+                continue
+            if not item.get("running"):
+                continue
+            diag = self._diagnose_offline_process(bid)
+            entry: dict[str, Any] = {
+                "bundleId": bid,
+                "name": item.get("name") or bid,
+                "osRunning": True,
+                "scopeEnabled": True,
+            }
+            if diag:
+                entry["diagnosis"] = diag
+            flagged.append(entry)
+            if len(flagged) >= 3:
+                break
+        return flagged
+
     def select_process(self, bundle_id: str | None = None,
                        generation: str | None = None) -> ProcessTarget:
         items = self.targets()
@@ -284,6 +498,14 @@ class ApplicationService:
                 raise DeviceError("stale_generation", "The selected process generation is no longer current", {
                     "processes": [{**p.arguments(), "pid": p.pid} for p in observed]})
         if not items:
+            diag = self._diagnose_offline_process(bundle_id)
+            if diag and isinstance(diag.get("hint"), str) and diag["hint"]:
+                reason = diag.get("reason") or "not_online"
+                raise DeviceError(
+                    "not_online",
+                    f"No matching registered process ({reason}): {diag['hint']}",
+                    {"diagnosis": diag},
+                )
             raise DeviceError("not_online", "No matching registered process")
         if len(items) != 1:
             raise DeviceError("multiple_processes", "Select one observed bundleId/processGeneration", {
@@ -367,15 +589,22 @@ class ApplicationService:
             except DeviceError as error:
                 last_error = error.code
             if time.monotonic() >= deadline:
-                return {
+                diag = self._diagnose_offline_process(bundle_id)
+                out: dict[str, Any] = {
                     "online": False,
                     "elapsedSeconds": round(time.monotonic() - started, 2),
                     "error": last_error or "timeout",
                 }
+                if diag:
+                    out["diagnosis"] = diag
+                    if isinstance(diag.get("hint"), str) and diag["hint"]:
+                        out["hint"] = diag["hint"]
+                return out
             time.sleep(max(0.05, interval))
 
     def invoke(self, operation: str, arguments: dict[str, Any] | None = None, *,
                allow_mutation: bool = False, resolve_unique_process: bool = False) -> dict[str, Any]:
+        self._last_resolved_target = None
         if not isinstance(arguments, dict) and arguments is not None:
             raise DeviceError("invalid_arguments")
         args = dict(arguments or {})
@@ -385,6 +614,7 @@ class ApplicationService:
             return validate_catalogue(self.client.call(operation, args))
         device = self.catalogue()
         entry = next((item for item in device["operations"] if item["name"] == operation), None)
+        resolved_target: ProcessTarget | None = None
         if entry is None:
             bundle, generation = args.get("bundleId"), args.get("processGeneration")
             if not resolve_unique_process and (not isinstance(bundle, str) or not isinstance(generation, str)
@@ -410,6 +640,8 @@ class ApplicationService:
                             },
                         )
                 raise DeviceError("unknown_operation", details={"operation": operation})
+            if entry.get("requiresProcess"):
+                resolved_target = target
             args.update(target.arguments())
             # Mutating runtime operations carry an inner process_generation fence;
             # read-only operations like query_events use process_generation only as an optional filter.
@@ -423,14 +655,21 @@ class ApplicationService:
         if entry["readOnly"] is False and allow_mutation is not True:
             raise DeviceError("mutation_confirmation_required", "Explicit confirmation is required", {
                 "operation": operation})
+        if allow_mutation is True:
+            schema_props = entry.get("inputSchema", {}).get("properties", {})
+            if isinstance(schema_props, dict) and "allow_mutation" in schema_props:
+                args.setdefault("allow_mutation", True)
         if operation == "objc_call":
             _guard_objc_call_args(args)
+        _guard_operation_inputs(operation, args)
         try:
-            return self.client.call(operation, args)
+            result = self.client.call(operation, args)
         except DeviceError as error:
             if error.code in {"stale_generation", "process_changed", "not_online", "pid_reused", "unknown_operation", "unknown_tool"}:
                 self.invalidate_catalogue_cache()
             raise
+        self._last_resolved_target = resolved_target
+        return result
 
     def process_snapshot(self, bundle_id: str, section: str, *, generation: str | None = None,
                          board: str = "all", changes: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -703,6 +942,12 @@ class ApplicationService:
         """Download a sandbox file (e.g. from objc_export_data or spill_to_file) atomically to host."""
         if not isinstance(remote_path, str) or not remote_path.strip():
             raise DeviceError("invalid_arguments", "remote_path is required")
+        if ".." in remote_path or "\x00" in remote_path:
+            raise DeviceError(
+                "invalid_arguments",
+                "Invalid remote_path: path traversal ('..') or NUL byte is not allowed",
+                {"operation": "idh_pull_file", "field": "remote_path"},
+            )
         if type(chunk_size) is not int or chunk_size <= 0 or chunk_size > 1048576:
             raise DeviceError("invalid_arguments", "chunk_size must be between 1 and 1048576")
         destination = self._validate_output_path(output)
@@ -784,6 +1029,8 @@ class ApplicationService:
         """
         if type(offset) is not int or offset < 0:
             raise DeviceError("invalid_arguments", "offset must be a non-negative integer")
+        if type(chunk_size) is not int or not 1 <= chunk_size <= 262144:
+            raise DeviceError("invalid_arguments", "chunk_size must be an integer in 1..262144")
         if pid is not None and (type(pid) is not int or pid < 2):
             raise DeviceError("invalid_arguments", "pid must be an integer >= 2")
 
@@ -1076,11 +1323,29 @@ class ApplicationService:
                     seg_rem = seg["filesize"]
                     seg_got = 0
                     seg_err: str | None = None
+                    _page_step = 4096
                     while seg_rem > 0:
                         want = min(seg_rem, chunk_size)
                         try:
                             raw, _ = self._read_memory_bytes(target, seg_va + seg_got, want, pid=pid)
                         except DeviceError as exc:
+                            if want > _page_step:
+                                while seg_rem > 0:
+                                    step_want = min(seg_rem, _page_step)
+                                    try:
+                                        page_raw, _ = self._read_memory_bytes(target, seg_va + seg_got, step_want, pid=pid)
+                                    except DeviceError as page_exc:
+                                        seg_err = page_exc.message
+                                        break
+                                    if not page_raw:
+                                        break
+                                    handle.write(page_raw)
+                                    seg_got += len(page_raw)
+                                    seg_rem -= len(page_raw)
+                                    if len(page_raw) < step_want:
+                                        seg_err = exc.message
+                                        break
+                                break
                             seg_err = exc.message
                             break
                         if not raw:
@@ -1122,6 +1387,8 @@ class ApplicationService:
                     digest.update(blk)
             self._publish_temp_file(temporary, destination, force=force)
             temporary = None
+        except FileExistsError as error:
+            raise DeviceError("output_exists", f"Output appeared during pull: {destination}") from error
         except OSError as error:
             raise DeviceError("file_write_failed", str(error)) from error
         finally:
@@ -1255,11 +1522,29 @@ class ApplicationService:
                     seg_got = 0
                     handle.seek(seg_foff)
                     seg_err: str | None = None
+                    _page_step = 4096
                     while seg_rem > 0:
                         want = min(seg_rem, chunk_size)
                         try:
                             raw, _ = self._read_memory_bytes(target, seg_va + seg_got, want, pid=pid)
                         except DeviceError as exc:
+                            if want > _page_step:
+                                while seg_rem > 0:
+                                    step_want = min(seg_rem, _page_step)
+                                    try:
+                                        page_raw, _ = self._read_memory_bytes(target, seg_va + seg_got, step_want, pid=pid)
+                                    except DeviceError as page_exc:
+                                        seg_err = page_exc.message
+                                        break
+                                    if not page_raw:
+                                        break
+                                    handle.write(page_raw)
+                                    seg_got += len(page_raw)
+                                    seg_rem -= len(page_raw)
+                                    if len(page_raw) < step_want:
+                                        seg_err = exc.message
+                                        break
+                                break
                             seg_err = exc.message
                             break
                         if not raw:
@@ -1287,6 +1572,8 @@ class ApplicationService:
                     digest.update(blk)
             self._publish_temp_file(temporary, destination, force=force)
             temporary = None
+        except FileExistsError as error:
+            raise DeviceError("output_exists", f"Output appeared during pull: {destination}") from error
         except OSError as error:
             raise DeviceError("file_write_failed", str(error)) from error
         finally:
@@ -1482,8 +1769,26 @@ class ApplicationService:
                 warnings.append({"step": "capabilities.list", "code": error.code, "message": error.message})
 
         recommended_next: list[str] = []
+        unregistered_scoped: list[dict[str, Any]] = []
         if not processes:
-            recommended_next.append("No injected App is online. Enable the target App in IOSDecryptHub Manager and launch it, or inspect archived history via idh_export_events / idh_call_operation(operation='read_app_events').")
+            unregistered_scoped = self._find_running_unregistered_scoped_apps(set())
+            if unregistered_scoped:
+                names = ", ".join(item["bundleId"] for item in unregistered_scoped)
+                first_hint = (
+                    (unregistered_scoped[0].get("diagnosis") or {}).get("hint")
+                    if isinstance(unregistered_scoped[0].get("diagnosis"), dict)
+                    else None
+                )
+                recommended_next.append(
+                    f"Running enabled-scope app(s) did not register an IDH Agent ({names}). "
+                    + (
+                        str(first_hint)
+                        if first_hint
+                        else "Upstream jailbreak injection (DYLD_INSERT_LIBRARIES=systemhook.dylib / ElleKit) likely did not enter the process (jailbreak hiding / Choicy / RootHide blacklist / __RESTRICT / palera1n spawn hook — NOT an IDH bug). Check hiding settings or use Mode-0 oop_* operations."
+                    )
+                )
+            else:
+                recommended_next.append("No injected App is online. Enable the target App in IOSDecryptHub Manager and launch it, or inspect archived history via idh_export_events / idh_call_operation(operation='read_app_events'). If an enabled App is already running yet never registers, upstream jailbreak injection may be suppressed by jailbreak hiding (Choicy/Shadow/RootHide blacklist), __RESTRICT, or palera1n spawn hook — use Mode-0 oop_* tools to inspect without breaking hiding.")
         elif focused is None:
             recommended_next.append("Multiple Apps are online; pass bundleId (and optionally processGeneration) to focus on one target.")
         else:
@@ -1509,6 +1814,7 @@ class ApplicationService:
             "processCount": len(processes),
             "processes": processes,
             "focusedProcess": ({**focused.arguments(), "pid": focused.pid} if focused is not None else None),
+            **({"runningUnregisteredScopedApps": unregistered_scoped} if unregistered_scoped else {}),
             "capabilityCount": capability_count,
             "stats": stats,
             "hooks": hooks,
@@ -1594,7 +1900,19 @@ class ApplicationService:
                 }
             current = resolved_ptr
 
-        final_bytes, raw_reply = self._read_memory_bytes(target, current, size)
+        try:
+            final_bytes, raw_reply = self._read_memory_bytes(target, current, size)
+        except DeviceError as error:
+            return {
+                "ok": False,
+                "code": error.code,
+                "error": f"Final read failed at {hex(current)}: {error.message}",
+                "resolvedProcess": {**target.arguments(), "pid": target.pid},
+                **({"imageResolution": image_resolution} if image_resolution else {}),
+                "hops": hops,
+                "finalAddress": hex(current),
+                "requestedSize": size,
+            }
         preview = "".join(chr(b) if 32 <= b < 127 else "." for b in final_bytes)
         nul = final_bytes.find(0)
         head = final_bytes[:nul if nul != -1 else len(final_bytes)][:128]
@@ -1767,6 +2085,14 @@ class ApplicationService:
                         if not isinstance(raw, dict):
                             continue
                         norm = normalize_trace_row(raw, offset + idx)
+                        if "q0_q31" not in norm and isinstance(raw.get("q0_q31"), list):
+                            norm["q0_q31"] = raw["q0_q31"]
+                        if "nzcv" not in norm and raw.get("nzcv") is not None:
+                            norm["nzcv"] = raw["nzcv"]
+                        if "flags" not in norm and isinstance(raw.get("flags"), int) and not isinstance(raw.get("flags"), bool):
+                            norm["flags"] = raw["flags"]
+                        if "x0" not in norm and "regs" not in norm and raw.get("x0") is not None:
+                            norm["x0"] = raw["x0"]
                         line = (json.dumps(norm, ensure_ascii=False) + "\n").encode("utf-8")
                         handle.write(line)
                         hasher.update(line)

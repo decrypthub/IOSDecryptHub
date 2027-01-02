@@ -619,7 +619,7 @@ POSTRM
 import plistlib,sys
 with open(sys.argv[1], 'rb') as f: loader = plistlib.load(f)
 with open(sys.argv[2], 'rb') as f: daemon = plistlib.load(f)
-assert loader == {'Filter': {'Bundles': ['com.apple.UIKit']}}, 'static lightweight Loader registration required; daemon authorizes the full Agent'
+assert loader == {'Filter': {'Bundles': ['com.apple.UIKit', 'com.apple.Foundation']}}, 'static lightweight Loader registration required; daemon authorizes the full Agent'
 assert daemon.get('MachServices') == {'cy:com.decrypthub.idhjd.ipc.v4': True}, 'authenticated Mach endpoint missing or mismatched'
 print('PASS static lightweight Loader and authenticated Mach service package contract')
 PY_FILTER_CONTRACT

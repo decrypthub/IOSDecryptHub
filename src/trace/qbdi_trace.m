@@ -240,7 +240,7 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
                 return QBDI_CONTINUE;
             }
         }
-        size_t est = (c->recordRegs && gpr ? 840u : 48u) + (c->recordMem ? 240u : 0u);
+        size_t est = (c->recordRegs && gpr ? 1360u : 48u) + (c->recordMem ? 240u : 0u);
         if (c->count > 0 && c->estJsonBytes + est > DH_TRACE_MAX_JSON_BYTES) {
             c->truncated = YES;
             c->stop = "response-budget";
@@ -262,10 +262,14 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
             for (int ri = 0; ri < 16; ri++) [regs addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rv[ri]]];
             NSMutableArray *regsHi = [NSMutableArray arrayWithCapacity:15];
             for (int ri = 0; ri < 15; ri++) [regsHi addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rvHi[ri]]];
+            NSMutableArray *regsAll = [NSMutableArray arrayWithCapacity:31];
+            [regsAll addObjectsFromArray:regs];
+            [regsAll addObjectsFromArray:regsHi];
             row[@"sp"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->sp];
             row[@"nzcv"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->nzcv];
             row[@"x0_x15"] = regs;
             row[@"x16_x30"] = regsHi;
+            row[@"x0_x30"] = regsAll;
         }
         [c->insns addObject:row];
         if (c->recordMem) {
@@ -279,6 +283,7 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
         vm, (AnalysisType)(QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY));
     if (a) {
         size_t est = (c->recordRegs && gpr ? 820u : 112u)
+                   + (c->recordRegs && gpr ? 520u : 0u)
                    + (c->recordMem ? 240u : 0u)
                    + (a->mnemonic ? strlen(a->mnemonic) : 0u)
                    + (a->disassembly ? strlen(a->disassembly) : 0u);
@@ -311,10 +316,14 @@ static VMAction dh_trace_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void
             for (int ri = 0; ri < 15; ri++) {
                 [regsHi addObject:[NSString stringWithFormat:@"0x%llx", (unsigned long long)rvHi[ri]]];
             }
+            NSMutableArray *regsAll = [NSMutableArray arrayWithCapacity:31];
+            [regsAll addObjectsFromArray:regs];
+            [regsAll addObjectsFromArray:regsHi];
             row[@"sp"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->sp];
             row[@"nzcv"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)gpr->nzcv];
             row[@"x0_x15"] = regs;
             row[@"x16_x30"] = regsHi;
+            row[@"x0_x30"] = regsAll;
         }
         [c->insns addObject:row];
         if (c->recordMem) {
@@ -474,9 +483,9 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
         id index=spec[@"arg"],hex=spec[@"hex"];
         if (![index isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)index)==CFBooleanGetTypeID() ||
             !isfinite([index doubleValue]) || [index doubleValue]!=floor([index doubleValue]) ||
-            [index integerValue]<0 || [index integerValue]>=argc || [seen containsObject:index] ||
+            [index integerValue]<0 || [index integerValue]>=8 || [seen containsObject:index] ||
             ![hex isKindOfClass:NSString.class] || [hex length]>16384 || [hex length]%2)
-            return @{@"ok": @NO, @"error": @"buffers require unique argument indices, even hex and at most 8192 bytes each"};
+            return @{@"ok": @NO, @"error": @"buffers require unique argument indices (0..7), even hex and at most 8192 bytes each"};
         const char *text=[hex UTF8String]; NSUInteger length=[hex length]/2;
         if (!text || strlen(text)!=[hex length]) return @{@"ok": @NO, @"error": @"buffer hex must be ASCII"};
         total+=length;
@@ -491,7 +500,9 @@ NSDictionary *DHQBDITraceFunctionVmp(NSString *module, NSString *symbol, uint64_
             }
             bytes[i]=(uint8_t)value;
         }
-        ownedArgs[[index integerValue]]=(uint64_t)(uintptr_t)data.mutableBytes;
+        NSInteger argIdx = [index integerValue];
+        ownedArgs[argIdx]=(uint64_t)(uintptr_t)data.mutableBytes;
+        if ((int)(argIdx + 1) > argc) argc = (int)(argIdx + 1);
         [seen addObject:index];[ownedBuffers addObject:data];[bufferArgs addObject:index];[bufferSizes addObject:@(length)];
     }
     if (maxInsns < 1) maxInsns = 1;

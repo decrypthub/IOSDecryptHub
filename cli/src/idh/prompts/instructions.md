@@ -14,7 +14,15 @@ operation schemas (`idh_call_operation` also inlines `expectedSchema` or
 `similarOperations` on argument/name errors). On TrollStore endpoints call
 `idh_list_devices` and use the `target_id` whose name/bundle field matches the
 user's app. Single match -> use it this round; ambiguous/none -> ask; nothing
-online -> tell the user to launch and inject, then re-list. Never reuse
+online -> check `idh_quick_triage` (`runningUnregisteredScopedApps`) or
+`get_process_identity(bundleId)` (`diagnosis`): if the target App is enabled in
+`enabledBundles` and running on iOS yet `not_online` (`jailbreak_injection_missing`
+/ `safe_mode_or_tweak_disabled` / `choicy_loader_blocked` / `running_unregistered_in_scope`),
+upstream jailbreak injection (`DYLD_INSERT_LIBRARIES=systemhook.dylib` / ElleKit)
+did not enter that process (jailbreak hiding, Choicy/Shadow/RootHide blacklist,
+`__RESTRICT`, or palera1n spawn hook — NOT an IDH bug); report the diagnosis
+clearly to the user and use Mode-0 zero-injection `oop_*` operations when
+jailbreak hiding must stay intact. Never reuse
 historical process generations or stale target_ids.
 
 (2) Evidence: `get_stats` / `get_capture_coverage` for overview;
@@ -78,7 +86,11 @@ ones (`readOnly=false` — e.g., hooking, tracing, `set_app_settings`,
 intent and `allow_mutation=true` (local CLI confirmation, never sent to phone).
 
 (8) Failure: device offline or contract mismatch -> stop, report, ask the user
-(suggest `idh doctor`); no blind retries, no silent re-targeting.
+(suggest `idh doctor`); `not_online` on a running scoped App -> surface
+`diagnosis` (`reason` / `hint`, e.g. missing `DYLD_INSERT_LIBRARIES=systemhook.dylib`,
+Choicy/jailbreak hiding, `__RESTRICT`, or palera1n spawn hook) so the user knows
+upstream tweak injection was suppressed rather than IDH malfunctioning; no blind
+retries, no silent re-targeting.
 
 (9) Skills: before any non-trivial reverse-engineering or forensic task, call
 `idh_list_skills` and read the matching playbook with `idh_get_skill`. Skills

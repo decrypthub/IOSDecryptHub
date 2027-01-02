@@ -107,25 +107,41 @@ def mcp_result(data: dict[str, Any], *, error: bool = False) -> dict[str, Any]:
                 "spilledPath": spill_path,
                 "hint": "Response exceeded 48 KiB MCP context budget; full JSON written to spilledPath. Use offset/limit or filter parameters to paginate.",
             }
+            omitted_keys: list[str] = []
+            list_budget_left = 12000  # Shared UTF-8 byte budget across all list previews
+            preview_list_keys: list[str] = []
             for k, v in data.items():
                 if k in summary:
                     continue
-                if isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 256):
+                if isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v.encode("utf-8")) <= 256):
                     summary[k] = v
                 elif isinstance(v, list):
                     summary[f"{k}Count"] = len(v)
                     preview_items = []
-                    budget_left = 12000
                     for item in v[:20]:
-                        s_item = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                        if len(s_item) > budget_left:
+                        s_item_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                        if s_item_bytes > list_budget_left:
                             break
                         preview_items.append(item)
-                        budget_left -= len(s_item)
+                        list_budget_left -= s_item_bytes
                     if preview_items:
                         summary[k] = preview_items
+                        preview_list_keys.append(k)
+                    elif v:
+                        omitted_keys.append(k)
+                else:
+                    omitted_keys.append(k)
+            if omitted_keys:
+                summary["omittedKeys"] = omitted_keys
             out_data = summary
             compact = json.dumps(out_data, ensure_ascii=False, separators=(",", ":"))
+            while len(compact.encode("utf-8")) > _MCP_RESPONSE_BUDGET and preview_list_keys:
+                drop_key = preview_list_keys.pop()
+                summary.pop(drop_key, None)
+                if drop_key not in omitted_keys:
+                    omitted_keys.append(drop_key)
+                summary["omittedKeys"] = omitted_keys
+                compact = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
         except OSError:
             pass
     text = compact
@@ -295,14 +311,9 @@ class DeviceMCPServer:
                             )
                         except DeviceError as error:
                             raise self._enrich_call_error(error, op_name) from error
-                        if omitted_generation and isinstance(payload, dict) and "_resolvedProcess" not in payload:
-                            try:
-                                targets = self.application.targets()
-                                matched = [t for t in targets if not op_args.get("bundleId") or t.bundle_id == op_args.get("bundleId")]
-                                if len(matched) == 1:
-                                    payload = {**payload, "_resolvedProcess": {**matched[0].arguments(), "pid": matched[0].pid}}
-                            except DeviceError:
-                                pass
+                        resolved_target = getattr(self.application, "_last_resolved_target", None)
+                        if omitted_generation and resolved_target is not None and isinstance(payload, dict) and "_resolvedProcess" not in payload:
+                            payload = {**payload, "_resolvedProcess": {**resolved_target.arguments(), "pid": resolved_target.pid}}
                         result = mcp_result(payload)
                     elif name == "idh_quick_triage":
                         result = mcp_result(self.application.quick_triage(
@@ -358,6 +369,11 @@ class DeviceMCPServer:
                     elif name == "idh_pull_image":
                         if args.get("allow_mutation") is not True:
                             raise DeviceError("mutation_confirmation_required", "Local file write requires allow_mutation=true", status=400)
+                        want_full = (
+                            args["full_macho"]
+                            if "full_macho" in args
+                            else (args.get("offset") is None and args.get("size") is None)
+                        )
                         payload = self.application.pull_image(
                             args["output"],
                             image=args.get("image"),
@@ -368,7 +384,7 @@ class DeviceMCPServer:
                             chunk_size=args.get("chunk_size", 262144),
                             offset=args.get("offset", 0),
                             size=args.get("size"),
-                            full_macho=args.get("full_macho", False),
+                            full_macho=want_full,
                         )
                         result = mcp_result(payload)
                     elif name == "idh_dump_memory":
@@ -476,7 +492,17 @@ class DeviceMCPServer:
         ]
 
     def _enrich_call_error(self, error: DeviceError, operation: str) -> DeviceError:
-        """Attach expected schema or similar operation hints so Agents self-correct in one turn."""
+        """Attach expected schema, similar operations, or offline-injection hints so Agents self-correct in one turn."""
+        if error.code == "not_online":
+            details: dict[str, Any] = dict(error.details) if isinstance(error.details, dict) else {}
+            if "diagnosis" not in details and "hint" not in details:
+                details["hint"] = (
+                    "No registered IDH Agent matched. Call get_process_identity(bundleId) or list_installed_apps to check "
+                    "whether the app is running without upstream jailbreak injection (e.g., jailbreak hiding / Choicy / "
+                    "RootHide blacklist / __RESTRICT / palera1n spawn hook skipping DYLD_INSERT_LIBRARIES=systemhook.dylib "
+                    "— NOT an IDH bug). To preserve jailbreak hiding, use Mode-0 zero-injection oop_* operations."
+                )
+            return DeviceError(error.code, error.message, details or None, status=error.status)
         if error.code not in {"invalid_arguments", "unknown_operation", "mutation_confirmation_required", "process_generation_required"}:
             return error
         try:
@@ -580,12 +606,12 @@ class DeviceMCPServer:
                     "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
                     "allow_mutation": _CONFIRMATION}},
              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
-            {"name": "idh_pull_image", "description": "Stream a loaded Mach-O image from live iOS process memory to a local PC file for offline vmp_* analysis/emulation. Supports injected mode or Mode-0 out-of-process `pid` mode, and automatically repacks dyld shared-cache libraries into compact thin Mach-O 64 files. Set full_macho=true to reconstruct all readable LC_SEGMENT_64 segments (__TEXT, __DATA_CONST, __DATA, __LINKEDIT) with cryptid=0; default dumps __TEXT. Requires allow_mutation=true.",
+            {"name": "idh_pull_image", "description": "Stream a loaded Mach-O image from live iOS process memory to a local PC file for offline vmp_* analysis/emulation. Supports injected mode or Mode-0 out-of-process `pid` mode, and automatically repacks dyld shared-cache libraries into compact thin Mach-O 64 files. Defaults to full_macho=true (reconstructing all readable LC_SEGMENT_64 segments __TEXT/__DATA_CONST/__DATA/__LINKEDIT with cryptid=0) when offset and size are omitted; pass full_macho=false or offset/size to dump __TEXT only. Requires allow_mutation=true.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["output", "allow_mutation"], "properties": {
                     "output": {"type": "string", "description": "Local destination Mach-O path on PC"},
                     "image": {"type": "string", "description": "Image name or 'main' (default main)"},
-                    "full_macho": {"type": "boolean", "description": "Reconstruct full Mach-O across all LC_SEGMENT_64 segments (default false)"},
+                    "full_macho": {"type": "boolean", "description": "Reconstruct full Mach-O across all LC_SEGMENT_64 segments (default true when offset/size are omitted; false when offset/size are set)"},
                     "offset": {"type": "integer", "minimum": 0, "description": "Byte offset inside __TEXT when full_macho=false"},
                     "size": {"type": "integer", "minimum": 1, "description": "Byte length when full_macho=false"},
                     "force": {"type": "boolean", "description": "Overwrite existing local file (default false)"},
@@ -700,13 +726,15 @@ class DeviceMCPServer:
                     return default
             return default
 
-        def _read_mem(va: int, size: int) -> bytes | None:
+        _READ_MEM_CHUNK_CAP = 262144
+
+        def _read_mem_once(addr: int, chunk_sz: int) -> bytes | None:
             # Prefer Mode-0 out-of-process Mach read when an explicit pid is given (no injection needed)
             if use_oop:
                 try:
                     res = self.application.invoke(
                         "oop_memory_read",
-                        {"pid": explicit_pid, "addr": hex(va), "size": int(size)},
+                        {"pid": explicit_pid, "addr": hex(addr), "size": int(chunk_sz)},
                         allow_mutation=False,
                     )
                     raw = _decode_mem_payload(res)
@@ -716,12 +744,35 @@ class DeviceMCPServer:
                     if not bundle_id and not generation:
                         return None
             # IDH-01: read_memory strict schema requires "address" (NOT "addr")!
-            op_args = _proc_args({"address": hex(va), "size": int(size), "encoding": "base64", "include_hexdump": False})
+            op_args = _proc_args({"address": hex(addr), "size": int(chunk_sz), "encoding": "base64", "include_hexdump": False})
             try:
                 res = self.application.invoke("read_memory", op_args, allow_mutation=False, resolve_unique_process=True)
             except Exception:
                 return None
             return _decode_mem_payload(res)
+
+        def _read_mem(va: int, size: int) -> bytes | None:
+            total = int(size)
+            if total <= 0:
+                return b""
+            if total <= _READ_MEM_CHUNK_CAP:
+                return _read_mem_once(va, total)
+            buf = bytearray()
+            remaining = total
+            cur = va
+            while remaining > 0:
+                want = min(remaining, _READ_MEM_CHUNK_CAP)
+                part = _read_mem_once(cur, want)
+                if part is None:
+                    return bytes(buf) if buf else None
+                if not part:
+                    break
+                buf.extend(part)
+                cur += len(part)
+                remaining -= len(part)
+                if len(part) < want:
+                    break
+            return bytes(buf)
 
         def _read_mem_batch(ranges: list[tuple[int, int]]) -> list[bytes | None]:
             nonlocal oop_batch_supported, inj_batch_supported
@@ -1013,7 +1064,9 @@ class DeviceMCPServer:
                     )
                     ret_val: Any = None
                     if isinstance(res, dict):
-                        if isinstance(res.get("data_base64"), str) and res["data_base64"]:
+                        if res.get("return_type") == "v" or res.get("returned_nil") is True:
+                            ret_val = None
+                        elif isinstance(res.get("data_base64"), str) and res["data_base64"]:
                             ret_val = base64.b64decode(res["data_base64"])
                         elif isinstance(res.get("data_hex"), str) and res["data_hex"]:
                             ret_val = bytes.fromhex(res["data_hex"])
@@ -1126,13 +1179,38 @@ class DeviceMCPServer:
                 is_cls = objc_match.group(1) == "+"
                 cls_name = objc_match.group(2)
                 sel_name = objc_match.group(3)
-                resp = _rpc_call({
+                if isinstance(arg_tpl, list) and arg_tpl:
+                    objc_args: list[Any] = []
+                    for item in arg_tpl:
+                        tok = item if isinstance(item, str) else (item.get("placeholder") if isinstance(item, dict) else None)
+                        if tok in {"$payload_ptr", "$payload"}:
+                            objc_args.append(payload)
+                        elif tok == "$payload_len":
+                            objc_args.append(len(payload))
+                        elif tok == "$ts":
+                            objc_args.append(int(ts))
+                        elif tok == "$nonce":
+                            objc_args.append(int(nonce))
+                        elif tok == "$device_id":
+                            objc_args.append(str(device_id))
+                        elif isinstance(item, dict) and "type" in item:
+                            objc_args.append(item)
+                        else:
+                            objc_args.append(item)
+                else:
+                    objc_args = [payload, int(ts), int(nonce), str(device_id)]
+                objc_spec: dict[str, Any] = {
                     "kind": "objc",
                     "class": cls_name,
                     "selector": sel_name,
                     "isClassMethod": is_cls,
-                    "args": [payload, int(ts), int(nonce), str(device_id)],
-                })
+                    "args": objc_args,
+                }
+                if not is_cls:
+                    recv = tool_args.get("object") or tool_args.get("handle") or tool_args.get("receiver")
+                    if isinstance(recv, str) and recv:
+                        objc_spec["receiver"] = recv
+                resp = _rpc_call(objc_spec)
                 if not resp.get("ok"):
                     raise RuntimeError(f"iOS ObjC live oracle failed: {resp.get('error')}")
                 rv = resp.get("ret")
@@ -1195,12 +1273,22 @@ class DeviceMCPServer:
                     call_args.append(0)
 
             nc_spec: dict[str, Any] = {"kind": "native", "args": call_args, "buffers": call_bufs}
-            if isinstance(target_sym, int):
-                nc_spec["addr"] = hex(target_sym)
+            img_name = tool_args.get("image") or tool_args.get("module")
+            if isinstance(img_name, str) and img_name.strip():
+                nc_spec["image"] = img_name.strip()
+            use_vmaddr = bool(tool_args.get("binary")) and not tool_args.get("is_runtime_addr")
+            if tool_args.get("vmaddr") is not None:
+                va_v = tool_args["vmaddr"]
+                nc_spec["vmaddr"] = hex(va_v) if type(va_v) is int else str(va_v)
+            elif tool_args.get("rva") is not None:
+                rva_v = tool_args["rva"]
+                nc_spec["rva"] = hex(rva_v) if type(rva_v) is int else str(rva_v)
+            elif isinstance(target_sym, int):
+                nc_spec["vmaddr" if use_vmaddr else "addr"] = hex(target_sym)
             elif isinstance(target_sym, str) and target_sym.strip():
                 tsym = target_sym.strip()
                 if tsym.startswith("0x") or tsym.startswith("0X"):
-                    nc_spec["addr"] = tsym
+                    nc_spec["vmaddr" if use_vmaddr else "addr"] = tsym
                 else:
                     nc_spec["symbol"] = tsym
             else:

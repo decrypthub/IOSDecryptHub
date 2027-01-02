@@ -159,10 +159,19 @@ NSDictionary *idh_scope_apply(NSArray *add, NSArray *remove) {
         if (![scope containsObject:item]) [scope addObject:item];
     }
     // 只由领域服务修改范围；保留用户现存的其它键，不清理历史字段。
-    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:idh_scope_preferences_path()] mutableCopy]
+    NSString *prefsPath = idh_scope_preferences_path();
+    if (!prefsPath.length) return @{@"ok": @NO, @"error": @"prefs_write_failed"};
+    NSString *parentDir = [prefsPath stringByDeletingLastPathComponent];
+    if (parentDir.length) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:parentDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+    }
+    NSMutableDictionary *prefs = [[NSDictionary dictionaryWithContentsOfFile:prefsPath] mutableCopy]
         ?: [NSMutableDictionary dictionary];
     prefs[DH_KEY_BUNDLES] = scope;
-    if (![prefs writeToFile:idh_scope_preferences_path() atomically:YES])
+    if (![prefs writeToFile:prefsPath atomically:YES])
         return @{@"ok": @NO, @"error": @"prefs_write_failed"};
     return @{@"ok": @YES, @"scope": scope};
 }
@@ -208,16 +217,38 @@ static NSString *idh_data_container_for_bundle(NSString *bundleID) {
 static BOOL idh_spawn_mobile(NSString *execPath, NSString *execName, NSString *bundleID) {
     char path[PATH_MAX];
     if (![execPath getFileSystemRepresentation:path maxLength:sizeof(path)]) return NO;
-    NSString *homeDir = idh_data_container_for_bundle(bundleID) ?: @"/var/mobile";
-    NSString *tmpDir = [homeDir stringByAppendingPathComponent:@"tmp"];
-    if (![homeDir isEqualToString:@"/var/mobile"]) {
+    NSString *bootstrapRoot = idh_bootstrap_root();
+    NSString *dataContainer = idh_data_container_for_bundle(bundleID);
+#if IDH_ROOT_HIDE
+    NSString *defaultHome = (bootstrapRoot.length > 1)
+        ? [bootstrapRoot stringByAppendingPathComponent:@"var/mobile"]
+        : @"/var/mobile";
+    NSString *jbTmp = (bootstrapRoot.length > 1)
+        ? [bootstrapRoot stringByAppendingPathComponent:@"tmp"]
+        : nil;
+    NSString *fallbackTmp = (jbTmp.length && [[NSFileManager defaultManager] fileExistsAtPath:jbTmp])
+        ? jbTmp
+        : @"/tmp";
+#else
+    NSString *defaultHome = @"/var/mobile";
+    NSString *fallbackTmp = @"/tmp";
+#endif
+    NSString *homeDir = dataContainer ?: defaultHome;
+    NSString *tmpDir = dataContainer
+        ? [dataContainer stringByAppendingPathComponent:@"tmp"]
+        : fallbackTmp;
+    if (dataContainer) {
         [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
         chown(tmpDir.fileSystemRepresentation, 501, 501);
-        chmod(tmpDir.fileSystemRepresentation, 0755);
+        chmod(tmpDir.fileSystemRepresentation, 0700);
     }
-    char homeEnv[PATH_MAX + 8], tmpEnv[PATH_MAX + 16];
+    NSString *pathValue = (bootstrapRoot.length > 1)
+        ? [NSString stringWithFormat:@"%@/usr/bin:%@/bin:/usr/bin:/bin:/usr/sbin:/sbin", bootstrapRoot, bootstrapRoot]
+        : @"/usr/bin:/bin:/usr/sbin:/sbin";
+    char homeEnv[PATH_MAX + 8], tmpEnv[PATH_MAX + 16], pathEnv[PATH_MAX * 2 + 64];
     snprintf(homeEnv, sizeof(homeEnv), "HOME=%s", homeDir.fileSystemRepresentation);
     snprintf(tmpEnv, sizeof(tmpEnv), "TMPDIR=%s", tmpDir.fileSystemRepresentation);
+    snprintf(pathEnv, sizeof(pathEnv), "PATH=%s", pathValue.fileSystemRepresentation);
     // Darwin getgrouplist uses signed int[], while setgroups accepts gid_t[].
     // Do not alias those pointers (different signedness in the iPhoneOS SDK).
     int discoveredGroups[32] = {501};
@@ -239,7 +270,7 @@ static BOOL idh_spawn_mobile(NSString *execPath, NSString *execName, NSString *b
             char *argv[] = {path, NULL};
             char *env[] = {
                 homeEnv, tmpEnv, "USER=mobile",
-                "LOGNAME=mobile", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL,
+                "LOGNAME=mobile", pathEnv, NULL,
             };
             execve(path, argv, env);
             _exit(127);

@@ -160,6 +160,9 @@ static BOOL dh_hook_options_from_args(NSDictionary *args, dh_hook_options *o, NS
         o->abi_declared = 1; o->argument_count = (unsigned)arguments.count; o->return_type = ret.UTF8String[0];
     }
     if (!dh_thunk_parse_extended_options(args, o, error)) return NO;
+    if (!maxHitsVal && o->allow_mutation && (o->has_override_return || o->override_arg_mask)) {
+        o->max_hits = 0;
+    }
     char reason[256] = {0};
     if (dh_thunk_validate_options(o, reason, sizeof(reason))) { *error = @(reason); return NO; }
     return YES;
@@ -298,25 +301,15 @@ static BOOL dh_parse_thread_id_arg(id raw, uint64_t *out) {
     if ([raw isKindOfClass:NSString.class]) {
         NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (!s.length || [s hasPrefix:@"-"]) return NO;
-        const char *c = s.UTF8String; char *end = NULL; unsigned long long v = strtoull(c, &end, 0);
-        if (end == c || (end && *end != '\0')) return NO;
+        const char *c = s.UTF8String; char *end = NULL; errno = 0; unsigned long long v = strtoull(c, &end, 0);
+        if (errno == ERANGE || end == c || (end && *end != '\0')) return NO;
         *out = (uint64_t)v; return YES;
     }
     return NO;
 }
 
 static BOOL dh_parse_addr_arg(id raw, uint64_t *out) {
-    if (!raw) return NO;
-    if ([raw isKindOfClass:NSNumber.class]) { *out = [raw unsignedLongLongValue]; return YES; }
-    if ([raw isKindOfClass:NSString.class]) {
-        NSString *s = [(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([s hasPrefix:@"0x"] || [s hasPrefix:@"0X"]) s = [s substringFromIndex:2];
-        if (!s.length) return NO;
-        const char *c = s.UTF8String; char *end = NULL; unsigned long long v = strtoull(c, &end, 16);
-        if (end == c || (end && *end != '\0')) return NO;
-        *out = (uint64_t)v; return YES;
-    }
-    return NO;
+    return dh_parse_strict_u64(raw, out);
 }
 
 static BOOL dh_find_dyld_image(NSString *query, const struct mach_header_64 **hdrOut,
@@ -451,6 +444,7 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
         if (!dh_parse_addr_arg(args[@"addr"], &address)) return tool_err(@"invalid address");
         usedRawAddr = YES;
     }
+    if (address) address = dh_strip_pac_u64(address);
     if (!address && !symbol.length) return tool_err(@"provide symbol, addr, or rva/vmaddr (+ optional image)");
 
     uint64_t checkAddr = address;
@@ -458,6 +452,7 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
         uint64_t symAddr = 0;
         if (analysis_resolve_symbol(symbol.UTF8String, &symAddr, NULL, 0) == 0) checkAddr = symAddr;
     }
+    if (checkAddr) checkAddr = dh_strip_pac_u64(checkAddr);
 
     NSMutableDictionary *extra = [NSMutableDictionary dictionary];
     NSMutableArray<NSString *> *warnings = [NSMutableArray array];
@@ -599,7 +594,7 @@ static NSDictionary *tool_hook_inline(NSDictionary *args) {
 
 static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_t *startsOut, uint64_t *endsOut, unsigned *countOut, uint64_t *onlyPcsOut, unsigned *onlyCountOut, NSString **errorOut) {
     *startPcOut = 0; *countOut = 0; *onlyCountOut = 0;
-    if (args[@"start_pc"] && (!dh_parse_addr_arg(args[@"start_pc"], startPcOut) || *startPcOut == 0)) { *errorOut = @"start_pc must be a non-zero hex string or integer address"; return NO; }
+    if (args[@"start_pc"] && (!dh_parse_addr_arg(args[@"start_pc"], startPcOut) || (*startPcOut = dh_strip_pac_u64(*startPcOut)) == 0)) { *errorOut = @"start_pc must be a non-zero hex string or integer address"; return NO; }
     id rawOnly = args[@"only_at_pcs"];
     if (rawOnly) {
         if (![rawOnly isKindOfClass:NSArray.class]) { *errorOut = @"only_at_pcs must be an array of hex/numeric PCs"; return NO; }
@@ -607,7 +602,7 @@ static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_
         if (oarr.count > 16) { *errorOut = @"only_at_pcs supports at most 16 PCs"; return NO; }
         for (NSUInteger i = 0; i < oarr.count; i++) {
             uint64_t p = 0;
-            if (!dh_parse_addr_arg(oarr[i], &p) || p == 0) { *errorOut = @"each only_at_pcs entry must be a non-zero hex string or integer address"; return NO; }
+            if (!dh_parse_addr_arg(oarr[i], &p) || (p = dh_strip_pac_u64(p)) == 0) { *errorOut = @"each only_at_pcs entry must be a non-zero hex string or integer address"; return NO; }
             onlyPcsOut[i] = p;
         }
         *onlyCountOut = (unsigned)oarr.count;
@@ -619,7 +614,7 @@ static BOOL dh_parse_pc_filter(NSDictionary *args, uint64_t *startPcOut, uint64_
     if (arr.count > 16) { *errorOut = @"pc_ranges supports at most 16 ranges"; return NO; }
     for (NSUInteger i = 0; i < arr.count; i++) {
         id item = arr[i]; uint64_t lo = 0, hi = 0;
-        if (![item isKindOfClass:NSDictionary.class] || !dh_parse_addr_arg(item[@"start"], &lo) || !dh_parse_addr_arg(item[@"end"], &hi) || lo >= hi) { *errorOut = @"each pc_ranges entry requires valid start < end addresses"; return NO; }
+        if (![item isKindOfClass:NSDictionary.class] || !dh_parse_addr_arg(item[@"start"], &lo) || !dh_parse_addr_arg(item[@"end"], &hi) || (lo = dh_strip_pac_u64(lo)) >= (hi = dh_strip_pac_u64(hi))) { *errorOut = @"each pc_ranges entry requires valid start < end addresses"; return NO; }
         startsOut[i] = lo; endsOut[i] = hi;
     }
     *countOut = (unsigned)arr.count;
@@ -640,33 +635,38 @@ static NSDictionary *dh_arm_live_or_control(NSDictionary *args, BOOL isControl) 
     uint64_t skipInsns = args[@"skip_insns"] ? [args[@"skip_insns"] unsignedLongLongValue] : 0;
     NSString *optErr = nil;
     if (!DHLiveSetPendingOptions(args, &optErr)) return tool_err(optErr ?: @"invalid trace_mode/extra_modules/extra_ranges");
-    unsigned maxAllowed = DHLivePendingIsCompact() ? 524288u : 65536u;
-    if (!args[@"slot"] || [args[@"slot"] doubleValue] < 0 || [args[@"slot"] doubleValue] > 255 ||
-        (args[@"max_insns"] && ([args[@"max_insns"] doubleValue] < 1 || [args[@"max_insns"] doubleValue] > (double)maxAllowed)) ||
-        (args[@"max_ms"] && ([args[@"max_ms"] doubleValue] < 1 || [args[@"max_ms"] doubleValue] > 30000)) ||
-        (args[@"skip_insns"] && ([args[@"skip_insns"] doubleValue] < 0 || [args[@"skip_insns"] doubleValue] > 5000000)))
-        return tool_err(isControl ? @"control slot or budget out of range" : @"slot or live budget out of range");
-    uint64_t target = 0, original = 0, thread = 0;
-    if (!isControl && !dh_thunk_live_target([args[@"slot"] intValue], &target, &original))
-        return tool_err(@"slot must be an enabled Inline hook in this process");
-    if (!isControl && target && !DHLivePendingIsSnapshotOnly() && ![args[@"allow_vmp_hazard"] boolValue]) {
-        char vmpReason[512] = {0};
-        if (analysis_check_vmp_dispatcher_hazard(target, vmpReason, sizeof(vmpReason)) != 0)
-            return tool_err([NSString stringWithFormat:@"refusing QBDI live trace on VMP x30-dispatcher hazard: %s", vmpReason]);
+    @try {
+        unsigned maxAllowed = DHLivePendingIsCompact() ? 524288u : 65536u;
+        if (!args[@"slot"] || [args[@"slot"] doubleValue] < 0 || [args[@"slot"] doubleValue] > 255 ||
+            (args[@"max_insns"] && ([args[@"max_insns"] doubleValue] < 1 || [args[@"max_insns"] doubleValue] > (double)maxAllowed)) ||
+            (args[@"max_ms"] && ([args[@"max_ms"] doubleValue] < 1 || [args[@"max_ms"] doubleValue] > 30000)) ||
+            (args[@"skip_insns"] && ([args[@"skip_insns"] doubleValue] < 0 || [args[@"skip_insns"] doubleValue] > 5000000)))
+            return tool_err(isControl ? @"control slot or budget out of range" : @"slot or live budget out of range");
+        uint64_t target = 0, original = 0, thread = 0;
+        if (!isControl && !dh_thunk_live_target([args[@"slot"] intValue], &target, &original))
+            return tool_err(@"slot must be an enabled Inline hook in this process");
+        if (target) target = dh_strip_pac_u64(target);
+        if (!isControl && target && !DHLivePendingIsSnapshotOnly() && ![args[@"allow_vmp_hazard"] boolValue]) {
+            char vmpReason[512] = {0};
+            if (analysis_check_vmp_dispatcher_hazard(target, vmpReason, sizeof(vmpReason)) != 0)
+                return tool_err([NSString stringWithFormat:@"refusing QBDI live trace on VMP x30-dispatcher hazard: %s", vmpReason]);
+        }
+        if (args[@"thread_id"] && !dh_parse_thread_id_arg(args[@"thread_id"], &thread))
+            return tool_err(@"invalid thread_id");
+        BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (!DHLivePendingIsCompact() && maxInsns <= 16384);
+        BOOL recordMem = args[@"record_mem"] ? [args[@"record_mem"] boolValue] : NO;
+        BOOL captureCS = args[@"capture_callstack"] ? [args[@"capture_callstack"] boolValue] : YES;
+        uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0}; unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
+        if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, onlyPcs, &onlyCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc/pc_ranges/only_at_pcs");
+        DHLivePcRange liveRanges[16];
+        for (unsigned ri = 0; ri < rCount; ri++) { liveRanges[ri].start = rStarts[ri]; liveRanges[ri].end = rEnds[ri]; }
+        NSDictionary *r = isControl
+            ? DHLiveControlArmVmp([args[@"slot"] intValue], maxInsns, maxMs, thread, skipInsns, recordSimd, recordMem, captureCS, startPc, rCount ? liveRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount)
+            : DHLiveArmVmp([args[@"slot"] intValue], target, original, maxInsns, maxMs, thread, skipInsns, recordSimd, recordMem, captureCS, startPc, rCount ? liveRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
+        return [r[@"ok"] boolValue] ? tool_ok(r) : tool_err(r[@"error"]);
+    } @finally {
+        DHLiveSetPendingOptions(nil, NULL);
     }
-    if (args[@"thread_id"] && !dh_parse_thread_id_arg(args[@"thread_id"], &thread))
-        return tool_err(@"invalid thread_id");
-    BOOL recordSimd = args[@"record_simd"] ? [args[@"record_simd"] boolValue] : (!DHLivePendingIsCompact() && maxInsns <= 16384);
-    BOOL recordMem = args[@"record_mem"] ? [args[@"record_mem"] boolValue] : NO;
-    BOOL captureCS = args[@"capture_callstack"] ? [args[@"capture_callstack"] boolValue] : YES;
-    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0}; unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
-    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, onlyPcs, &onlyCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc/pc_ranges/only_at_pcs");
-    DHLivePcRange liveRanges[16];
-    for (unsigned ri = 0; ri < rCount; ri++) { liveRanges[ri].start = rStarts[ri]; liveRanges[ri].end = rEnds[ri]; }
-    NSDictionary *r = isControl
-        ? DHLiveControlArmVmp([args[@"slot"] intValue], maxInsns, maxMs, thread, skipInsns, recordSimd, recordMem, captureCS, startPc, rCount ? liveRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount)
-        : DHLiveArmVmp([args[@"slot"] intValue], target, original, maxInsns, maxMs, thread, skipInsns, recordSimd, recordMem, captureCS, startPc, rCount ? liveRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
-    return [r[@"ok"] boolValue] ? tool_ok(r) : tool_err(r[@"error"]);
 }
 
 // trace_function — QBDI 指令级 trace（一次显式函数调用 + 有界指令记录）。
@@ -678,6 +678,7 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
     if (hasAddr && !dh_parse_addr_arg(args[@"addr"], &addr)) {
         return tool_err(@"addr 必须是数字或十六进制字符串（如 \"0x1004a2b30\"）");
     }
+    if (hasAddr) addr = dh_strip_pac_u64(addr);
     if (!hasAddr && symbol.length == 0) return tool_err(@"symbol 或 addr 至少提供一个");
 
     uint64_t argv[8] = {0};
@@ -697,38 +698,42 @@ static NSDictionary *tool_trace_function(NSDictionary *args) {
     }
     NSString *optErr = nil;
     if (!DHQBDITraceSetPendingOptions(args, &optErr)) return tool_err(optErr ?: @"invalid trace_mode/extra_modules/extra_ranges");
-    int maxInsnsCap = DHQBDITracePendingIsCompact() ? 524288 : 65536;
-    int maxInsns = [args[@"max_insns"] isKindOfClass:NSNumber.class] ? [args[@"max_insns"] intValue] : 256;
-    int maxMs = [args[@"max_ms"] isKindOfClass:NSNumber.class] ? [args[@"max_ms"] intValue] : 3000;
-    if (maxInsns < 1) maxInsns = 1; else if (maxInsns > maxInsnsCap) maxInsns = maxInsnsCap;
-    if (maxMs < 50) maxMs = 50; else if (maxMs > 30000) maxMs = 30000;
-    NSUInteger sretSize = 0;
-    if (args[@"sret_size"]) {
-        id sv = args[@"sret_size"];
-        if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) || [sv doubleValue] < 0 || [sv doubleValue] > 65536) return tool_err(@"sret_size must be an integer in 0..65536");
-        sretSize = [sv unsignedIntegerValue];
-    }
-    uint64_t skipInsns = 0;
-    if (args[@"skip_insns"]) {
-        id sk = args[@"skip_insns"];
-        if (![sk isKindOfClass:NSNumber.class] || [sk doubleValue] != floor([sk doubleValue]) || [sk doubleValue] < 0 || [sk doubleValue] > 5000000) return tool_err(@"skip_insns must be an integer in 0..5000000");
-        skipInsns = [sk unsignedLongLongValue];
-    }
-    BOOL recordRegs = [args[@"record_regs"] boolValue], recordMem = [args[@"record_mem"] boolValue];
-    uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0};
-    unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
-    if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, onlyPcs, &onlyCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc, pc_ranges or only_at_pcs");
-    DHTracePcRange traceRanges[16];
-    for (unsigned ri = 0; ri < rCount; ri++) { traceRanges[ri].start = rStarts[ri]; traceRanges[ri].end = rEnds[ri]; }
+    @try {
+        int maxInsnsCap = DHQBDITracePendingIsCompact() ? 524288 : 65536;
+        int maxInsns = [args[@"max_insns"] isKindOfClass:NSNumber.class] ? [args[@"max_insns"] intValue] : 256;
+        int maxMs = [args[@"max_ms"] isKindOfClass:NSNumber.class] ? [args[@"max_ms"] intValue] : 3000;
+        if (maxInsns < 1) maxInsns = 1; else if (maxInsns > maxInsnsCap) maxInsns = maxInsnsCap;
+        if (maxMs < 50) maxMs = 50; else if (maxMs > 30000) maxMs = 30000;
+        NSUInteger sretSize = 0;
+        if (args[@"sret_size"]) {
+            id sv = args[@"sret_size"];
+            if (![sv isKindOfClass:NSNumber.class] || [sv doubleValue] != floor([sv doubleValue]) || [sv doubleValue] < 0 || [sv doubleValue] > 65536) return tool_err(@"sret_size must be an integer in 0..65536");
+            sretSize = [sv unsignedIntegerValue];
+        }
+        uint64_t skipInsns = 0;
+        if (args[@"skip_insns"]) {
+            id sk = args[@"skip_insns"];
+            if (![sk isKindOfClass:NSNumber.class] || [sk doubleValue] != floor([sk doubleValue]) || [sk doubleValue] < 0 || [sk doubleValue] > 5000000) return tool_err(@"skip_insns must be an integer in 0..5000000");
+            skipInsns = [sk unsignedLongLongValue];
+        }
+        BOOL recordRegs = [args[@"record_regs"] boolValue], recordMem = [args[@"record_mem"] boolValue];
+        uint64_t startPc = 0, rStarts[16] = {0}, rEnds[16] = {0}, onlyPcs[16] = {0};
+        unsigned rCount = 0, onlyCount = 0; NSString *pcErr = nil;
+        if (!dh_parse_pc_filter(args, &startPc, rStarts, rEnds, &rCount, onlyPcs, &onlyCount, &pcErr)) return tool_err(pcErr ?: @"invalid start_pc, pc_ranges or only_at_pcs");
+        DHTracePcRange traceRanges[16];
+        for (unsigned ri = 0; ri < rCount; ri++) { traceRanges[ri].start = rStarts[ri]; traceRanges[ri].end = rEnds[ri]; }
 
-    if (addr && ![args[@"allow_vmp_hazard"] boolValue]) {
-        char vmpReason[512] = {0};
-        if (analysis_check_vmp_dispatcher_hazard(addr, vmpReason, sizeof(vmpReason)) != 0)
-            return tool_err([NSString stringWithFormat:@"refusing QBDI trace_function on VMP x30-dispatcher hazard: %s", vmpReason]);
+        if (addr && ![args[@"allow_vmp_hazard"] boolValue]) {
+            char vmpReason[512] = {0};
+            if (analysis_check_vmp_dispatcher_hazard(addr, vmpReason, sizeof(vmpReason)) != 0)
+                return tool_err([NSString stringWithFormat:@"refusing QBDI trace_function on VMP x30-dispatcher hazard: %s", vmpReason]);
+        }
+        NSDictionary *res = DHQBDITraceFunctionVmp(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"],
+                                                   sretSize, skipInsns, recordRegs, recordMem, startPc, rCount ? traceRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
+        return [res[@"ok"] boolValue] ? tool_ok(res) : tool_err(res[@"error"] ?: @"QBDI trace failed");
+    } @finally {
+        DHQBDITraceSetPendingOptions(nil, NULL);
     }
-    NSDictionary *res = DHQBDITraceFunctionVmp(module, symbol, addr, argv, argc, maxInsns, maxMs, args[@"buffers"],
-                                               sretSize, skipInsns, recordRegs, recordMem, startPc, rCount ? traceRanges : NULL, rCount, onlyCount ? onlyPcs : NULL, onlyCount);
-    return [res[@"ok"] boolValue] ? tool_ok(res) : tool_err(res[@"error"] ?: @"QBDI trace failed");
 }
 
 static NSDictionary *tool_hook_method(NSDictionary *args) {
@@ -840,7 +845,9 @@ NSDictionary *DHCapabilityHooksExecute(NSString *name, NSDictionary *args) {
     }
     if([name isEqual:@"prepare_control_trace"]) {
         uint64_t address=0;NSString *text=args[@"address"];
-        if(![text isKindOfClass:NSString.class] || ![text hasPrefix:@"0x"] || !dh_parse_addr_arg(text,&address) || !address || address%4 || !dh_vm_address_executable(address))return tool_err(@"address must be a current aligned executable 0x function address");
+        if(![text isKindOfClass:NSString.class] || ![text hasPrefix:@"0x"] || !dh_parse_addr_arg(text,&address))return tool_err(@"address must be a current aligned executable 0x function address");
+        address = dh_strip_pac_u64(address);
+        if(!address || address%4 || !dh_vm_address_executable(address))return tool_err(@"address must be a current aligned executable 0x function address");
         if(![args[@"native_abi"] isEqual:@"darwin-fixed-gpr"])return tool_err(@"native_abi must explicitly assert darwin-fixed-gpr; special Swift/register ABIs are not supported");
         NSMutableDictionary *declared=[args mutableCopy];declared[@"capture_return"]=@YES;
         dh_hook_options options;NSString *error=nil;

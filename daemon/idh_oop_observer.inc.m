@@ -1,19 +1,26 @@
 #import "idh_oop_observer.h"
 
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <libkern/OSByteOrder.h>
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/thread_act.h>
 #include <mach/vm_prot.h>
 #include <mach/vm_region.h>
 #include <mach-o/dyld_images.h>
+#include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -45,6 +52,10 @@ static inline uint64_t idh_oop_strip_pac(uint64_t addr) {
 #if defined(__arm64e__) || (defined(__has_feature) && __has_feature(ptrauth_calls))
     // Use real Apple ARM64e hardware `xpaci` so all T0SZ PAC signature bits (e.g. [63:39] on iOS) are stripped accurately.
     return (uint64_t)(uintptr_t)__builtin_ptrauth_strip((void *)(uintptr_t)addr, 0);
+#elif TARGET_OS_IPHONE
+    // Rootless iOS arm64 slice on arm64e hardware (T0SZ=25 -> 39-bit user VA [38:0], PAC in [63:39]).
+    if ((addr >> 48) == 0xFFFFULL) return addr;
+    return addr & 0x0000007FFFFFFFFFULL;
 #else
     if ((addr >> 48) == 0xFFFFULL) return addr;
     return addr & 0x0000FFFFFFFFFFFFULL;
@@ -592,6 +603,30 @@ NSDictionary *IDHOopScanCrypto(NSDictionary *arguments) {
 // ---------------------------------------------------------------------------
 // 2b. Mode-0 TASK_DYLD_INFO image helper + oop_list_images + oop_vm_regions (IDH-12)
 // ---------------------------------------------------------------------------
+static void idh_oop_read_cstring(mach_port_t task, uint64_t addr, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    buf[0] = '\0';
+    if (!addr || cap < 2) return;
+    size_t pos = 0;
+    size_t maxLen = cap - 1;
+    while (pos < maxLen) {
+        uint64_t cur = addr + (uint64_t)pos;
+        size_t pageRem = 4096u - (size_t)(cur & 0xFFFULL);
+        size_t want = maxLen - pos;
+        if (want > pageRem) want = pageRem;
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(task, (mach_vm_address_t)cur, (mach_vm_size_t)want,
+                                   (mach_vm_address_t)(uintptr_t)(buf + pos), &got) != KERN_SUCCESS || got == 0) {
+            break;
+        }
+        if (memchr(buf + pos, '\0', (size_t)got) != NULL) {
+            return;
+        }
+        pos += (size_t)got;
+    }
+    buf[pos] = '\0';
+}
+
 static NSArray<NSDictionary *> *idh_oop_collect_images(mach_port_t task, NSUInteger cap) {
     NSMutableArray<NSDictionary *> *images = [NSMutableArray array];
     struct task_dyld_info dyldInfo;
@@ -622,11 +657,7 @@ static NSArray<NSDictionary *> *idh_oop_collect_images(mach_port_t task, NSUInte
             uint64_t pathPtr = idh_oop_strip_pac((uint64_t)(uintptr_t)arr[i].imageFilePath);
             char pathBuf[512] = {0};
             if (pathPtr) {
-                mach_vm_size_t pGot = 0;
-                if (mach_vm_read_overwrite(task, pathPtr, sizeof(pathBuf) - 1,
-                                           (mach_vm_address_t)(uintptr_t)pathBuf, &pGot) == KERN_SUCCESS && pGot > 0) {
-                    pathBuf[pGot] = '\0';
-                }
+                idh_oop_read_cstring(task, pathPtr, pathBuf, sizeof(pathBuf));
             }
             NSString *pathStr = [NSString stringWithUTF8String:pathBuf] ?: @"";
             NSString *name = pathStr.lastPathComponent ?: @"";
@@ -684,7 +715,7 @@ static void idh_oop_inspect_macho_header(
     const struct mach_header_64 *mh = (const struct mach_header_64 *)buf;
     if (mh->magic != MH_MAGIC_64 || mh->ncmds > 4096) return;
     uint64_t totalHdr = sizeof(struct mach_header_64) + (uint64_t)mh->sizeofcmds;
-    if (totalHdr > got && totalHdr <= 32768ULL) {
+    if (totalHdr > got && totalHdr <= 131072ULL) {
         heapBuf = (uint8_t *)malloc((size_t)totalHdr);
         if (heapBuf) {
             mach_vm_size_t got2 = 0;
@@ -968,6 +999,28 @@ static void idh_oop_release_exc_port(mach_port_t port, BOOL hasSendRight) {
     (void)mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+static pthread_mutex_t g_oop_hw_watch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t idh_oop_thread_key(thread_t threadPort) {
+    thread_identifier_info_data_t ident;
+    memset(&ident, 0, sizeof(ident));
+    mach_msg_type_number_t cnt = THREAD_IDENTIFIER_INFO_COUNT;
+    if (thread_info(threadPort, THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &cnt) == KERN_SUCCESS &&
+        ident.thread_id != 0) {
+        return ident.thread_id;
+    }
+    return (uint64_t)threadPort;
+}
+
+static kern_return_t idh_oop_apply_debug_state(thread_t thread, const arm_debug_state64_t *clearDbg, const arm_debug_state64_t *nextDbg) {
+    // On XNU ARM64, mutating thread->machine.DebugData in place leaves cpu_data->cpu_user_debug
+    // pointing to the same struct, so returning to the same core skips arm_debug_set()!
+    // Setting an all-zero state first frees DebugData (NULL), guaranteeing a hardware reload.
+    (void)thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)clearDbg, ARM_DEBUG_STATE64_COUNT);
+    if (nextDbg == clearDbg) return KERN_SUCCESS;
+    return thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)nextDbg, ARM_DEBUG_STATE64_COUNT);
+}
+
 // ---------------------------------------------------------------------------
 // 4. oop_hw_watch (Out-of-process ARM64 hardware BP/WP via ARM_DEBUG_STATE64)
 // ---------------------------------------------------------------------------
@@ -1010,6 +1063,8 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
     if ((cleanAddr % width) != 0)
         return idh_oop_err(@"invalid_arguments", @"addr must be aligned to width");
 
+    pthread_mutex_lock(&g_oop_hw_watch_lock);
+    @try {
     mach_port_t task = MACH_PORT_NULL;
     NSDictionary *err = nil;
     if (idh_oop_acquire_task(pid, &task, &err) != KERN_SUCCESS) return err;
@@ -1076,11 +1131,13 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
     }
 
     NSMutableArray *hits = [NSMutableArray array];
+    NSMutableArray *forwardedSamples = [NSMutableArray array];
     NSMutableSet<NSNumber *> *steppingThreads = [NSMutableSet set];
     uint8_t *stackScratch = stackBytes > 0 ? (uint8_t *)malloc((size_t)stackBytes) : NULL;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + ((double)durationMs / 1000.0);
     NSUInteger forwardedOther = 0;
 
+#pragma pack(push, 4)
     typedef struct {
         mach_msg_header_t head;
         mach_msg_body_t msgh_body;
@@ -1098,6 +1155,8 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         NDR_record_t ndr;
         kern_return_t retCode;
     } idh_exc_rep_t;
+#pragma pack(pop)
+    _Static_assert(offsetof(idh_exc_req_t, code) == 68, "mach_exc MIG layout");
 
     while (hits.count < maxHits) {
         NSTimeInterval rem = deadline - NSProcessInfo.processInfo.systemUptime;
@@ -1114,12 +1173,24 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         thread_t hitThread = req.thread.name;
         kern_return_t replyCode = KERN_SUCCESS;
         if (hitThread != MACH_PORT_NULL) {
-            NSNumber *thKey = @(hitThread);
+            NSNumber *thKey = @(idh_oop_thread_key(hitThread));
+            BOOL isSwStep = (req.code[0] == EXC_ARM_BREAKPOINT && req.code[1] == 0);
             if ([steppingThreads containsObject:thKey]) {
-                [steppingThreads removeObject:thKey];
-                (void)thread_set_state(hitThread, ARM_DEBUG_STATE64,
-                                       (thread_state_t)(hits.count < maxHits ? &armedDbg : &clearDbg),
-                                       ARM_DEBUG_STATE64_COUNT);
+                if (isSwStep) {
+                    [steppingThreads removeObject:thKey];
+                    (void)idh_oop_apply_debug_state(hitThread, &clearDbg,
+                                                    hits.count < maxHits ? &armedDbg : &clearDbg);
+                } else {
+                    // Stale HW BP/WP before XNU reloaded hardware debug regs; keep stepping without double-counting.
+                    if (idh_oop_apply_debug_state(hitThread, &clearDbg, &stepDbg) != KERN_SUCCESS) {
+                        [steppingThreads removeObject:thKey];
+                        (void)idh_oop_apply_debug_state(hitThread, &clearDbg, &clearDbg);
+                    }
+                }
+            } else if (isSwStep) {
+                // Defensive: never crash target app with KERN_FAILURE on a stray SW single-step exception.
+                (void)idh_oop_apply_debug_state(hitThread, &clearDbg,
+                                                hits.count < maxHits ? &armedDbg : &clearDbg);
             } else {
                 arm_thread_state64_t st;
                 memset(&st, 0, sizeof(st));
@@ -1136,6 +1207,17 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
                 }
                 if (!isOurHit) {
                     forwardedOther++;
+                    if (forwardedSamples.count < 4) {
+                        [forwardedSamples addObject:@{
+                            @"threadId": thKey,
+                            @"threadPort": @(hitThread),
+                            @"pc": [NSString stringWithFormat:@"0x%llx", (unsigned long long)pc],
+                            @"cpsr": [NSString stringWithFormat:@"0x%x", (unsigned)(gotState ? st.__cpsr : 0)],
+                            @"excCode0": @(req.code[0]),
+                            @"excCode1": [NSString stringWithFormat:@"0x%llx", (unsigned long long)req.code[1]],
+                            @"gotState": @(gotState),
+                        }];
+                    }
                     replyCode = KERN_FAILURE;
                 } else {
                     if (gotState) {
@@ -1143,7 +1225,8 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
                         uint64_t sp = (uint64_t)arm_thread_state64_get_sp(st);
                         uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st);
                         NSMutableDictionary *rec = [@{
-                            @"threadPort": thKey,
+                            @"threadPort": @(hitThread),
+                            @"threadId": thKey,
                             @"pc": [NSString stringWithFormat:@"0x%llx", (unsigned long long)pc],
                             @"lr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)lr],
                             @"sp": [NSString stringWithFormat:@"0x%llx", (unsigned long long)sp],
@@ -1200,13 +1283,13 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
                         [hits addObject:rec];
                     }
                     if (hits.count < maxHits) {
-                        if (thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&stepDbg, ARM_DEBUG_STATE64_COUNT) == KERN_SUCCESS) {
+                        if (idh_oop_apply_debug_state(hitThread, &clearDbg, &stepDbg) == KERN_SUCCESS) {
                             [steppingThreads addObject:thKey];
                         } else {
-                            (void)thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&clearDbg, ARM_DEBUG_STATE64_COUNT);
+                            (void)idh_oop_apply_debug_state(hitThread, &clearDbg, &clearDbg);
                         }
                     } else {
-                        (void)thread_set_state(hitThread, ARM_DEBUG_STATE64, (thread_state_t)&clearDbg, ARM_DEBUG_STATE64_COUNT);
+                        (void)idh_oop_apply_debug_state(hitThread, &clearDbg, &clearDbg);
                     }
                 }
             }
@@ -1284,9 +1367,631 @@ NSDictionary *IDHOopHwWatch(NSDictionary *arguments) {
         @"armedThreads": @(armedThreadCount),
         @"hitCount": @(hits.count),
         @"forwardedOther": @(forwardedOther),
+        @"forwardedSamples": forwardedSamples,
         @"hits": hits,
         @"agentContacted": @NO,
         @"backend": @"oop_mach_hw_debug",
     };
+    } @finally {
+        pthread_mutex_unlock(&g_oop_hw_watch_lock);
+    }
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-invasion passive offline-bundle injection diagnosis
+//    (Read-only KERN_PROCARGS2 + on-disk Mach-O __RESTRICT + Choicy prefs;
+//     never calls task_for_pid, never mutates target process or breaks JB hiding.)
+// ---------------------------------------------------------------------------
+
+static NSString *idh_diag_bootstrap_root(void) {
+    Dl_info info = {0};
+    if (dladdr((const void *)&idh_diag_bootstrap_root, &info) == 0 || !info.dli_fname) return nil;
+    NSString *path = [NSString stringWithUTF8String:info.dli_fname];
+    if (!path.length) return nil;
+    NSRange marker = [path rangeOfString:@"/usr/lib/IOSDecryptHub/"];
+    if (marker.location == NSNotFound) return nil;
+    NSString *root = [path substringToIndex:marker.location];
+    return root.length ? root : @"/";
+}
+
+NSDictionary *IDHOopParseProcArgs2Env(const uint8_t *buf, size_t len) {
+    if (!buf || len < sizeof(int32_t) + 2) return nil;
+    int32_t argc = 0;
+    memcpy(&argc, buf, sizeof(argc));
+    if (argc < 0 || argc > 4096) return nil;
+
+    const char *cur = (const char *)(buf + sizeof(int32_t));
+    const char *end = (const char *)(buf + len);
+
+    // 1. exec_path (NUL-terminated)
+    const char *execStart = cur;
+    while (cur < end && *cur != '\0') cur++;
+    if (cur >= end || cur == execStart) return nil;
+    NSString *execPath = [[NSString alloc] initWithBytes:execStart
+                                                  length:(NSUInteger)(cur - execStart)
+                                                encoding:NSUTF8StringEncoding];
+    if (!execPath.length) {
+        execPath = [[NSString alloc] initWithBytes:execStart
+                                            length:(NSUInteger)(cur - execStart)
+                                          encoding:NSISOLatin1StringEncoding];
+    }
+    if (!execPath.length) return nil;
+
+    // 2. Skip NUL padding between exec_path and argv[0]
+    while (cur < end && *cur == '\0') cur++;
+
+    // 3. Skip argc argv strings
+    for (int32_t i = 0; i < argc && cur < end; i++) {
+        while (cur < end && *cur != '\0') cur++;
+        if (cur < end) cur++;
+    }
+
+    // 4. Scan envp strings (extract only injection/prewarm flags & dylib basenames; never expose secrets)
+    BOOL dyldInsertPresent = NO;
+    BOOL systemhookEnvPresent = NO;
+    BOOL safeModeEnv = NO;
+    BOOL activePrewarm = NO;
+    NSMutableArray<NSString *> *insertBasenames = [NSMutableArray array];
+
+    while (cur < end) {
+        while (cur < end && *cur == '\0') cur++;
+        if (cur >= end) break;
+        const char *entry = cur;
+        while (cur < end && *cur != '\0') cur++;
+        size_t entryLen = (size_t)(cur - entry);
+        if (entryLen == 0) continue;
+
+        if (entryLen >= 22 && memcmp(entry, "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+            dyldInsertPresent = YES;
+            NSString *val = [[NSString alloc] initWithBytes:(entry + 22)
+                                                     length:(NSUInteger)(entryLen - 22)
+                                                   encoding:NSUTF8StringEncoding];
+            if (val.length) {
+                NSString *lower = val.lowercaseString;
+                if ([lower containsString:@"systemhook"] ||
+                    [lower containsString:@"tweakinject"] ||
+                    [lower containsString:@"ellekit"] ||
+                    [lower containsString:@"mobilesubstrate"] ||
+                    [lower containsString:@"substitute"] ||
+                    [lower containsString:@"iosdecrypthub"]) {
+                    systemhookEnvPresent = YES;
+                }
+                for (NSString *part in [val componentsSeparatedByString:@":"]) {
+                    NSString *base = part.lastPathComponent;
+                    if (base.length && insertBasenames.count < 8 && ![insertBasenames containsObject:base]) {
+                        [insertBasenames addObject:base];
+                    }
+                }
+            }
+        } else if ((entryLen == 11 && memcmp(entry, "_SafeMode=1", 11) == 0) ||
+                   (entryLen == 13 && memcmp(entry, "_MSSafeMode=1", 13) == 0)) {
+            safeModeEnv = YES;
+        } else if (entryLen == 15 && memcmp(entry, "ActivePrewarm=1", 15) == 0) {
+            activePrewarm = YES;
+        }
+    }
+
+    return @{
+        @"execPath": execPath,
+        @"dyldInsertPresent": @(dyldInsertPresent),
+        @"systemhookEnvPresent": @(systemhookEnvPresent),
+        @"dyldInsertBasenames": insertBasenames,
+        @"safeModeEnv": @(safeModeEnv),
+        @"activePrewarm": @(activePrewarm),
+    };
+}
+
+static BOOL idh_diag_macho_buf_has_restrict(const uint8_t *buf, size_t len) {
+    if (!buf || len < sizeof(struct mach_header_64)) return NO;
+    struct mach_header_64 mh;
+    memcpy(&mh, buf, sizeof(mh));
+    if (mh.magic != MH_MAGIC_64) return NO;
+
+    size_t pos = sizeof(struct mach_header_64);
+    size_t end = pos + (size_t)mh.sizeofcmds;
+    if (end > len) end = len;
+
+    uint32_t maxCmds = mh.ncmds < 2048u ? mh.ncmds : 2048u;
+    for (uint32_t i = 0; i < maxCmds && pos + sizeof(struct load_command) <= end; i++) {
+        struct load_command lc;
+        memcpy(&lc, buf + pos, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) || lc.cmdsize > end - pos) break;
+        if (lc.cmd == LC_SEGMENT_64 && lc.cmdsize >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 seg;
+            memcpy(&seg, buf + pos, sizeof(seg));
+            if (strncmp(seg.segname, "__RESTRICT", 16) == 0) return YES;
+        }
+        pos += lc.cmdsize;
+    }
+    return NO;
+}
+
+BOOL IDHOopBinaryHasRestrictSegment(NSString *execPath) {
+    if (![execPath isKindOfClass:NSString.class] || !execPath.length) return NO;
+    int fd = open(execPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) fd = open(execPath.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return NO;
+
+    uint8_t head[4096];
+    ssize_t n = pread(fd, head, sizeof(head), 0);
+    if (n < (ssize_t)sizeof(uint32_t)) {
+        close(fd);
+        return NO;
+    }
+
+    uint32_t magic = 0;
+    memcpy(&magic, head, sizeof(magic));
+    off_t sliceOffset = 0;
+
+    if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        BOOL swap = (magic == FAT_CIGAM);
+        if ((size_t)n >= sizeof(struct fat_header)) {
+            struct fat_header fh;
+            memcpy(&fh, head, sizeof(fh));
+            uint32_t nfat = swap ? OSSwapBigToHostInt32(fh.nfat_arch) : fh.nfat_arch;
+            if (nfat > 16u) nfat = 16u;
+            BOOL foundArm64 = NO;
+            for (uint32_t i = 0; i < nfat; i++) {
+                size_t off = sizeof(struct fat_header) + (size_t)i * sizeof(struct fat_arch);
+                if (off + sizeof(struct fat_arch) > (size_t)n) break;
+                struct fat_arch fa;
+                memcpy(&fa, head + off, sizeof(fa));
+                cpu_type_t ct = (cpu_type_t)(swap ? OSSwapBigToHostInt32((uint32_t)fa.cputype) : (uint32_t)fa.cputype);
+                uint32_t foff = swap ? OSSwapBigToHostInt32(fa.offset) : fa.offset;
+                if (i == 0) sliceOffset = (off_t)foff;
+                if (ct == CPU_TYPE_ARM64) {
+                    sliceOffset = (off_t)foff;
+                    foundArm64 = YES;
+                    break;
+                }
+            }
+            (void)foundArm64;
+        }
+    } else if (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+        BOOL swap = (magic == FAT_CIGAM_64);
+        if ((size_t)n >= sizeof(struct fat_header)) {
+            struct fat_header fh;
+            memcpy(&fh, head, sizeof(fh));
+            uint32_t nfat = swap ? OSSwapBigToHostInt32(fh.nfat_arch) : fh.nfat_arch;
+            if (nfat > 16u) nfat = 16u;
+            for (uint32_t i = 0; i < nfat; i++) {
+                size_t off = sizeof(struct fat_header) + (size_t)i * sizeof(struct fat_arch_64);
+                if (off + sizeof(struct fat_arch_64) > (size_t)n) break;
+                struct fat_arch_64 fa;
+                memcpy(&fa, head + off, sizeof(fa));
+                cpu_type_t ct = (cpu_type_t)(swap ? OSSwapBigToHostInt32((uint32_t)fa.cputype) : (uint32_t)fa.cputype);
+                uint64_t foff = swap ? OSSwapBigToHostInt64(fa.offset) : fa.offset;
+                if (i == 0) sliceOffset = (off_t)foff;
+                if (ct == CPU_TYPE_ARM64) {
+                    sliceOffset = (off_t)foff;
+                    break;
+                }
+            }
+        }
+    } else if (magic != MH_MAGIC_64) {
+        close(fd);
+        return NO;
+    }
+
+    uint8_t *cmdBuf = (uint8_t *)malloc(65536);
+    if (!cmdBuf) {
+        close(fd);
+        return NO;
+    }
+    ssize_t got = pread(fd, cmdBuf, 65536, sliceOffset);
+    close(fd);
+
+    BOOL restricted = (got > 0) ? idh_diag_macho_buf_has_restrict(cmdBuf, (size_t)got) : NO;
+    free(cmdBuf);
+    return restricted;
+}
+
+NSDictionary *IDHOopCheckChoicyPrefs(NSString *bundle, NSString *prefsPath) {
+    if (![bundle isKindOfClass:NSString.class] || !bundle.length) {
+        return @{@"choicyTweakDisabled": @NO, @"choicyLoaderBlocked": @NO};
+    }
+    NSDictionary *prefs = nil;
+    if (prefsPath.length) {
+        prefs = [NSDictionary dictionaryWithContentsOfFile:prefsPath];
+    } else {
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+#if IDH_ROOT_HIDE
+        NSString *jbRoot = idh_diag_bootstrap_root();
+        if (jbRoot.length > 1) {
+            [candidates addObject:[jbRoot stringByAppendingPathComponent:@"var/mobile/Library/Preferences/com.opa334.choicyprefs.plist"]];
+        }
+#else
+        [candidates addObject:@"/var/jb/var/mobile/Library/Preferences/com.opa334.choicyprefs.plist"];
+#endif
+        [candidates addObject:@"/var/mobile/Library/Preferences/com.opa334.choicyprefs.plist"];
+        for (NSString *cand in candidates) {
+            NSDictionary *loaded = [NSDictionary dictionaryWithContentsOfFile:cand];
+            if ([loaded isKindOfClass:NSDictionary.class]) {
+                prefs = loaded;
+                break;
+            }
+        }
+    }
+    if (![prefs isKindOfClass:NSDictionary.class]) {
+        return @{@"choicyTweakDisabled": @NO, @"choicyLoaderBlocked": @NO};
+    }
+    NSDictionary *appSettings = [prefs[@"appSettings"] isKindOfClass:NSDictionary.class] ? prefs[@"appSettings"] : nil;
+    NSDictionary *entry = [appSettings[bundle] isKindOfClass:NSDictionary.class] ? appSettings[bundle] : nil;
+    if (!entry) {
+        return @{@"choicyTweakDisabled": @NO, @"choicyLoaderBlocked": @NO};
+    }
+    BOOL tweakDisabled = [entry[@"tweakInjectionDisabled"] isKindOfClass:NSNumber.class] && [entry[@"tweakInjectionDisabled"] boolValue];
+    BOOL loaderBlocked = NO;
+    if (!tweakDisabled &&
+        [entry[@"customTweakConfigurationEnabled"] isKindOfClass:NSNumber.class] &&
+        [entry[@"customTweakConfigurationEnabled"] boolValue]) {
+        NSInteger allowDeny = [entry[@"allowDeny"] isKindOfClass:NSNumber.class] ? [entry[@"allowDeny"] integerValue] : 0;
+        NSArray *wl = [entry[@"customTweakWhitelist"] isKindOfClass:NSArray.class] ? entry[@"customTweakWhitelist"] : nil;
+        NSArray *bl = [entry[@"customTweakBlacklist"] isKindOfClass:NSArray.class] ? entry[@"customTweakBlacklist"] : nil;
+        if (allowDeny == 1) {
+            BOOL found = NO;
+            for (id item in wl) {
+                if ([item isKindOfClass:NSString.class] && [[(NSString *)item lowercaseString] containsString:@"iosdecrypthubloader"]) {
+                    found = YES;
+                    break;
+                }
+            }
+            if (!found) loaderBlocked = YES;
+        } else if (allowDeny == 2) {
+            for (id item in bl) {
+                if ([item isKindOfClass:NSString.class] && [[(NSString *)item lowercaseString] containsString:@"iosdecrypthubloader"]) {
+                    loaderBlocked = YES;
+                    break;
+                }
+            }
+        }
+    }
+    return @{@"choicyTweakDisabled": @(tweakDisabled), @"choicyLoaderBlocked": @(loaderBlocked)};
+}
+
+static NSArray<NSString *> *idh_diag_detect_hiding_tweaks(void) {
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    NSString *root = idh_diag_bootstrap_root();
+    if (root.length > 1) {
+        [dirs addObject:[root stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries"]];
+        [dirs addObject:[root stringByAppendingPathComponent:@"usr/lib/TweakInject"]];
+    }
+    [dirs addObject:@"/var/jb/Library/MobileSubstrate/DynamicLibraries"];
+    [dirs addObject:@"/var/jb/usr/lib/TweakInject"];
+    [dirs addObject:@"/Library/MobileSubstrate/DynamicLibraries"];
+
+    static NSArray<NSArray<NSString *> *> *patterns;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        patterns = @[
+            @[@"choicy", @"Choicy"],
+            @[@"shadow", @"Shadow"],
+            @[@"abypass", @"A-Bypass"],
+            @[@"a-bypass", @"A-Bypass"],
+            @[@"flyjb", @"FlyJB"],
+            @[@"vnodebypass", @"vnodebypass"],
+            @[@"hefestus", @"Hefestus"],
+            @[@"liberty", @"Liberty"],
+            @[@"kernbypass", @"KernBypass"],
+            @[@"hidejb", @"HideJB"],
+            @[@"tweaksmanager", @"TweakManager"],
+        ];
+    });
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];
+    for (NSString *dir in dirs) {
+        NSString *real = [dir stringByResolvingSymlinksInPath];
+        if (!real.length || [seenDirs containsObject:real]) continue;
+        [seenDirs addObject:real];
+        NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:real error:nil];
+        for (NSString *name in files) {
+            if (![name.pathExtension.lowercaseString isEqualToString:@"dylib"]) continue;
+            NSString *lower = name.lowercaseString;
+            for (NSArray<NSString *> *pair in patterns) {
+                if ([lower containsString:pair[0]] && ![found containsObject:pair[1]]) {
+                    [found addObject:pair[1]];
+                }
+            }
+        }
+    }
+    return found;
+}
+
+static NSString *idh_diag_find_exec_for_bundle(NSString *bundle) {
+    if (![bundle isKindOfClass:NSString.class] || !bundle.length) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *bases = [NSMutableArray arrayWithObject:@"/var/containers/Bundle/Application"];
+    NSString *root = idh_diag_bootstrap_root();
+    if (root.length > 1) [bases addObject:[root stringByAppendingPathComponent:@"Applications"]];
+    [bases addObject:@"/Applications"];
+
+    for (NSString *basePath in bases) {
+        NSArray<NSString *> *containers = [fm contentsOfDirectoryAtPath:basePath error:nil];
+        for (NSString *container in containers) {
+            NSString *containerPath = [basePath stringByAppendingPathComponent:container];
+            BOOL isApp = [container.pathExtension.lowercaseString isEqualToString:@"app"];
+            NSArray<NSString *> *entries = isApp ? @[@""] : [fm contentsOfDirectoryAtPath:containerPath error:nil];
+            for (NSString *entry in entries) {
+                if (!isApp && ![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+                NSString *appPath = isApp ? containerPath : [containerPath stringByAppendingPathComponent:entry];
+                NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                    [appPath stringByAppendingPathComponent:@"Info.plist"]];
+                if (![info[@"CFBundleIdentifier"] isEqual:bundle]) continue;
+                NSString *exec = info[@"CFBundleExecutable"];
+                if ([exec isKindOfClass:NSString.class] && exec.length) {
+                    return [[appPath stringByAppendingPathComponent:exec] stringByResolvingSymlinksInPath];
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static NSDictionary *idh_diag_read_procargs2(pid_t pid) {
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size < sizeof(int32_t) + 2 || size > 262144) return nil;
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf) return nil;
+    NSDictionary *parsed = nil;
+    if (sysctl(mib, 3, buf, &size, NULL, 0) == 0 && size >= sizeof(int32_t) + 2) {
+        parsed = IDHOopParseProcArgs2Env(buf, size);
+    }
+    free(buf);
+    return parsed;
+}
+
+NSDictionary *IDHOopDiagnoseOfflineBundle(NSString *bundle, BOOL scopeEnabled, BOOL modeEnabled, BOOL protectedCore) {
+    NSString *bid = [bundle isKindOfClass:NSString.class] ? bundle : @"";
+    if (protectedCore) {
+        return @{
+            @"bundleId": bid,
+            @"reason": @"protected_core_bundle",
+            @"modeEnabled": @(modeEnabled),
+            @"scopeEnabled": @(scopeEnabled),
+            @"protectedCore": @YES,
+            @"installed": @YES,
+            @"osRunning": @NO,
+            @"osPids": @[],
+            @"likelyNotIdhBug": @YES,
+            @"hint": @"Target bundle is a protected iOS core/system process or IDH Manager itself; IDH intentionally refuses to inject into it.",
+            @"hintZh": @"目标属于受保护的 iOS 系统核心进程或管理器自身，IDH 主动禁止注入。",
+            @"nextSteps": @[@"Select a regular user or non-core app instead."],
+            @"agentContacted": @NO,
+            @"mode": @"passive_os",
+        };
+    }
+    if (!modeEnabled) {
+        return @{
+            @"bundleId": bid,
+            @"reason": @"mode_disabled",
+            @"modeEnabled": @NO,
+            @"scopeEnabled": @(scopeEnabled),
+            @"protectedCore": @NO,
+            @"installed": @YES,
+            @"osRunning": @NO,
+            @"osPids": @[],
+            @"likelyNotIdhBug": @YES,
+            @"hint": @"IDH global capture mode is disabled. Enable it in IOSDecryptHub Manager and cold-relaunch the target app.",
+            @"hintZh": @"IDH 全局采集模式当前已关闭，请在管理器开启后冷重启目标应用。",
+            @"nextSteps": @[@"Enable global mode in IOSDecryptHub Manager, then relaunch_app."],
+            @"agentContacted": @NO,
+            @"mode": @"passive_os",
+        };
+    }
+    if (!scopeEnabled) {
+        return @{
+            @"bundleId": bid,
+            @"reason": @"scope_disabled",
+            @"modeEnabled": @YES,
+            @"scopeEnabled": @NO,
+            @"protectedCore": @NO,
+            @"installed": @YES,
+            @"osRunning": @NO,
+            @"osPids": @[],
+            @"likelyNotIdhBug": @YES,
+            @"hint": @"Target bundle is not in enabledBundles injection scope. Add it via set_injection_scope (or Manager) and cold-relaunch the app.",
+            @"hintZh": @"目标应用未加入注入名单（enabledBundles），请先开启注入开关并冷重启应用。",
+            @"nextSteps": @[@"Call set_injection_scope(add=[bundleId]) or toggle ON in Manager, then call relaunch_app."],
+            @"agentContacted": @NO,
+            @"mode": @"passive_os",
+        };
+    }
+
+    NSString *wantedExec = idh_diag_find_exec_for_bundle(bid);
+    BOOL installed = wantedExec.length > 0;
+    NSMutableArray<NSNumber *> *osPids = [NSMutableArray array];
+    BOOL dyldInsertPresent = NO;
+    BOOL systemhookEnvPresent = NO;
+    BOOL safeModeEnv = NO;
+    BOOL activePrewarm = NO;
+    NSMutableArray<NSString *> *insertBasenames = [NSMutableArray array];
+
+    if (installed) {
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+        size_t len = 0;
+        if (sysctl(mib, 4, NULL, &len, NULL, 0) == 0 && len > 0) {
+            struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+            if (procs) {
+                if (sysctl(mib, 4, procs, &len, NULL, 0) == 0) {
+                    size_t count = len / sizeof(struct kinfo_proc);
+                    pid_t selfPid = getpid();
+                    size_t scanned = 0;
+                    for (size_t i = 0; i < count && scanned < 512 && osPids.count < 8; i++) {
+                        pid_t cand = procs[i].kp_proc.p_pid;
+                        if (cand <= 1 || cand == selfPid) continue;
+                        scanned++;
+                        NSDictionary *pa = idh_diag_read_procargs2(cand);
+                        NSString *candExec = [pa[@"execPath"] isKindOfClass:NSString.class]
+                            ? [(NSString *)pa[@"execPath"] stringByResolvingSymlinksInPath] : nil;
+                        if (!candExec.length || ![candExec isEqualToString:wantedExec]) continue;
+                        [osPids addObject:@(cand)];
+                        if ([pa[@"dyldInsertPresent"] boolValue]) dyldInsertPresent = YES;
+                        if ([pa[@"systemhookEnvPresent"] boolValue]) systemhookEnvPresent = YES;
+                        if ([pa[@"safeModeEnv"] boolValue]) safeModeEnv = YES;
+                        if ([pa[@"activePrewarm"] boolValue]) activePrewarm = YES;
+                        for (NSString *b in pa[@"dyldInsertBasenames"]) {
+                            if (insertBasenames.count < 8 && ![insertBasenames containsObject:b]) {
+                                [insertBasenames addObject:b];
+                            }
+                        }
+                    }
+                }
+                free(procs);
+            }
+        }
+    }
+
+    if (!osPids.count) {
+        return @{
+            @"bundleId": bid,
+            @"reason": installed ? @"app_not_running" : @"app_not_installed_or_unknown",
+            @"modeEnabled": @YES,
+            @"scopeEnabled": @YES,
+            @"protectedCore": @NO,
+            @"installed": @(installed),
+            @"osRunning": @NO,
+            @"osPids": @[],
+            @"likelyNotIdhBug": @YES,
+            @"hint": installed
+                ? @"Target app is enabled in scope but is not currently running on iOS. Launch it from SpringBoard or call relaunch_app."
+                : @"No running process matched this bundle ID on iOS. Verify the bundleId via list_installed_apps and launch the app.",
+            @"hintZh": installed
+                ? @"目标应用已开启注入，但当前未在运行。请从桌面启动或点击「重启应用」。"
+                : @"未找到该 Bundle ID 的运行进程，请核对应用是否已安装并启动。",
+            @"nextSteps": installed
+                ? @[@"Launch the app or call relaunch_app(bundleId)."]
+                : @[@"Verify bundleId with list_installed_apps."],
+            @"agentContacted": @NO,
+            @"mode": @"passive_os",
+        };
+    }
+
+    BOOL hasRestrict = IDHOopBinaryHasRestrictSegment(wantedExec);
+    NSDictionary *choicy = IDHOopCheckChoicyPrefs(bid, nil);
+    BOOL choicyTweakDisabled = [choicy[@"choicyTweakDisabled"] boolValue];
+    BOOL choicyLoaderBlocked = [choicy[@"choicyLoaderBlocked"] boolValue];
+    NSArray<NSString *> *hidingTweaks = (!dyldInsertPresent || safeModeEnv || choicyTweakDisabled || choicyLoaderBlocked)
+        ? idh_diag_detect_hiding_tweaks() : @[];
+
+    NSString *pidSummary = [[osPids valueForKey:@"stringValue"] componentsJoinedByString:@","];
+    NSString *reason = @"jailbreak_injection_missing";
+    BOOL likelyNotIdhBug = YES;
+    NSString *hint = nil;
+    NSString *hintZh = nil;
+    NSArray<NSString *> *nextSteps = nil;
+
+    if (choicyTweakDisabled || safeModeEnv) {
+        reason = @"safe_mode_or_tweak_disabled";
+        hint = [NSString stringWithFormat:
+            @"App is running (PID %@) and enabled in IDH scope, but tweak injection is disabled for this process (%@). "
+             "Upstream jailbreak loader did not inject IOSDecryptHubLoader (not an IDH bug). "
+             "Disable Choicy/safe-mode tweak blocking for this app and relaunch, or use Mode-0 zero-injection oop_* operations to keep jailbreak hiding intact.",
+            pidSummary,
+            choicyTweakDisabled ? @"Choicy tweakInjectionDisabled=true" : @"_SafeMode=1 in process env"];
+        hintZh = [NSString stringWithFormat:
+            @"应用已运行（PID %@）且在注入名单中，但该进程被关闭了插件注入（%@），越狱框架未加载 IDH Loader（非 IDH 故障）。如需完整注入请取消该应用的插件屏蔽并重启；若需保留越狱隐藏，请改用 Mode-0 零注入接口（oop_*）。",
+            pidSummary,
+            choicyTweakDisabled ? @"Choicy 已禁用插件注入" : @"进程带 _SafeMode=1"];
+        nextSteps = @[
+            @"If you want full in-process Agent hooks: uncheck 'Disable Tweak Injection' in Choicy/hiding tweak for this app and cold-relaunch.",
+            @"If you want to keep jailbreak hiding intact: use Mode-0 read-only tools with this PID (oop_list_images, oop_memory_read, oop_scan_crypto, oop_sample_threads, oop_hw_watch).",
+        ];
+    } else if (choicyLoaderBlocked) {
+        reason = @"choicy_loader_blocked";
+        hint = [NSString stringWithFormat:
+            @"App is running (PID %@) and enabled in IDH scope, but Choicy custom tweak configuration excludes IOSDecryptHubLoader (not an IDH bug). "
+             "Allow IOSDecryptHubLoader in Choicy and relaunch, or use Mode-0 oop_* operations.",
+            pidSummary];
+        hintZh = [NSString stringWithFormat:
+            @"应用已运行（PID %@），但 Choicy 自定义插件配置屏蔽了 IOSDecryptHubLoader（非 IDH 故障）。请在 Choicy 中放行后重启应用，或使用 Mode-0 零注入接口（oop_*）。",
+            pidSummary];
+        nextSteps = @[
+            @"Allow IOSDecryptHubLoader in Choicy custom tweak settings for this app, then relaunch_app.",
+            @"Or use Mode-0 out-of-process tools (oop_list_images / oop_memory_read / oop_scan_crypto / oop_hw_watch).",
+        ];
+    } else if (!dyldInsertPresent) {
+        if (activePrewarm) {
+            reason = @"app_prewarm_or_not_injected";
+            hint = [NSString stringWithFormat:
+                @"App is running in iOS prewarm state (PID %@, ActivePrewarm=1) without DYLD_INSERT_LIBRARIES. "
+                 "Cold-relaunch the app in foreground (relaunch_app); if it still lacks systemhook.dylib, check jailbreak hiding/palera1n spawn hook.",
+                pidSummary];
+            hintZh = [NSString stringWithFormat:
+                @"应用当前处于 iOS 后台预热态（PID %@，ActivePrewarm=1）且未带越狱注入环境变量，请前台冷重启（relaunch_app）；若重启后仍无注入，请排查越狱隐藏插件或 palera1n spawn hook。",
+                pidSummary];
+        } else {
+            reason = @"jailbreak_injection_missing";
+            NSMutableArray<NSString *> *causes = [NSMutableArray array];
+            if (hasRestrict) [causes addObject:@"binary has __RESTRICT segment"];
+            if (hidingTweaks.count) {
+                [causes addObject:[NSString stringWithFormat:@"hiding/tweak-filter installed (%@)",
+                                   [hidingTweaks componentsJoinedByString:@", "]]];
+            }
+            [causes addObject:@"jailbreak spawn hook (e.g. palera1n/RootHide blacklist/jailbreak-hiding) did not inject DYLD_INSERT_LIBRARIES=systemhook.dylib"];
+            hint = [NSString stringWithFormat:
+                @"App is running (PID %@) and enabled in IDH scope, but process env has NO DYLD_INSERT_LIBRARIES (systemhook/ElleKit did not enter this process; NOT an IDH bug). "
+                 "Likely cause: %@. Check jailbreak hiding / tweak-filter settings (or RootHide blacklist / palera1n spawn hook), or use Mode-0 zero-injection oop_* operations to inspect PID %@ without breaking jailbreak hiding.",
+                pidSummary, [causes componentsJoinedByString:@"; "], pidSummary];
+            hintZh = [NSString stringWithFormat:
+                @"应用已运行（PID %@）且在注入名单中，但进程未携带越狱注入环境变量（DYLD_INSERT_LIBRARIES 缺失，systemhook/ElleKit 未注入该 App，非 IDH 故障）。常见原因：%@%@越狱隐藏/黑名单（如 RootHide/Choicy/Shadow）或 palera1n spawn hook 跳过该进程。请检查隐藏设置后冷重启，或使用 Mode-0 零注入接口（oop_*）只读分析。",
+                pidSummary,
+                hasRestrict ? @"主二进制含 __RESTRICT 段、" : @"",
+                hidingTweaks.count ? [NSString stringWithFormat:@"已装屏蔽插件(%@)、", [hidingTweaks componentsJoinedByString:@"/"]] : @""];
+        }
+        nextSteps = @[
+            @"Inspect loaded images read-only via oop_list_images(pid) to confirm whether systemhook.dylib / IOSDecryptHubLoader.dylib is absent.",
+            @"Check jailbreak-hiding / tweak-blacklist settings (RootHide blacklist, Choicy, Shadow, etc.) and cold-relaunch via relaunch_app.",
+            @"To preserve jailbreak hiding without injecting dylibs, use Mode-0 operations: oop_list_images, oop_vm_regions, oop_memory_read, oop_scan_crypto, oop_sample_threads, oop_hw_watch.",
+        ];
+    } else {
+        reason = @"injected_env_present_agent_unregistered";
+        likelyNotIdhBug = NO;
+        hint = [NSString stringWithFormat:
+            @"App is running (PID %@) with DYLD_INSERT_LIBRARIES (%@), but IDH Agent has not registered yet. "
+             "Possible causes: (1) app was already running before enabling scope (cold-relaunch via relaunch_app), "
+             "(2) binary __RESTRICT or delayed UIKit/framework loading (e.g. UnityFramework dlopen on older Loader) skipped the tweak filter%@, "
+             "or (3) app is still initializing / IPC blocked (check device syslog for [IOSDecryptHub] and ensure IDH is up to date).",
+            pidSummary,
+            insertBasenames.count ? [insertBasenames componentsJoinedByString:@","] : @"present",
+            hasRestrict ? @" [NOTE: binary has __RESTRICT segment]" : @""];
+        hintZh = [NSString stringWithFormat:
+            @"应用已运行（PID %@）且检测到越狱注入环境变量，但 IDH 引擎尚未登记：可能是开启注入前应用已在运行（请点击「重启应用」冷启动）、%@主壳动态延迟加载 UIKit/UnityFramework 导致旧版 Loader Filter 漏匹配，或 Loader/IPC 初始化受阻（请核对系统日志 [IOSDecryptHub] 并升级 IDH）。",
+            pidSummary,
+            hasRestrict ? @"主二进制含 __RESTRICT 段导致 dyld 忽略注入、" : @""];
+        nextSteps = @[
+            @"Cold-relaunch the app via relaunch_app(bundleId) so Loader re-checks enabledBundles at launch.",
+            @"Check oop_list_images(pid, query='IOSDecryptHub') to see whether IOSDecryptHubLoader.dylib / decrypt_helper.dylib loaded.",
+            @"If Loader is loaded but Agent stays offline, inspect iOS syslog for '[IOSDecryptHub]' and confirm IDH package is up to date.",
+        ];
+    }
+
+    return @{
+        @"bundleId": bid,
+        @"reason": reason,
+        @"modeEnabled": @YES,
+        @"scopeEnabled": @YES,
+        @"protectedCore": @NO,
+        @"installed": @YES,
+        @"osRunning": @YES,
+        @"osPids": osPids,
+        @"dyldInsertPresent": @(dyldInsertPresent),
+        @"systemhookEnvPresent": @(systemhookEnvPresent),
+        @"dyldInsertBasenames": insertBasenames,
+        @"safeModeEnv": @(safeModeEnv),
+        @"activePrewarm": @(activePrewarm),
+        @"hasRestrictSegment": @(hasRestrict),
+        @"choicyTweakDisabled": @(choicyTweakDisabled),
+        @"choicyLoaderBlocked": @(choicyLoaderBlocked),
+        @"detectedHidingTweaks": hidingTweaks,
+        @"likelyNotIdhBug": @(likelyNotIdhBug),
+        @"hint": hint,
+        @"hintZh": hintZh,
+        @"nextSteps": nextSteps,
+        @"agentContacted": @NO,
+        @"mode": @"passive_os",
+    };
 }

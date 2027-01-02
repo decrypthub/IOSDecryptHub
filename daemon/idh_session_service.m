@@ -246,7 +246,20 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
 
 - (NSDictionary *)appSettingsForBundle:(NSString *)bundle {
     [self expirePresence];
-    return [_appSettings snapshotForBundle:bundle processes:[self liveProcessesForBundle:bundle]];
+    NSArray<NSDictionary *> *live = [self liveProcessesForBundle:bundle];
+    NSDictionary *snap = [_appSettings snapshotForBundle:bundle processes:live];
+    if (!live.count && [snap[@"ok"] boolValue] &&
+        [bundle isKindOfClass:NSString.class] && bundle.length &&
+        scopeContains(_scopePath, bundle)) {
+        NSDictionary *diag = IDHOopDiagnoseOfflineBundle(
+            bundle, YES, IDHSessionModeEnabled(), DHIsProtectedCoreBundle(bundle));
+        if ([diag[@"osRunning"] boolValue]) {
+            NSMutableDictionary *enriched = [snap mutableCopy];
+            enriched[@"diagnosis"] = diag;
+            return enriched;
+        }
+    }
+    return snap;
 }
 
 - (NSDictionary *)updateAppSettingsForBundle:(NSString *)bundle request:(NSDictionary *)request {
@@ -308,6 +321,13 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     return live;
 }
 
+- (NSDictionary *)offlineFailureForBundle:(NSString *)bundle {
+    NSDictionary *diag = IDHOopDiagnoseOfflineBundle(
+        bundle, scopeContains(_scopePath, bundle), IDHSessionModeEnabled(), DHIsProtectedCoreBundle(bundle));
+    if (diag) return @{@"ok": @NO, @"error": @"not_online", @"diagnosis": diag};
+    return failure(@"not_online");
+}
+
 - (NSDictionary *)processIdentity:(NSDictionary *)arguments {
     [self expirePresence];
     NSString *bundle = stringValue(arguments[@"bundleId"], 255);
@@ -321,7 +341,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     NSDictionary *entry = nil;
     if (!generation) {
         if (live.count == 1) entry = live[0];
-        else if (live.count == 0) return failure(@"not_online");
+        else if (live.count == 0) return [self offlineFailureForBundle:bundle];
         else return failure(@"process_generation_required");
     } else {
         entry = _presence[generation];
@@ -331,12 +351,12 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSDictionary *replaced = generation ? _replaced[generation] : nil;
         if (replaced && NSProcessInfo.processInfo.systemUptime < [replaced[@"until"] doubleValue])
             return failure(@"pid_reused");
-        return live.count ? failure(@"stale_generation") : failure(@"not_online");
+        return live.count ? failure(@"stale_generation") : [self offlineFailureForBundle:bundle];
     }
     pid_t pid = [entry[@"pid"] intValue];
     if (pid > 1 && kill(pid, 0) == -1 && errno == ESRCH) {
         [_presence removeObjectForKey:entry[@"processGeneration"]];
-        return failure(@"not_online");
+        return [self offlineFailureForBundle:bundle];
     }
     for (NSDictionary *other in _presence.allValues) {
         if ([other[@"pid"] intValue] == pid &&
@@ -507,6 +527,7 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
         [name isEqualToString:@"start_dump"]) {
         return 35ULL;
     }
+    if ([name isEqualToString:@"native_call"]) return 30ULL;
     if ([name isEqualToString:@"objc_call"]) return 25ULL;
     return 15ULL;
 }
@@ -635,6 +656,25 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
         if([operation hasPrefix:@"oop_"]) {
             NSDictionary *result = IDHCapabilityExecuteSafely(operation, ^{
                 return IDHDomainFromBusinessResult([self read:operation arguments:arguments]);
+            });
+            return IDHDeviceResponse(requestId, result);
+        }
+        // relaunch_app / stop_app call blocking idh_app_control() (550ms-8s); snapshot presence and verify
+        // processGenerations under stateQueue, then run idh_app_control() off stateQueue so loader_bootstrap,
+        // agent_presence, and /health never stall during app launch.
+        if ([operation isEqualToString:@"relaunch_app"] || [operation isEqualToString:@"stop_app"]) {
+            __block NSDictionary *prepError = nil;
+            __block NSString *bundle = nil;
+            __block NSArray *expectedPids = nil;
+            __block NSArray *live = nil;
+            dispatch_sync(queue, ^{
+                prepError = [self prepareAppControlLocked:arguments bundle:&bundle expectedPids:&expectedPids live:&live];
+            });
+            if (prepError) return IDHDeviceResponse(requestId, IDHDomainFromBusinessResult(prepError));
+            NSDictionary *result = IDHCapabilityExecuteSafely(operation, ^{
+                NSMutableDictionary *ctrl = [idh_app_control(bundle, [operation isEqualToString:@"relaunch_app"], expectedPids) mutableCopy];
+                ctrl[@"observedProcesses"] = live ?: @[];
+                return IDHDomainFromBusinessResult(ctrl);
             });
             return IDHDeviceResponse(requestId, result);
         }
@@ -892,6 +932,42 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
     return failure(@"unknown_action");
 }
 
+- (NSDictionary *)prepareAppControlLocked:(NSDictionary *)arguments
+                                   bundle:(NSString **)bundleOut
+                             expectedPids:(NSArray **)expectedPidsOut
+                                     live:(NSArray **)liveOut {
+    NSString *bundle = stringValue(arguments[@"bundleId"], 255);
+    if (!bundle) return failure(@"invalid_arguments");
+    [self expirePresence];
+    NSArray *live = [self liveProcessesForBundle:bundle];
+    id requested = arguments[@"processGenerations"];
+    NSArray *expectedPids = nil;
+    if (requested) {
+        if (![requested isKindOfClass:NSArray.class] || [requested count] > 32) return failure(@"invalid_process_set");
+        NSMutableSet *set = [NSMutableSet new];
+        for (id item in requested) {
+            NSString *g = identifier(item);
+            if (!g || [set containsObject:g]) return failure(@"invalid_process_set");
+            [set addObject:g];
+        }
+        NSMutableSet *actual = [NSMutableSet new];
+        NSMutableArray *pids = [NSMutableArray new];
+        for (NSDictionary *entry in live) {
+            [actual addObject:entry[@"processGeneration"]];
+            [pids addObject:entry[@"pid"]];
+        }
+        if (![actual isEqualToSet:set]) return failure(@"stale_generation");
+        // An empty Agent registry (e.g. suspended past heartbeat TTL) is
+        // not an empty OS process set. Keep the generation-set check, but
+        // let confirmed App recovery enumerate its exact executable path.
+        expectedPids = live.count ? pids : nil;
+    }
+    if (bundleOut) *bundleOut = bundle;
+    if (expectedPidsOut) *expectedPidsOut = expectedPids;
+    if (liveOut) *liveOut = live;
+    return nil;
+}
+
 - (NSDictionary *)read:(NSString *)tool arguments:(NSDictionary *)arguments {
     if (![tool isKindOfClass:NSString.class] || ![arguments isKindOfClass:NSDictionary.class])
         return failure(@"invalid_arguments");
@@ -955,22 +1031,14 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
                                [removeList isKindOfClass:NSArray.class] ? removeList : @[]);
     }
     if ([tool isEqualToString:@"relaunch_app"] || [tool isEqualToString:@"stop_app"]) {
-        NSString *bundle=stringValue(arguments[@"bundleId"],255);if(!bundle)return failure(@"invalid_arguments");
-        [self expirePresence];NSArray *live=[self liveProcessesForBundle:bundle];
-        id requested=arguments[@"processGenerations"];NSArray *expectedPids=nil;
-        if(requested){
-            if(![requested isKindOfClass:NSArray.class] || [requested count]>32)return failure(@"invalid_process_set");
-            NSMutableSet *set=[NSMutableSet new];for(id item in requested){NSString *g=identifier(item);if(!g || [set containsObject:g])return failure(@"invalid_process_set");[set addObject:g];}
-            NSMutableSet *actual=[NSMutableSet new];NSMutableArray *pids=[NSMutableArray new];
-            for(NSDictionary *entry in live){[actual addObject:entry[@"processGeneration"]];[pids addObject:entry[@"pid"]];}
-            if(![actual isEqualToSet:set])return failure(@"stale_generation");
-            // An empty Agent registry (e.g. suspended past heartbeat TTL) is
-            // not an empty OS process set. Keep the generation-set check, but
-            // let confirmed App recovery enumerate its exact executable path.
-            expectedPids=live.count?pids:nil;
-        }
-        NSMutableDictionary *result=[idh_app_control(bundle,[tool isEqual:@"relaunch_app"],expectedPids) mutableCopy];
-        result[@"observedProcesses"]=live;return result;
+        NSString *bundle = nil;
+        NSArray *expectedPids = nil;
+        NSArray *live = nil;
+        NSDictionary *prepError = [self prepareAppControlLocked:arguments bundle:&bundle expectedPids:&expectedPids live:&live];
+        if (prepError) return prepError;
+        NSMutableDictionary *result = [idh_app_control(bundle, [tool isEqual:@"relaunch_app"], expectedPids) mutableCopy];
+        result[@"observedProcesses"] = live ?: @[];
+        return result;
     }
     if ([tool isEqualToString:@"clear_app_events"]) {
         NSString *bundle = stringValue(arguments[@"bundleId"] ?: arguments[@"bundle_id"], 255);

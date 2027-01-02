@@ -399,6 +399,17 @@
             [es.centerXAnchor constraintEqualToAnchor:emptyBox.centerXAnchor],
         ]];
         [_procListStack addArrangedSubview:emptyBox];
+
+        NSDictionary *diag = [_settings[@"diagnosis"] isKindOfClass:NSDictionary.class] ? _settings[@"diagnosis"] : nil;
+        NSString *diagHint = [diag[@"hintZh"] isKindOfClass:NSString.class] && [diag[@"hintZh"] length]
+            ? diag[@"hintZh"]
+            : ([diag[@"hint"] isKindOfClass:NSString.class] ? diag[@"hint"] : nil);
+        if (diag && [diag[@"osRunning"] boolValue] && diagHint.length) {
+            DHInlineNoticeView *notice = [[DHInlineNoticeView alloc] init];
+            DHStatusTone tone = [diag[@"likelyNotIdhBug"] boolValue] ? DHStatusToneWarning : DHStatusToneInfo;
+            [notice configureWithMessage:diagHint tone:tone actionTitle:nil target:nil action:nil];
+            [_procListStack addArrangedSubview:notice];
+        }
     } else {
         for (NSUInteger i = 0; i < processes.count; i++) {
             NSDictionary *p = processes[i];

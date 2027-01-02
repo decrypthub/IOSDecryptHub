@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ios-decrypt-hub"
-version = "2.4.0"
+version = "2.4.1"
 description = "AI-Agent-first iOS runtime forensics and reverse-engineering CLI & MCP gateway for IOSDecryptHub"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
 ]
 dependencies = [
-    "decrypthub-vmp-core>=0.8.0",
+    "decrypthub-vmp-core>=0.8.2",
     "capstone>=5.0",
     "unicorn>=2.0.1",
     "pyelftools>=0.31",

@@ -208,7 +208,7 @@ static NSArray *insns_to_array(const AnalysisInsn *insns, int count, NSString *a
 // disassemble —— 反汇编一段 hex 字节
 static NSDictionary *tool_disassemble(NSDictionary *args) {
     NSString *bytesHex = args[@"bytes"];
-    NSString *addrStr  = args[@"address"];
+    id addrVal         = args[@"address"];
     NSString *arch     = args[@"arch"] ?: @"arm64";
     if (![bytesHex isKindOfClass:NSString.class] || bytesHex.length == 0)
         return tool_err(@"missing 'bytes' (hex string)");
@@ -216,7 +216,9 @@ static NSDictionary *tool_disassemble(NSDictionary *args) {
     NSData *code = DHDataFromHex(bytesHex);
     if (code.length == 0) return tool_err(@"'bytes' has no valid hex");
 
-    uint64_t addr = addrStr ? strtoull(addrStr.UTF8String, NULL, 0) : 0;
+    uint64_t addr = 0;
+    if (addrVal != nil && !dh_parse_strict_u64(addrVal, &addr))
+        return tool_err(@"invalid 'address'");
     AnalysisInsn *insns = calloc(256, sizeof(AnalysisInsn));
     if (!insns) return tool_err(@"out of memory");
     int n = analysis_disassemble(code.bytes, code.length, addr, arch.UTF8String, insns, 256);
@@ -241,7 +243,8 @@ static NSDictionary *tool_analyze_function(NSDictionary *args) {
     if (![addrStr isKindOfClass:NSString.class]) return tool_err(@"missing 'address'");
     if (![sizeNum isKindOfClass:NSNumber.class]) return tool_err(@"missing 'size'");
 
-    uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
+    uint64_t addr = 0;
+    if (!dh_parse_strict_u64(addrStr, &addr)) return tool_err(@"invalid 'address'");
     size_t size = (size_t)sizeNum.unsignedLongLongValue;
     if (addr == 0 || size == 0) return tool_err(@"'address' and 'size' must be non-zero");
 
@@ -281,7 +284,8 @@ static NSDictionary *tool_disassemble_function(NSDictionary *args) {
     NSString *addrStr = args[@"address"];
     NSString *arch    = args[@"arch"] ?: @"arm64";
     if (![addrStr isKindOfClass:NSString.class]) return tool_err(@"missing 'address'");
-    uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
+    uint64_t addr = 0;
+    if (!dh_parse_strict_u64(addrStr, &addr)) return tool_err(@"invalid 'address'");
     if (addr == 0) return tool_err(@"'address' must be non-zero");
     size_t maxBytes = [args[@"max_bytes"] isKindOfClass:NSNumber.class] ? (size_t)[args[@"max_bytes"] unsignedLongLongValue] : 4096;
     if (maxBytes == 0) maxBytes = 4096;
@@ -483,7 +487,9 @@ static NSDictionary *tool_find_xrefs(NSDictionary *args) {
     NSString *scanErr = parse_scan_window(args, &scanOffset, &scanSize);
     if (scanErr) return tool_err(scanErr);
 
-    uint64_t targetAddr = addrStr.length ? strtoull(addrStr.UTF8String, NULL, 0) : 0;
+    uint64_t targetAddr = 0;
+    if (addrStr.length && !dh_parse_strict_u64(addrStr, &targetAddr))
+        return tool_err(@"invalid 'address'");
     int maxR = [args[@"max_results"] isKindOfClass:NSNumber.class] ? [args[@"max_results"] intValue] : 256;
     if (maxR <= 0 || maxR > 2000) maxR = 256;
 
@@ -555,7 +561,9 @@ static NSDictionary *tool_find_string_refs(NSDictionary *args) {
     NSString *scanErr = parse_scan_window(args, &scanOffset, &scanSize);
     if (scanErr) return tool_err(scanErr);
 
-    uint64_t queryAddr = addrStr.length ? strtoull(addrStr.UTF8String, NULL, 0) : 0;
+    uint64_t queryAddr = 0;
+    if (addrStr.length && !dh_parse_strict_u64(addrStr, &queryAddr))
+        return tool_err(@"invalid 'address'");
     int maxR = [args[@"max_results"] isKindOfClass:NSNumber.class] ? [args[@"max_results"] intValue] : 256;
     if (maxR <= 0 || maxR > 2000) maxR = 256;
 
@@ -694,7 +702,8 @@ static NSDictionary *tool_find_function_refs(NSDictionary *args) {
     NSString *scanErr = parse_scan_window(args, &scanOffset, &scanSize);
     if (scanErr) return tool_err(scanErr);
     int direction = [dir isEqualToString:@"callees"] ? 1 : ([dir isEqualToString:@"both"] ? 2 : 0);
-    uint64_t targetAddr = strtoull(addrStr.UTF8String, NULL, 0);
+    uint64_t targetAddr = 0;
+    if (!dh_parse_strict_u64(addrStr, &targetAddr)) return tool_err(@"invalid 'target' address");
     int maxR = [args[@"max_results"] isKindOfClass:NSNumber.class] ? [args[@"max_results"] intValue] : 256;
     if (maxR <= 0 || maxR > 2000) maxR = 256;
 

@@ -25,6 +25,20 @@
 #include <ptrauth.h>
 #endif
 
+// ARM64e PAC 剥离 (IDH-03): arm64e 原生走 ptrauth_strip (按硬件 T0SZ=25 精准剥离 [63:39]);
+// iOS arm64 兼容切片按 39-bit 用户态 VA (T0SZ=25) 剥离高 PAC 位; macOS 保持 48-bit。
+static inline uint64_t strip_pac(uint64_t p) {
+#if defined(__arm64e__)
+    return (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)p, ptrauth_key_asia);
+#elif !TARGET_OS_OSX
+    if ((p >> 48) == 0xFFFFULL) return p;
+    return p & 0x0000007FFFFFFFFFULL;
+#else
+    if ((p >> 48) == 0xFFFFULL) return p;
+    return p & 0x0000FFFFFFFFFFFFULL;
+#endif
+}
+
 #define ANALYSIS_MAX_READ      (64 * 1024)       // 单次反汇编读取上限
 #define ANALYSIS_MAX_MEM_READ  (256 * 1024)      // read_memory 单次读内存上限
 #define ANALYSIS_MAX_SEARCH (256 * 1024 * 1024)  // search_memory 范围上限
@@ -293,6 +307,7 @@ int analysis_disassemble(const uint8_t *code, size_t size, uint64_t address,
 int analysis_disassemble_at(uint64_t address, size_t size, const char *arch,
                             AnalysisInsn *out, int max_count) {
     if (!out || max_count <= 0 || size == 0) return -1;
+    address = strip_pac(address);
     if (size > ANALYSIS_MAX_READ) size = ANALYSIS_MAX_READ;
 
     uint8_t *buf = malloc(size);
@@ -330,6 +345,7 @@ static int is_indirect_branch_mnemonic(const char *m) {
 int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *arch,
                               AnalysisInsn *out, int max_count) {
     if (!out || max_count <= 0) return -1;
+    address = strip_pac(address);
     if (max_bytes == 0 || max_bytes > ANALYSIS_MAX_READ) max_bytes = ANALYSIS_MAX_READ;
 
     // 结合 LC_FUNCTION_STARTS / __unwind_info 函数边界，防止 OLLVM 多出口函数在首个早 ret 截断
@@ -393,6 +409,7 @@ int analysis_disassemble_func(uint64_t address, size_t max_bytes, const char *ar
 int analysis_disassemble_stub(uint64_t address, size_t max_bytes, const char *arch,
                               AnalysisInsn *out, int max_count) {
     if (!out || max_count <= 0) return -1;
+    address = strip_pac(address);
     if (max_bytes == 0 || max_bytes > 64) max_bytes = 64;
     if (max_count > 16) max_count = 16;
 
@@ -496,6 +513,7 @@ static int direct_branch_target(const cs_insn *insn, uint64_t *target_out) {
 int analysis_check_mid_function_patch(uint64_t addr, uint64_t func_start, uint64_t func_end,
                                       char *reason_out, size_t reason_len) {
     if (reason_out && reason_len) reason_out[0] = '\0';
+    addr = strip_pac(addr);
     if (!addr || (addr % 4) != 0) {
         if (reason_out && reason_len) snprintf(reason_out, reason_len, "unaligned mid-function address 0x%llx", addr);
         return -1;
@@ -626,6 +644,7 @@ static int arm64_literal_ldr_target(uint64_t ins_pc, uint32_t ins, uint64_t *out
 
 int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t reason_len) {
     if (reason_out && reason_len) reason_out[0] = '\0';
+    addr = strip_pac(addr);
     if (!addr || (addr % 4) != 0) return 0;
 
     uint32_t words[16] = {0};
@@ -638,7 +657,7 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
     if (is_x30_inline_dispatcher_words(words, nwords > 8 ? 8 : nwords)) {
         if (reason_out && reason_len) {
             snprintf(reason_out, reason_len,
-                     "target 0x%llx is an ARM64 x30-relative inline jump-table dispatcher (ldr [x30,...]; add x30,...; ret); inline-patching or QBDI tracing corrupts x30 and crashes the app — use `idh analyze-binary` + offline `idh emu-run`, or pass allow_vmp_hazard:true to override",
+                     "target 0x%llx is an ARM64 x30-relative inline jump-table dispatcher (ldr [x30,...]; add x30,...; ret); inline-patching or QBDI tracing corrupts x30 and crashes the app -- use `idh analyze-binary` + offline `idh emu-run`, or pass allow_vmp_hazard:true to override",
                      (unsigned long long)addr);
         }
         return -1;
@@ -653,7 +672,7 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
         if ((w & 0xFFFF0000U) == 0x00000000U) {
             if (reason_out && reason_len) {
                 snprintf(reason_out, reason_len,
-                         "target 0x%llx has inline UDF/data word 0x%08x at +0x%zx inside the 16-byte inline patch window (VMP inline literal/jump-table stub); patching overwrites inline data and crashes the app — hook an outer non-VMP caller or use `idh analyze-binary` + `idh emu-run`, or pass allow_vmp_hazard:true to override",
+                         "target 0x%llx has inline UDF/data word 0x%08x at +0x%zx inside the 16-byte inline patch window (VMP inline literal/jump-table stub); patching overwrites inline data and crashes the app -- hook an outer non-VMP caller or use `idh analyze-binary` + `idh emu-run`, or pass allow_vmp_hazard:true to override",
                          (unsigned long long)addr, (unsigned)w, i * 4);
             }
             return -1;
@@ -663,7 +682,7 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
             lit_addr >= addr && lit_addr < addr + 16) {
             if (reason_out && reason_len) {
                 snprintf(reason_out, reason_len,
-                         "target 0x%llx has PC-relative literal load at +0x%zx targeting inline data at 0x%llx inside the 16-byte inline patch window; patching destroys the literal pool and crashes the app — hook an outer caller or pass allow_vmp_hazard:true to override",
+                         "target 0x%llx has PC-relative literal load at +0x%zx targeting inline data at 0x%llx inside the 16-byte inline patch window; patching destroys the literal pool and crashes the app -- hook an outer caller or pass allow_vmp_hazard:true to override",
                          (unsigned long long)addr, i * 4, (unsigned long long)lit_addr);
             }
             return -1;
@@ -687,7 +706,7 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
             (words[i + 2] & 0xFFFF0000U) == 0x00000000U) {
             if (reason_out && reason_len) {
                 snprintf(reason_out, reason_len,
-                         "target 0x%llx has `bl 0x%llx` at +0x%zx followed immediately by inline UDF/offset-table words (0x%08x, 0x%08x); inline-patching or QBDI tracing breaks return-address table indexing — use `idh analyze-binary` + offline `idh emu-run`, or pass allow_vmp_hazard:true to override",
+                         "target 0x%llx has `bl 0x%llx` at +0x%zx followed immediately by inline UDF/offset-table words (0x%08x, 0x%08x); inline-patching or QBDI tracing breaks return-address table indexing -- use `idh analyze-binary` + offline `idh emu-run`, or pass allow_vmp_hazard:true to override",
                          (unsigned long long)addr, (unsigned long long)target, i * 4,
                          (unsigned)words[i + 1], (unsigned)words[i + 2]);
             }
@@ -701,7 +720,7 @@ int analysis_check_vmp_dispatcher_hazard(uint64_t addr, char *reason_out, size_t
             if (is_x30_inline_dispatcher_words(tgt_words, (size_t)(tgot / 4))) {
                 if (reason_out && reason_len) {
                     snprintf(reason_out, reason_len,
-                             "target 0x%llx calls x30-relative inline jump-table dispatcher 0x%llx at +0x%zx (bl 0x%llx followed by inline offset table); QBDI rewrites x30 to JIT cache and crashes the app — use `idh analyze-binary` + offline `idh emu-run` or hook an outer caller, or pass allow_vmp_hazard:true to override",
+                             "target 0x%llx calls x30-relative inline jump-table dispatcher 0x%llx at +0x%zx (bl 0x%llx followed by inline offset table); QBDI rewrites x30 to JIT cache and crashes the app -- use `idh analyze-binary` + offline `idh emu-run` or hook an outer caller, or pass allow_vmp_hazard:true to override",
                              (unsigned long long)addr, (unsigned long long)target, i * 4, (unsigned long long)target);
                 }
                 return -1;
@@ -769,6 +788,7 @@ static int arm64_is_branch_island_veneer(const uint32_t *w, size_t n) {
 
 int analysis_check_inline_prologue_hazard(uint64_t addr, char *reason_out, size_t reason_len) {
     if (reason_out && reason_len) reason_out[0] = '\0';
+    addr = strip_pac(addr);
     if (!addr || (addr % 4) != 0) return 0;
     uint32_t words[6] = {0};
     vm_size_t got = 0;
@@ -780,7 +800,7 @@ int analysis_check_inline_prologue_hazard(uint64_t addr, char *reason_out, size_
     if (arm64_is_branch_island_veneer(words, nwords)) {
         if (reason_out && reason_len) {
             snprintf(reason_out, reason_len,
-                     "target 0x%llx is a 12-byte ARM64 branch-island/veneer stub (adrp+add/ldr+br x16/x17); a 16-byte inline patch overwrites adjacent code — hook the real destination or use hook_import, or pass allow_vmp_hazard:true to override",
+                     "target 0x%llx is a 12-byte ARM64 branch-island/veneer stub (adrp+add/ldr+br x16/x17); a 16-byte inline patch overwrites adjacent code -- hook the real destination or use hook_import, or pass allow_vmp_hazard:true to override",
                      (unsigned long long)addr);
         }
         return -1;
@@ -795,7 +815,7 @@ int analysis_check_inline_prologue_hazard(uint64_t addr, char *reason_out, size_
         if (arm64_is_adjacent_prologue(words[i + 1])) {
             if (reason_out && reason_len) {
                 snprintf(reason_out, reason_len,
-                         "target 0x%llx terminates at +0x%zx (function <= %zu bytes) immediately before adjacent function prologue at +0x%zx; a 16-byte Dobby inline patch would clobber the neighboring function — hook a caller or pass allow_vmp_hazard:true to override",
+                         "target 0x%llx terminates at +0x%zx (function <= %zu bytes) immediately before adjacent function prologue at +0x%zx; a 16-byte Dobby inline patch would clobber the neighboring function -- hook a caller or pass allow_vmp_hazard:true to override",
                          (unsigned long long)addr, i * 4, (i + 1) * 4, (i + 1) * 4);
             }
             return -1;
@@ -854,6 +874,7 @@ int analysis_symbolicate(uint64_t addr, char *out_sym, size_t sym_len,
 
 int analysis_read_memory(uint64_t addr, size_t size, uint8_t *out_buf, size_t buf_cap) {
     if (!out_buf || size == 0 || buf_cap == 0) return -1;
+    addr = strip_pac(addr);
     if (size > buf_cap) size = buf_cap;
     if (size > ANALYSIS_MAX_MEM_READ) size = ANALYSIS_MAX_MEM_READ;
     vm_size_t outsize = 0;
@@ -883,6 +904,7 @@ int analysis_search_memory_masked(uint64_t addr, size_t length,
                                   const AnalysisExcludeRange *excludes, int exclude_count,
                                   uint64_t *out_hits, int max_hits) {
     if (!masked_pattern || plen == 0 || !out_hits || max_hits <= 0) return -1;
+    addr = strip_pac(addr);
     if (length > ANALYSIS_MAX_SEARCH) length = ANALYSIS_MAX_SEARCH;
 
     const size_t CHUNK = 64 * 1024;
@@ -1228,18 +1250,6 @@ static const struct mach_header_64 *image_containing_address(uint64_t addr,
 }
 
 static inline int in_range(uint64_t a, uint64_t lo, uint64_t hi) { return lo && a >= lo && a < hi; }
-
-// ARM64e PAC 剥离 (IDH-03): arm64e 原生走 ptrauth_strip (按硬件 T0SZ=25 精准剥离 [63:39]);
-// iOS arm64 兼容切片按 39-bit 用户态 VA (T0SZ=25) 剥离高 PAC 位; macOS 保持 48-bit。
-static inline uint64_t strip_pac(uint64_t p) {
-#if defined(__arm64e__)
-    return (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)p, ptrauth_key_asia);
-#elif !TARGET_OS_OSX
-    return p & 0x0000007FFFFFFFFFULL;
-#else
-    return p & 0x0000FFFFFFFFFFFFULL;
-#endif
-}
 
 // 安全读 8 字节指针。成功返回 1。
 static int read_ptr(uint64_t addr, uint64_t *out) {

@@ -186,7 +186,8 @@ static NSDictionary *tool_resolve_symbol(NSDictionary *args) {
 static NSDictionary *tool_symbolicate(NSDictionary *args) {
     NSString *addrStr = args[@"address"];
     if (![addrStr isKindOfClass:NSString.class]) return tool_err(@"missing 'address'");
-    uint64_t addr = strtoull(addrStr.UTF8String, NULL, 0);
+    uint64_t addr = 0;
+    if (!dh_parse_strict_u64(addrStr, &addr)) return tool_err(@"invalid 'address'");
     AnalysisAddressInfo info;
     if (analysis_address_info(addr, &info) != 0)
         return tool_ok(@{@"address": [NSString stringWithFormat:@"0x%llx", addr], @"found": @NO, @"kind": @"unknown"});
